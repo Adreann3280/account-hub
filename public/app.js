@@ -71,6 +71,7 @@ const S = {
   distMode: 'preview',
   distType: 'video', // video | imageText | article
   distOverrides: {}, // { [platform]: {title, desc, topics} } 分平台微调
+  distOverridesOpen: {}, // { [platform]: true } 微调面板展开状态，重渲染后保持
   distAccountIds: [],
   distAccountsReady: false,
   distAccountMode: 'name',
@@ -3265,6 +3266,8 @@ function charOver(c, limit) {
 
 function renderDistPreview() {
   const box = $('#distPreview');
+  // 用户正在卡片里输入（微调面板）时直接跳过：轮询每 2 秒重写 innerHTML 会把未保存的输入吞掉
+  if (box && box.contains(document.activeElement) && document.activeElement.matches('input, textarea, select')) return;
   const items = (S.distPreview && S.distPreview.items) || [];
   if (!items.length) {
     box.innerHTML = '<div class="empty" style="grid-column:1/-1"><b>没有适配结果</b>换一组账号或重新预览</div>';
@@ -3332,7 +3335,7 @@ function renderDistPreview() {
           <button class="btn btn-sm btn-ghost" data-ov-toggle="${esc(it.platform)}">微调</button>
         </div>
 
-        <div class="dist-override hidden" id="ov-${esc(it.platform)}">
+        <div class="dist-override${S.distOverridesOpen[it.platform] ? '' : ' hidden'}" id="ov-${esc(it.platform)}">
           <input data-ov-field="title" value="${esc(((S.distOverrides[it.platform] || {}).title) || '')}" />
           <textarea data-ov-field="desc" rows="3">${esc(((S.distOverrides[it.platform] || {}).desc) || '')}</textarea>
           <input data-ov-field="topics" value="${esc((((S.distOverrides[it.platform] || {}).topics) || []).join(','))}" />
@@ -6389,11 +6392,14 @@ function bind() {
       b.textContent = clamped ? '展开全文' : '收起';
       return;
     }
-    // 分平台微调：打开/收起编辑区
+    // 分平台微调：打开/收起编辑区（展开状态记在 S 里，重渲染后不折叠）
     const tg = e.target.closest('[data-ov-toggle]');
     if (tg) {
       const box = document.getElementById('ov-' + tg.dataset.ovToggle);
-      if (box) box.classList.toggle('hidden');
+      if (box) {
+        box.classList.toggle('hidden');
+        S.distOverridesOpen[tg.dataset.ovToggle] = !box.classList.contains('hidden');
+      }
       return;
     }
     // 保存微调
@@ -6422,6 +6428,29 @@ function bind() {
       toast('已清除该平台微调，正在重新适配…', 'ok');
       await previewDistribute(true);
     }
+  });
+
+  // 分平台微调：边打字边落盘到 S.distOverrides，避免轮询重渲染把未保存的输入清掉
+  // 这里只写状态，不重新适配（重新渲染会打断输入）；真正生效仍走「保存并重新适配」
+  $('#distPreview').addEventListener('input', (e) => {
+    const field = e.target.closest('[data-ov-field]');
+    if (!field) return;
+    const box = field.closest('.dist-override');
+    if (!box || !box.id || box.id.indexOf('ov-') !== 0) return;
+    const pid = box.id.slice(3);
+    const row = { ...(S.distOverrides[pid] || {}) };
+    const kind = field.dataset.ovField;
+    if (kind === 'topics') {
+      const list = String(field.value || '').split(/[,，\s]+/).filter(Boolean);
+      if (list.length) row.topics = list;
+      else delete row.topics;
+    } else {
+      const text = String(field.value || '').trim();
+      if (text) row[kind] = text;
+      else delete row[kind];
+    }
+    if (Object.keys(row).length) S.distOverrides[pid] = row;
+    else delete S.distOverrides[pid];
   });
 
   // 任务表格：展开步骤 / 重试单个账号 / 人工确认已完成
