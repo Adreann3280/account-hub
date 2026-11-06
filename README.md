@@ -21,6 +21,26 @@ npm start              # 或双击 启动.bat
 所以双击 `启动.bat` 永远加载不到新的服务端代码（前端 `public/**` 刷新即生效，不受此限）。
 `重启.bat` 会先找到监听 5178 的进程、连同子进程一起结束，等端口释放后再走一遍启动流程。
 
+### 全量回归（2026-11-07）
+
+```bash
+npm test              # 66 个不依赖浏览器的用例，每个独立临时数据目录
+npm test:browser      # 追加 50 个需要 Edge 的用例（会真的拉起浏览器，较慢）
+node scripts/run-all.js --list          # 查看分组
+node scripts/run-all.js --only cover    # 只跑文件名含 cover 的
+```
+
+失败即非零退出。每个用例注入独立的 `AH_TEST_DATA_DIR`，只碰模拟账号与本地页面，
+不写真实 `data/`。
+
+**注意**：`test-distribute.js` 会连真实服务，因此**必须显式指定目标**，否则直接报错拒绝：
+
+```bash
+AH_BASE=http://127.0.0.1:<一次性实例端口> node scripts/test-distribute.js
+```
+
+它以前默认打 `5178`（你正在用的生产实例），会读真实账号、往真实库建任务。
+
 ### 代码审查修复回归（2026-11-06）
 
 运行 `npm run test-review-fixes`，仅使用临时数据、模拟账号与本地页面，不操作真实账号。
