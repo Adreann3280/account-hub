@@ -2051,6 +2051,25 @@ app.post('/api/account-watch/config', wrap(async (req, res) => {
   res.json({ ok: true, config, status: accountWatch.status() });
 }));
 
+/* ---------------- 全局异常兜底 ---------------- */
+// Node 15+ 遇到未捕获的 promise rejection 会直接退出进程，服务凭空消失、用户只看到"打不开了"，
+// 日志里什么都没有。这里兜住并打印，让它可查。
+// unhandledRejection：多数是某处 promise 忘了 catch，进程状态仍然可信，只记录不退出。
+process.on('unhandledRejection', (reason, promise) => {
+  const message = reason && reason.message ? reason.message : String(reason);
+  console.error('[fatal] 未处理的 Promise 拒绝：' + message);
+  if (reason && reason.stack) console.error(reason.stack);
+});
+// uncaughtException：栈已经不可信，先尽力把内存里的库落盘，再以非零码退出。
+process.on('uncaughtException', (error) => {
+  console.error('[fatal] 未捕获异常：' + (error && error.message));
+  if (error && error.stack) console.error(error.stack);
+  try { store.flush(); console.error('[fatal] 已尝试把当前数据落盘'); }
+  catch (e) { console.error('[fatal] 落盘也失败了：' + e.message); }
+  process.exitCode = 1;
+  setTimeout(() => process.exit(1), 1000).unref();
+});
+
 /* ---------------- 启动 ---------------- */
 
 const server = app.listen(PORT, '127.0.0.1', () => {

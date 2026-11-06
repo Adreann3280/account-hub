@@ -11,7 +11,12 @@
 const fs = require('fs');
 const path = require('path');
 
-const BASE = process.env.AH_BASE || 'http://127.0.0.1:5178';
+// 绝不默认打生产实例：5178 是用户正在使用的服务，此脚本会读真实账号、往真实库建任务。
+// 必须显式给 AH_BASE（与 test-csv-options.js 的守卫保持一致，宁可拒绝也不误伤）。
+const BASE = process.env.AH_BASE || '';
+if (!BASE) {
+  throw new Error('Set AH_BASE to a disposable instance; refusing to target the production port 5178');
+}
 const SAMPLES = path.join(__dirname, '..', 'data', 'samples');
 
 let pass = 0;

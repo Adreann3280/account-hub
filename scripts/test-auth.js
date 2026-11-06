@@ -13,7 +13,12 @@ const { probe, ADAPTERS } = require('../lib/collect');
 const { getPlatform } = require('../lib/platforms');
 const store = require('../lib/store');
 
-const ok = (c, m) => console.log((c ? '  ✓ ' : '  ✗ ') + m);
+// 断言失败必须让退出码非零，否则这个脚本「永远绿」，等于给真失败发通行证。
+let failed = 0;
+const ok = (c, m) => {
+  if (!c) { failed++; process.exitCode = 1; }
+  console.log((c ? '  ✓ ' : '  ✗ ') + m);
+};
 
 const tempAcc = {
   id: 'acc_selftest_xhs',
@@ -51,7 +56,7 @@ const tempAcc = {
   fs.rmSync(dir, { recursive: true, force: true });
   store.flush();
   console.log('\n清理完成，真实账号未受影响\n');
-  process.exit(0);
+  process.exit(failed ? 1 : 0);
 })().catch((e) => {
   console.error('测试异常：', e.message);
   process.exit(1);

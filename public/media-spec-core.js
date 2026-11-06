@@ -112,6 +112,14 @@
       video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1'], minShortSide: 480, maxMB: 2048, maxSec: 1800 },
       cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 480, maxMB: 10, followVideo: true },
     },
+    // 星车场（平台后台走开放接口）。数值必须与 lib/platforms.js 的 xccqc.publish 一致：
+    // video.maxMB 2048、maxSec 0（不限，校验里以 maxSec > 0 为准）、coverRatio 16:9。
+    // 之前这里缺条目 → getSpec 静默回落 GENERIC（8192MB），前端放行、服务端 422 拒收。
+    xccqc: {
+      name: '星车场',
+      video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1'], minShortSide: 540, maxMB: 2048, maxSec: 0 },
+      cover: { primary: '16:9', ratios: ['16:9'], minShortSide: 540, maxMB: 10, followVideo: true },
+    },
   };
 
   /** 未知平台兜底：只做"常识性"拦截，不拿平台限制误伤 */

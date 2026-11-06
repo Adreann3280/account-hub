@@ -58,7 +58,8 @@
       sources: [{ title: '百度经验小视频操作记录（2021，历史参考）', url: 'https://jingyan.baidu.com/article/fec7a1e51b134f5090b4e782.html' }],
     },
   };
-  const REFERENCE_RATIOS = { weibo: '16:9', zhihu: '16:9', toutiao: '16:9', sohu: '16:9', yiche: '16:9', autohome: '16:9', dongchedi: '9:16', yidian: '16:9' };
+  // 星车场（xccqc）的封面比例来自 lib/platforms.js 的 publish.coverRatio: '16:9'。
+  const REFERENCE_RATIOS = { weibo: '16:9', zhihu: '16:9', toutiao: '16:9', sohu: '16:9', yiche: '16:9', autohome: '16:9', dongchedi: '9:16', yidian: '16:9', xccqc: '16:9' };
   for (const id of Object.keys(REFERENCE_RATIOS)) {
     const ratio = REFERENCE_RATIOS[id];
     RULES[id] = {

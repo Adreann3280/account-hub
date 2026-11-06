@@ -45,7 +45,10 @@ function executable() {
     const accounts = ['bilibili', 'xiaohongshu', 'douyin'].map(id => ({ id: 'test-' + id, platform: id, nickname: '测试' + id, group: '测试', summary: {}, platformProfile: { id: 'test-' + id, name: '测试' + id }, createdAt: '2026-11-04' }));
     await page.route('**/api/**', route => {
       const req = route.request();
-      if (req.method() !== 'GET' && !req.url().endsWith('/api/tencent-sync/close')) unexpectedWrites.push(req.method() + ' ' + req.url());
+      // 平台同步是独立的正常业务流：勾选账号就会重算同步计划并刷新，与封面弹窗无关。
+      // 这里只关心「封面交互有没有触发同步之外的意外写请求」，所以把同步相关列入白名单。
+      const SYNC_WRITES = ['/api/tencent-sync/close', '/api/distribute/sync-plan', '/api/platform-sync/refresh'];
+      if (req.method() !== 'GET' && !SYNC_WRITES.some(p => req.url().endsWith(p))) unexpectedWrites.push(req.method() + ' ' + req.url());
       const url = new URL(req.url());
       const body = url.pathname === '/api/meta' ? { ok: true, platforms: PLATFORMS, mediaSpecs: Object.fromEntries(Object.keys(core.SPECS).map(id => [id, core.specSummary(id)])) }
         : url.pathname === '/api/accounts' ? { ok: true, accounts }
@@ -55,6 +58,11 @@ function executable() {
     await page.goto('http://127.0.0.1:' + server.address().port, { waitUntil: 'networkidle' });
     await page.waitForFunction(() => S.meta && S.accounts.length === 3);
     await page.click('[data-view="distribute"]');
+    // 进入分发视图时，平台同步管理器会主动发 refresh / sync-plan（正常业务写请求），
+    // 与「封面弹窗」无关。等这波初始请求过去再开始计数，
+    // 否则这个断言测的其实是页面初始化，而不是封面交互。
+    await page.waitForTimeout(1500);
+    unexpectedWrites.length = 0;
     await page.evaluate(() => { S.distAccountIds = []; renderDistAccounts(); revalidateMedia(); });
     assert.equal(await page.locator('#distCoverGuidance, #distCoverRulesDetails').count(), 0);
     assert.equal(await page.locator('#distCoverSlots #distCoverPortrait').count(), 1, '封面拆成竖版/横版两个槽');
