@@ -1,0 +1,74 @@
+'use strict';
+// Isolated post-publish regression; no actual platform requests or publishing.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
+process.env.AH_DATA_DIR = fs.mkdtempSync(path.join(process.env.AH_TEST_DATA_DIR, 'auto-share-test-'));
+const store = require('../lib/store');
+const auto = require('../lib/auto-share');
+const browser = require('../lib/browser');
+const collector = require('../lib/collect');
+const share = require('../lib/share');
+const acc = store.createAccount({ platform: 'channels', nickname: '', platformProfile: null });
+const submittedAt = new Date().toISOString();
+const post = { extId: 'new-post', nonceId: 'nonce', title: 'New video', publishedAt: submittedAt, stats: {} };
+function makeJob(mode = 'submit', title = 'New video') {
+ return store.createJob({ mode, status: 'finished', contentType: 'video', content: { title }, items: [{ accountId: acc.id, platform: 'channels', status: 'success' }] });
+}
+function queue(job, title = 'New video') { auto.enqueue(job, job.items[0], { submittedAt, expectedTexts: [title], knownExtIds: ['old-post'] }); }
+(async () => {
+ const sample = { submittedAt, expectedTexts: ['New video'], knownExtIds: ['old-post'] };
+ assert.equal(auto.matchPublished([{ ...post, extId: 'old-post' }], sample), null);
+ assert.equal(auto.matchPublished([{ ...post, publishedAt: new Date(Date.now() - 3600000).toISOString() }], sample), null);
+ assert.equal(auto.matchPublished([post, { ...post, extId: 'another' }], sample), null);
+ assert.equal(auto.matchPublished([post], sample, new Set(['new-post'])), null);
+ assert.equal(auto.matchPublished([post], sample).extId, 'new-post');
+ console.log('PASS: unique title/time/ID matching; old, ambiguous and claimed posts excluded');
+ let opens = 0, closes = 0, pageCloses = 0, links = 0;
+ browser.open = async (a, opts) => {
+  opens++; assert.equal(opts.newPage, true); assert.equal(opts.navigateIfReused, false);
+  let pages = [];
+  const page = { close: async () => { pageCloses++; pages = []; } }; pages.push(page);
+  return { reused: false, page, context: { pages: () => pages, close: async () => { closes++; } } };
+ };
+ browser.close = async () => { throw Error('Must not close a session by account ID'); };
+ collector.probe = async () => ({ ok: true, items: [post] });
+ share.getShareLink = async (a, opts) => { links++; assert.equal(opts.objectId, 'new-post'); assert.equal(opts.objectNonce, 'nonce'); return { ok: true, shortUrl: 'https://weixin.qq.com/s/test', objectNonce: 'nonce' }; };
+ const job = makeJob(); queue(job);
+ await auto.tick();
+ assert.equal(job.items[0].status, 'success');
+ assert.equal(job.items[0].shareLink.status, 'saved');
+ assert.equal(job.items[0].shareUrl, 'https://weixin.qq.com/s/test');
+ assert.equal(store.listContents()[0].shareUrl, job.items[0].shareUrl);
+ assert.equal(JSON.parse(fs.readFileSync(auto.ARCHIVE))[0].shareUrl, job.items[0].shareUrl);
+ assert.equal(opens, 1); assert.equal(closes, 1); assert.equal(pageCloses, 1); assert.equal(links, 1);
+ await auto.tick(); assert.equal(links, 1);
+ store.upsertContents(acc.id, acc.platform, [post], 'live');
+ assert.equal(store.listContents()[0].shareUrl, job.items[0].shareUrl);
+ console.log('PASS: real resolver path auto-fetches video-channel link; file/job/content saved; idempotent; later collection preserves link');
+ const preview = makeJob('preview'); queue(preview); assert.equal(preview.items[0].shareLink, undefined);
+ const fill = makeJob('fill'); queue(fill); assert.equal(fill.items[0].shareLink, undefined);
+ const retry = makeJob('submit', 'Retry video'); queue(retry, 'Retry video');
+ await auto.tick({ resolve: async () => { throw new Error('Still reviewing'); } });
+ assert.equal(retry.items[0].shareLink.status, 'retrying');
+ assert.equal(retry.items[0].status, 'success');
+ assert.ok(retry.items[0].shareLink.nextAttemptAt > Date.now());
+ let calls = 0; await auto.tick({ resolve: async () => { calls++; } }); assert.equal(calls, 0);
+ const restart = spawnSync(process.execPath, ['-e', `const s=require('./lib/store');const j=s.getJob(${JSON.stringify(retry.id)});if(j.items[0].shareLink.status!=='retrying')process.exit(1);`], { cwd: path.resolve(__dirname, '..'), env: process.env, encoding: 'utf8' });
+ assert.equal(restart.status, 0, restart.stderr);
+ retry.items[0].shareLink.nextAttemptAt = 0;
+ await auto.tick({ resolve: async () => ({ content: { ...post, extId: 'retry-post', title: 'Retry video' }, url: 'https://weixin.qq.com/s/retry' }) });
+ assert.equal(retry.items[0].shareLink.status, 'saved');
+ assert.equal(JSON.parse(fs.readFileSync(auto.ARCHIVE)).length, 2);
+ console.log('PASS: no preview/fill enqueue; failure preserves publication success; retries persisted across restart and save automatically');
+ const broken = makeJob(); queue(broken); broken.items[0].shareLink.attempts = 23;
+ await auto.tick({ resolve: async () => { throw new Error('Login expired'); } });
+ assert.equal(broken.items[0].shareLink.status, 'failed'); assert.equal(broken.items[0].status, 'success');
+ const paused = makeJob(); queue(paused); paused.status = 'running';
+ await auto.tick({ resolve: async () => { throw new Error('Must not run'); } });
+ assert.equal(paused.items[0].shareLink.attempts, 0); paused.status = 'finished';
+ store.flush();
+ console.log('PASS: retry limit and browser contention guard; publication is never repeated');
+})().catch(e => { console.error(e); process.exitCode = 1; });

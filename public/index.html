@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AccountHub · 多账号环境管理平台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="inbox.css" />
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand">
+    <div class="brand-mark">AH</div>
+    <div>
+      <div class="brand-name">AccountHub</div>
+      <div class="brand-sub">多账号环境管理</div>
+    </div>
+  </div>
+
+  <nav class="nav">
+    <button class="nav-item active" data-view="overview"><span class="ni">◍</span>数据总览</button>
+    <button class="nav-item" data-view="accounts"><span class="ni">▤</span>账号管理</button>
+    <button class="nav-item" data-view="content"><span class="ni">≡</span>内容与流量</button>
+    <button class="nav-item" data-view="distribute"><span class="ni">↗</span>一键分发</button>
+    <button class="nav-item" data-view="inbox"><span class="ni">✉</span>待发布收件箱<span class="nav-badge hidden" id="inboxBadge">0</span></button>
+    <button class="nav-item" data-view="history"><span class="ni">◷</span>任务历史</button>
+    <button class="nav-item" data-view="tools"><span class="ni">⚒</span>工具箱</button>
+    <button class="nav-item hidden" data-view="settings" aria-hidden="true"><span class="ni">⚙</span>环境与设置</button>
+  </nav>
+
+  <div class="side-foot">
+    <div class="engine" id="engineInfo">正在检测内核…</div>
+    <div class="side-note">本地运行 · 数据不出机</div>
+  </div>
+</aside>
+
+<main class="main">
+  <header class="topbar">
+    <div>
+      <h1 id="pageTitle">数据总览</h1>
+      <p id="pageDesc" class="page-desc">跨平台账号的流量与内容表现，一屏看完</p>
+    </div>
+    <div class="topbar-actions">
+      <div class="search-wrap">
+        <input id="globalSearch" aria-label="全局搜索" type="search" />
+      </div>
+      <button class="btn btn-primary" id="btnNewAccount">+ 新建账号</button>
+    </div>
+  </header>
+
+  <!-- 登录态巡检告警条：任何页面都能看到，掉线后不用切到账号页才发现 -->
+  <div class="watch-bar hidden" id="watchBar" role="status" aria-live="polite"></div>
+
+  <!-- ============ 总览 ============ -->
+  <section class="view" id="view-overview">
+    <div class="kpi-row" id="kpiRow"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>流量趋势</h2>
+            <p class="card-sub" id="trendSub">近 30 天 · 全平台</p>
+          </div>
+          <div class="seg" id="trendRange">
+            <button data-days="7">7 天</button>
+            <button data-days="30" class="active">30 天</button>
+            <button data-days="90">90 天</button>
+          </div>
+        </div>
+        <div class="chart" id="trendChart"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>平台分布</h2>
+            <p class="card-sub">按近 30 天播放量排序</p>
+          </div>
+        </div>
+        <div class="platform-list" id="platformList"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>爆款内容 Top 8</h2>
+          <p class="card-sub">按播放量排序 · 点击标题或整行展开内容详情</p>
+        </div>
+      </div>
+      <div class="table-wrap" id="topTable"></div>
+    </div>
+  </section>
+
+  <!-- ============ 账号管理 ============ -->
+  <section class="view hidden" id="view-accounts">
+    <!-- 登录态巡检：视频号 24h 掉一次线，这里显示上次检查结果，可手动触发 -->
+    <div class="watch-panel" id="watchPanel">
+      <div class="watch-panel-main">
+        <span class="watch-panel-title">登录态巡检</span>
+        <span class="muted-sm" id="watchSummary">正在读取巡检状态…</span>
+      </div>
+      <div class="watch-panel-actions">
+        <span class="watch-panel-run hidden" id="watchRunState"></span>
+        <button class="btn btn-sm btn-ghost" id="btnWatchRun">立即巡检</button>
+        <button class="btn btn-sm btn-ghost" id="btnWatchToggle">暂停巡检</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="acc-filters">
+        <div class="filter-row">
+          <span class="filter-label" id="platformFilterLabel">平台</span>
+          <div class="chips" id="platformChips" role="group" aria-labelledby="platformFilterLabel"></div>
+        </div>
+        <div class="filter-row">
+          <span class="filter-label" id="groupFilterLabel">分组</span>
+          <div class="chips" id="groupChips" role="group" aria-labelledby="groupFilterLabel"></div>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        <div class="seg" id="nameGroupDisplay" role="group" aria-label="分组显示方式">
+          <button class="seg-btn" data-group-display="compact" aria-pressed="true">缩略显示</button>
+          <button class="seg-btn" data-group-display="detail" aria-pressed="false">详细显示</button>
+        </div>
+        <button class="btn btn-sm btn-ghost hidden" id="btnClearPick" title="清空已勾选的账号">清空勾选</button>
+        <button class="btn btn-sm btn-ghost" id="btnCopyHome" disabled title="把已勾选账号的主页链接逐行复制到剪贴板">复制链接</button>
+        <button class="btn btn-sm btn-ghost" id="btnProbeHome" disabled title="对抖音 / 头条账号，进它自己的浏览器把主页链接读出来（较慢，串行执行）">补全主页链接</button>
+        <button class="btn btn-sm btn-soft" id="btnExportHome" disabled title="导出已勾选账号的公开主页链接（CSV，Excel 可直接打开）">导出主页链接</button>
+        <button class="btn btn-sm btn-ghost" id="btnProbeAllIp" title="探测各账号真实出口 IP；名称分组保持不变">探测全部 IP</button>
+        <input id="accountSearch" aria-label="搜索账号" type="search" />
+      </div>
+    </div>
+    <div class="ip-summary" id="ipSummary"></div>
+    <div class="ip-groups" id="ipGroups"></div>
+  </section>
+
+  <!-- ============ 内容与流量 ============ -->
+  <section class="view hidden" id="view-content">
+    <div class="toolbar">
+      <details class="content-multiselect" id="filterPlatform">
+        <summary id="filterPlatformSummary">全部平台</summary>
+        <div class="content-multiselect-panel"><div id="filterPlatformOptions"></div></div>
+      </details>
+      <details class="content-multiselect" id="filterAccount">
+        <summary id="filterAccountSummary">全部账号</summary>
+        <div class="content-multiselect-panel">
+          <!-- 账号可以按平台看，也可以按同名跨平台的「名称分组」或创建账号时填的「自选分组」整组勾选 -->
+          <div class="content-filter-tools">
+            <div class="content-filter-modes" role="group" aria-label="账号分组方式">
+              <button type="button" class="content-filter-mode" data-account-group-mode="platform">按平台</button>
+              <button type="button" class="content-filter-mode" data-account-group-mode="name">名称分组</button>
+              <button type="button" class="content-filter-mode" data-account-group-mode="custom">自选分组</button>
+            </div>
+            <input id="accountGroupSearch" class="content-filter-search" type="search" placeholder="搜索账号名称 / 分组" aria-label="按账号名称或分组搜索" autocomplete="off" />
+          </div>
+          <div id="filterAccountOptions"></div>
+        </div>
+      </details>
+      <div class="content-date-filter" id="contentDateFilter">
+        <select id="filterRange" aria-label="按发布时间筛选">
+          <option value="0" selected>全部时间</option>
+          <option value="today">今天</option>
+          <option value="yesterday">昨天</option>
+          <option value="7">近 7 天</option>
+          <option value="30">近 30 天</option>
+          <option value="90">近 90 天</option>
+          <option value="month">本月</option>
+          <option value="lastMonth">上月</option>
+          <option value="year">今年</option>
+          <option value="custom">自定义日期</option>
+        </select>
+        <div class="content-date-custom hidden" id="contentDateCustom">
+          <input type="date" id="contentDateFrom" aria-label="起始日期" />
+          <span class="content-date-sep">至</span>
+          <input type="date" id="contentDateTo" aria-label="结束日期" />
+          <button type="button" class="btn btn-sm btn-ghost" id="btnContentDateClear" title="清空日期，回到不限时间">清空</button>
+        </div>
+        <span class="content-date-hint" id="contentDateHint" role="status" aria-live="polite"></span>
+      </div>
+      <input id="contentSearch" aria-label="搜索内容" type="search" />
+      <button class="btn btn-sm btn-soft" id="btnContentRefreshAll" title="不同平台最多 3 个账号并行；同平台错峰采集，遇到验证或限流自动暂停">一键刷新</button>
+      <button class="btn btn-sm btn-ghost" id="btnPlatformSearch" title="在所选账号与平台范围内，逐个按关键词搜索作品">到平台搜索</button>
+      <button class="btn btn-sm btn-primary" id="btnContentExport" disabled title="选择导出范围和字段，可勾选截图并导出 Excel">导出表格</button>
+      <button class="btn btn-sm btn-soft" id="btnContentExportSelected" disabled>导出勾选</button>
+      <span class="result-hint" id="contentSelectionHint" aria-live="polite">已勾选 0 条</span>
+      <span class="result-hint" id="contentHint"></span>
+      <span class="result-hint" id="contentLinkHint" aria-live="polite"></span>
+    </div>
+    <p class="muted-sm content-refresh-status" id="contentRefreshStatus" role="status" aria-live="polite"></p>
+    <div class="card">
+      <div class="table-wrap" id="contentTable"></div>
+    </div>
+  </section>
+
+  <!-- ============ 待发布收件箱 ============ -->
+  <section class="view hidden" id="view-inbox">
+    <div class="inbox-intro">
+      <div><span class="inbox-eyebrow">内容工作台</span><h2>从收到素材，到准备发布</h2><p>查看素材、完善文案、选择账号，确认后填入平台发布页。</p></div>
+      <div class="inbox-flow" aria-label="处理流程"><span>01 接收素材</span><i>→</i><span>02 编辑确认</span><i>→</i><span>03 填入平台</span></div>
+    </div>
+    <div class="inbox-sync-panel">
+      <div class="inbox-sync-top"><div class="inbox-sync-title"><span class="inbox-sync-icon" aria-hidden="true">↑</span><div><h3>素材接收：手动上传</h3><p>微信聊天记录的自动采集已关闭，AccountHub 不再扫描或读取微信数据。请在 WorkBuddy 小程序里选择目标文件并提交，收到的文件会直接进入下方素材箱；编辑、选择账号和分发的处理流程保持不变。</p></div></div></div>
+      <div class="inbox-sync-status" id="wechatSyncHint" role="status" aria-live="polite">正在读取接收状态…</div>
+    </div>
+    <section class="material-box" aria-labelledby="materialBoxTitle">
+      <div class="material-heading"><div><span class="inbox-eyebrow">素材箱</span><h2 id="materialBoxTitle">选好素材，再准备发布</h2><p>勾选素材，或拖到右侧待上传区；也可拖入电脑里的文件。</p></div><button class="btn btn-ghost" id="materialRefresh">刷新素材</button></div>
+      <div class="material-workspace"><div class="material-library">
+        <div class="material-filters"><select id="materialScope" aria-label="素材范围"><option value="latest">本次上传</option><option value="all">历史素材</option></select><select id="materialType" aria-label="素材类型"><option value="all">全部类型</option><option value="article">文章</option><option value="video">视频</option><option value="image">图片</option></select><input type="search" id="materialSearch" aria-label="搜索素材" placeholder="搜索素材标题或来源"></div>
+        <p class="material-library-hint" id="materialLibraryHint" role="status">正在加载素材…</p>
+        <div class="material-grid" id="materialGrid"></div>
+      </div><aside class="material-tray" id="materialDropzone" aria-label="待上传素材拖放区">
+        <div class="material-tray-head"><h3>待上传素材</h3><span id="materialSelectedCount">0 项</span></div>
+        <p class="material-drop-hint">拖动素材到这里，或点击缩略图选择</p>
+        <div class="material-selection" id="materialSelection"></div>
+        <label class="material-file-picker">＋ 添加本地文件<input type="file" id="materialFiles" multiple accept="image/*,video/*,.txt,.md,.markdown,.docx,.doc"></label>
+        <p class="material-rules">每份草稿可选 1 篇文章、1 个视频及最多 20 张图片。视频的第一张已选图片用作封面。上传时超过 10MB 的静态图片会自动缩小，原图保留。</p>
+        <div class="material-tray-actions"><button class="btn btn-primary" id="materialCreate" disabled>生成发布草稿</button><button class="material-clear" id="materialClear">清空选择</button></div>
+        <p class="material-message" id="materialMessage" role="status" aria-live="polite"></p>
+      </aside></div>
+    </section>
+    <section class="material-storage" id="storageCleanupPanel" aria-labelledby="storageCleanupTitle">
+      <div class="material-storage-head">
+        <div><h3 id="storageCleanupTitle">素材空间自动清理</h3><p id="storageCleanupSchedule">每小时检查，自动释放未使用副本占用的空间。</p></div>
+        <label class="material-storage-toggle"><input type="checkbox" id="storageCleanupEnabled" checked disabled/><span>自动清理</span></label>
+      </div>
+      <div class="material-storage-summary">
+        <dl><dt>素材占用</dt><dd id="storageCleanupUsage">—</dd></dl>
+        <dl><dt>累计释放</dt><dd id="storageCleanupFreed">—</dd></dl>
+        <button type="button" class="btn btn-sm btn-ghost" id="storageCleanupRun" disabled>立即检查</button>
+      </div>
+      <p class="material-storage-rules" id="storageCleanupRules">自动清理 10 分钟前且内容完全相同的未使用副本，以及 24 小时前的未使用素材。草稿、任务和素材箱仍在使用的文件保留；预览临时文件结束后自动删除。</p>
+      <p class="material-storage-status" id="storageCleanupStatus" role="status" aria-live="polite">正在读取清理状态…</p>
+    </section>
+    <div class="inbox-list-toolbar">
+      <div class="inbox-list-title"><h3>素材队列</h3><span id="inboxHint" aria-live="polite">正在加载…</span></div>
+      <div class="inbox-filters"><input type="search" id="inboxSearch" placeholder="搜索标题、正文或来源" aria-label="搜索收件箱">
+      <select id="inboxStatus" aria-label="筛选状态">
+        <option value="pending,editing,submitted" selected>待处理与已提交</option>
+        <option value="pending,editing">仅待处理</option>
+        <option value="submitted">已提交</option>
+        <option value="discarded">已丢弃</option>
+        <option value="">全部</option>
+      </select>
+      <button class="btn btn-ghost" id="btnInboxRefresh">刷新列表</button></div>
+    </div>
+    <div class="inbox-stage-bar" id="inboxStageBar">
+      <span class="inbox-stage-count" id="inboxPicked" role="status" aria-live="polite">已选 0 条</span>
+      <button type="button" class="inbox-text-btn" id="btnInboxPickAll">全选本页</button>
+      <button type="button" class="inbox-text-btn" id="btnInboxPickClear">清空选择</button>
+      <button type="button" class="btn btn-primary" id="btnInboxStage" disabled>同步到一键分发 →</button>
+    </div>
+    <div class="inbox-list" id="inboxList"></div>
+  </section>
+
+  <!-- ============ 一键分发 ============ -->
+  <section class="view hidden" id="view-distribute">
+    <div class="toolbar">
+      <div class="chips">
+        <span class="pill pill-gray" id="distAccSummary">已选 0 个账号</span>
+        <span class="pill pill-gray" id="distContentSummary">尚未填写内容</span>
+        <span class="pill pill-gray" id="distQueueBadge">定时队列 -</span>
+      </div>
+      <div class="toolbar-right">
+        <button class="btn btn-ghost" id="btnDistRefresh">刷新</button>
+      </div>
+    </div>
+
+    <!-- 从待发布收件箱同步过来的内容：逐条预填，确认一条提交一条 -->
+    <section class="dist-basket hidden" id="distBasket" aria-label="来自待发布收件箱的待确认内容">
+      <div class="dist-basket-head">
+        <span class="dist-basket-tag">待确认</span>
+        <b id="distBasketTitle">—</b>
+        <span class="muted-sm" id="distBasketProgress">0 / 0</span>
+      </div>
+      <p class="dist-basket-hint">内容已从收件箱同步进来，核对标题、文案、账号与素材规格后点「开始分发」；本条提交后自动载入下一条。</p>
+      <div class="dist-basket-list" id="distBasketList"></div>
+      <div class="dist-basket-actions">
+        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketPrev">上一条</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketNext">下一条</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketClear">清空待确认</button>
+      </div>
+    </section>
+
+    <!-- 宽屏两栏：左边填内容，右边预览与执行（右侧吸顶，滚左边时一直看得见） -->
+    <div class="dist-layout">
+      <div class="dist-col dist-col-main">
+        <!-- 1. 内容 -->
+        <div class="card" id="distContent">
+          <div class="card-head">
+            <div>
+              <h2>1 · 内容</h2>
+              <p class="card-sub">填写一次，按各平台规则自动适配标题、正文、话题与封面；支持把文件直接拖进来</p>
+            </div>
+            <div class="dist-content-tools">
+              <button class="btn btn-soft btn-sm" id="btnDistMaterial" aria-expanded="false" aria-controls="distMaterialBox" title="打开素材箱：把素材直接拖进视频 / 封面 / 图片框">素材箱</button>
+              <span class="muted-sm" id="distFileState">未选择视频</span>
+            </div>
+          </div>
+
+          <!-- 素材箱抽屉：与「待发布收件箱」的素材箱共用同一份素材表（materials.js）。
+               瓦片可以拖到下面的视频 / 封面 / 图片框，也可以点一下按类型直接填入。 -->
+          <div class="dist-material hidden" id="distMaterialBox" aria-label="素材箱">
+            <div class="dist-material-head">
+              <b>素材箱</b>
+              <span class="muted-sm" id="distMaterialHint">拖到视频 / 封面 / 图片框，或点一下直接填入</span>
+              <div class="dist-acc-tools">
+                <input type="search" id="distMaterialSearch" placeholder="搜索素材" aria-label="搜索素材" />
+                <select id="distMaterialType" aria-label="素材类型">
+                  <option value="all">全部类型</option>
+                  <option value="video">视频</option>
+                  <option value="image">图片</option>
+                  <option value="article">文章</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-ghost" id="btnDistMaterialRefresh">刷新</button>
+              </div>
+            </div>
+            <div class="material-grid dist-material-grid" id="distMaterialGrid">
+              <div class="material-grid-empty">正在加载素材…</div>
+            </div>
+          </div>
+
+          <div class="dist-form">
+            <div class="dist-field span-all">
+              <span class="field-label">内容类型</span>
+              <div class="dist-modes" id="distTypes">
+                <label class="mode-card active">
+                  <input type="radio" name="distType" value="video" checked />
+                  <div class="mode-copy"><b>视频</b><span>上传 1 个视频 + 可选封面</span></div>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="distType" value="imageText" />
+                  <div class="mode-copy"><b>图文</b><span>上传多张图片，最多 20 张</span></div>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="distType" value="article" />
+                  <div class="mode-copy"><b>文章</b><span>标题 + 正文，可添加配图</span></div>
+                </label>
+              </div>
+            </div>
+
+            <div class="dist-uploads span-all" id="distVideoBox">
+              <div class="dist-upload">
+                <label class="field-label" for="distVideo">视频文件（必填）</label>
+                <input id="distVideo" type="file" accept="video/*" />
+                <span class="muted-sm" id="distVideoName"></span>
+                <div class="dist-media-preview hidden" id="distVideoPreview">
+                  <div class="dist-media-preview-head"><b>视频预览</b><span>支持播放与全屏</span></div>
+                  <video id="distVideoPlayer" controls playsinline preload="metadata" aria-label="已导入视频预览"></video>
+                  <p class="dist-media-preview-error hidden" id="distVideoPreviewError" role="status">此视频无法在浏览器中预览，请使用本地播放器检查文件。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- 封面双槽：竖版 / 横版各一张，操作台按平台展示位统一分配。
+                 竖版裁成横版（或反过来）就在下面的裁剪器里做，不用另开修图软件。 -->
+            <div class="dist-cover-panel span-all" id="distCoverPanel">
+              <div class="dist-cover-panel-head">
+                <span class="field-label">封面 · 横竖分开设置</span>
+                <span class="pill pill-gray" id="distCoverBadge">未设置</span>
+                <span class="muted-sm" id="distCoverHint">两张都留空则由平台自动截帧</span>
+                <div class="dist-cover-tools">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnDistCoverCrop">竖版裁出横版</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnDistCoverClearAll">清空封面</button>
+                </div>
+              </div>
+              <div class="cover-slots" id="distCoverSlots">
+                <div class="cover-slot" data-cover-slot="portrait">
+                  <div class="cover-slot-head"><b>竖版</b><span>9:16 · 1080×1920</span></div>
+                  <div class="cover-slot-frame portrait" data-cover-frame="portrait" role="button" tabindex="0" aria-label="竖版封面：点击选择或裁剪">
+                    <img data-cover-img="portrait" alt="竖版封面预览" />
+                    <div class="cover-slot-empty" data-cover-empty="portrait"><b>拖入或点击</b><small>抖音 · 视频号 · 快手等</small></div>
+                  </div>
+                  <div class="cover-slot-actions">
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-crop="portrait">裁剪</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-view="portrait" disabled>大图</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-clear="portrait" disabled>清除</button>
+                  </div>
+                  <span class="cover-slot-name" data-cover-name="portrait"></span>
+                  <input type="file" id="distCoverPortrait" accept="image/*" class="cover-slot-input" aria-label="竖版封面文件" />
+                </div>
+                <div class="cover-slot" data-cover-slot="landscape">
+                  <div class="cover-slot-head"><b>横版</b><span>16:9 · 1920×1080</span></div>
+                  <div class="cover-slot-frame landscape" data-cover-frame="landscape" role="button" tabindex="0" aria-label="横版封面：点击选择或裁剪">
+                    <img data-cover-img="landscape" alt="横版封面预览" />
+                    <div class="cover-slot-empty" data-cover-empty="landscape"><b>拖入或点击</b><small>B 站 · 微博 · 头条 · 百家号等</small></div>
+                  </div>
+                  <div class="cover-slot-actions">
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-crop="landscape">裁剪</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-view="landscape" disabled>大图</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-cover-clear="landscape" disabled>清除</button>
+                  </div>
+                  <span class="cover-slot-name" data-cover-name="landscape"></span>
+                  <input type="file" id="distCoverLandscape" accept="image/*" class="cover-slot-input" aria-label="横版封面文件" />
+                </div>
+              </div>
+              <!-- 每个平台最终拿哪张封面：点一下可手动对调，规则与执行端共用 cover-resolve.js -->
+              <div class="cover-route" id="distCoverRoute"></div>
+            </div>
+
+            <!-- 素材规格校验：视频/封面方向、宽高比、分辨率、体积、时长，逐平台报告 -->
+            <div class="dist-media span-all" id="distMedia">
+              <div class="dist-media-head">
+                <span class="field-label">素材规格校验</span>
+                <span class="pill pill-gray" id="distMediaBadge">待校验</span>
+                <span class="muted-sm" id="distMediaSummary">选择视频后按目标平台自动校验</span>
+              </div>
+              <div class="dist-media-files" id="distMediaFiles"></div>
+              <div class="dist-media-errors" id="distMediaErrors" hidden></div>
+            </div>
+
+            <div class="dist-uploads hidden span-all" id="distImageBox">
+              <div class="dist-upload">
+                <label class="field-label" for="distImages" id="distImagesLabel">图片（至少 1 张，最多 20 张）</label>
+                <input id="distImages" type="file" accept="image/*" multiple />
+                <span class="muted-sm" id="distImagesName"></span>
+                <span class="muted-sm" id="distImagesHint"></span>
+                <ol class="dist-images-preview" id="distImagesPreview" aria-label="已选图片顺序" hidden></ol>
+                <span class="muted-sm">超过 10MB 的图片会在上传时自动缩小；封面超过 10MB 会先在本机压缩再上传。</span>
+              </div>
+            </div>
+
+            <div class="dist-field span-2">
+              <label class="field-label" for="distTitle">标题 <span class="muted-sm" id="distTitleCount">0 字</span></label>
+              <input id="distTitle" />
+            </div>
+
+            <div class="dist-field span-all schedule-picker">
+              <div class="schedule-heading"><label class="field-label" for="distScheduleMode">发布时间</label><span class="schedule-zone">北京时间 UTC+8</span></div>
+              <select id="distScheduleMode" aria-label="发布时机"><option value="immediate">立即执行</option><option value="scheduled">定时执行</option></select>
+              <input id="distSchedule" type="hidden" />
+              <div id="distSchedulePanel" hidden>
+                <div class="schedule-inputs"><label>日期<input id="distScheduleDate" type="date" aria-label="定时发布日期" /></label><label>时间<input id="distScheduleTime" type="time" step="60" aria-label="定时发布时间" /></label><button id="distScheduleClear" class="btn btn-ghost" type="button">取消定时</button></div>
+                <div class="schedule-shortcuts"><span>快捷选择</span><button type="button" data-schedule-quick="30">30 分钟后</button><button type="button" data-schedule-quick="60">1 小时后</button><button type="button" data-schedule-quick="120">2 小时后</button><button type="button" data-schedule-quick="tomorrow">明天 09:00</button></div>
+              </div>
+              <span class="muted-sm" id="distScheduleHint" role="status" aria-live="polite">任务创建后立即执行，无需选择时间</span>
+            </div>
+
+            <div class="dist-field span-all">
+              <label class="field-label" for="distDesc" id="distDescLabel">文案</label>
+              <div id="distArticleTools" class="article-import-tools hidden">
+                <button type="button" class="btn btn-ghost" id="distPasteArticle">粘贴图文</button>
+                <button type="button" class="btn btn-ghost" id="distImportWord">导入 Word</button>
+                <input type="file" id="distWordFile" accept=".docx,.doc" hidden />
+                <span class="muted-sm">可直接在正文按 Ctrl+V，或将 Word 拖到这里。</span>
+                <span class="article-import-status" id="distArticleImportStatus" role="status" aria-live="polite"></span>
+              </div>
+              <textarea id="distDesc" rows="4"></textarea>
+              <span class="muted-sm" id="distDescHint"></span>
+              <details id="distArticlePreviewWrap" class="article-import-preview hidden" open><summary>图文顺序预览</summary><div id="distArticlePreview"></div></details>
+            </div>
+
+            <div class="dist-field span-all">
+              <label class="field-label" for="distTopics">话题 <span class="muted-sm">用英文或中文逗号分隔，可带 #</span></label>
+              <input id="distTopics" />
+            </div>
+
+            <div class="dist-field span-all">
+              <div class="dist-acc-head">
+                <span class="field-label" id="distAccountsLabel">目标账号 <span class="muted-sm" id="distAccountSelection" role="status" aria-live="polite"></span></span>
+                <div class="dist-acc-tools">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnDistAll">全选</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnDistNone" title="清空全部已选账号，包含筛选外的账号">清空全部</button>
+                </div>
+              </div>
+              <div class="dist-acc-toolbar">
+                <div class="dist-acc-modes" role="group" aria-label="目标账号分组方式">
+                  <button type="button" data-dist-account-mode="name" aria-pressed="true">按名称</button>
+                  <button type="button" data-dist-account-mode="platform" aria-pressed="false">按平台</button>
+                </div>
+                <label class="dist-acc-picked"><input type="checkbox" id="distAccountsPicked" />仅看已选</label>
+                <div class="dist-acc-filters">
+                  <input type="search" id="distAccountSearch" placeholder="搜索昵称、分组或账号 ID" aria-label="搜索目标账号" aria-controls="distAccounts" />
+                  <select id="distAccountPlatform" aria-label="筛选目标平台" aria-controls="distAccounts"><option value="">全部平台</option></select>
+                </div>
+              </div>
+              <div class="dist-acc-filter-state"><span id="distAccountFilterSummary" role="status" aria-live="polite"></span><button type="button" id="btnDistResetFilters" hidden>重置筛选</button></div>
+              <div class="dist-accounts" id="distAccounts" role="group" aria-labelledby="distAccountsLabel"></div>
+              <div id="distSyncPlan"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dist-col dist-col-side">
+        <!-- 2. 适配预览 -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>2 · 适配预览</h2>
+              <p class="card-sub">按平台校验字数、话题数与封面比例；点平台名可在小窗口预览</p>
+            </div>
+            <button class="btn btn-soft btn-sm" id="btnDistPreview">预览</button>
+          </div>
+          <div class="dist-grid" id="distPreview">
+            <div class="empty" style="grid-column:1/-1"><b>还没有预览结果</b>填好内容与目标账号后点「预览」</div>
+          </div>
+        </div>
+
+        <!-- 3. 执行 -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>3 · 执行</h2>
+              <p class="card-sub" id="distRunSub">选择执行方式后开始，进度每 2 秒自动刷新</p>
+            </div>
+            <span class="pill pill-gray" id="distRunState">空闲</span>
+          </div>
+
+          <p class="manual-publishing-note" id="distManualPublishing" role="status" hidden></p>
+          <div class="dist-modes" id="distModes">
+            <label class="mode-card active" data-mode="preview">
+              <input type="radio" name="distMode" value="preview" checked />
+              <div>
+                <b>仅预览</b>
+                <span>只确认表单可定位、能填入，不上传不提交</span>
+              </div>
+            </label>
+            <label class="mode-card" data-mode="fill">
+              <input type="radio" name="distMode" value="fill" />
+              <div>
+                <b>填好待确认</b>
+                <span>上传并填好标题、正文、话题后停住，等你人工点发布</span>
+              </div>
+            </label>
+            <label class="mode-card" data-mode="submit">
+              <input type="radio" name="distMode" value="submit" />
+              <div>
+                <b>自动提交</b>
+                <span>填完直接点发布；状态不明时自动核对作品列表确认，无需手动点击</span>
+              </div>
+            </label>
+          </div>
+
+          <div class="dist-run">
+            <button class="btn btn-primary dist-run-btn" id="btnDistRun" disabled>开始分发</button>
+            <span class="muted-sm" id="distGuard">请选择视频、填写标题并勾选至少一个账号</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 当前任务（横跨整宽） -->
+    <div class="card dist-job-card">
+      <div class="card-head">
+        <div>
+          <h2>当前任务</h2>
+          <p class="card-sub" id="distJobSub">尚未开始，选好内容与账号后点「开始分发」</p>
+        </div>
+        <div class="dist-job-badges" id="distJobCounts"></div>
+      </div>
+      <div class="dist-progress hidden" id="distProgress">
+        <div class="dist-progress-bar"><i id="distProgressFill"></i></div>
+        <span class="muted-sm" id="distProgressText"></span>
+      </div>
+      <div class="table-wrap" id="distJobTable">
+        <div class="empty"><b>暂无进行中的任务</b>任务开始后会在这里显示每个账号的执行进度</div>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- ============ 工具箱 ============ -->
+  <!-- 非主力平台的专用工具都收在这里，不占主流程导航的位置。
+       目前只有星车场（汽车媒体内部 CMS）：它走 HTTP API 直连，不需要浏览器环境，
+       所以入口是独立的 /xccqc-live.html 和后台地址，而不是分发流程里的一个平台卡片。 -->
+  <section class="view hidden" id="view-tools">
+    <div class="kpi-row" id="toolKpiRow">
+      <div class="kpi">
+        <div class="kpi-label">后台连接</div>
+        <div class="kpi-value" id="xcState">—</div>
+        <div class="kpi-foot" id="xcIdentity">正在检测…</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">直播场次</div>
+        <div class="kpi-value" id="xcLiveCount">—</div>
+        <div class="kpi-foot">全部状态合计</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">视频</div>
+        <div class="kpi-value" id="xcVideoCount">—</div>
+        <div class="kpi-foot">含草稿与已发布</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">资讯</div>
+        <div class="kpi-value" id="xcNewsCount">—</div>
+        <div class="kpi-foot">含草稿与已发布</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>星车场 · 后台直连</h2>
+          <p class="card-sub">汽车媒体内部 CMS（admin.xccqc.net）· 走 HTTP API，不占用浏览器环境</p>
+        </div>
+        <button class="btn btn-ghost" id="xcRefreshBtn">刷新状态</button>
+      </div>
+      <div class="tool-grid" id="xcToolGrid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>接入说明</h2>
+          <p class="card-sub">给运维和后续接手的人看</p>
+        </div>
+      </div>
+      <div class="tool-note" id="xcNotes">
+        <p><b>凭据</b>：后台邮箱/密码存在 <code>data/xccqc.json</code>（含 token 缓存），有凭据即可用，不需要扫码或开窗口。</p>
+        <p><b>发布规则</b>：视频标题 6~30 汉字、简介 ≤100 字、封面必填、单文件 ≤2GB；资讯标题 6~30 字、分类必填、封面 1 或 3 张。</p>
+        <p><b>分发方式</b>：在一键分发里选中星车场账号即可，引擎走 <code>lib/publish-xccqc.js</code>（preview 只校验 / fill 发草稿 / submit 正式发布）。</p>
+        <p><b>已知限制</b>：资讯封面上传在草稿态读回为空（平台侧行为，待发布态验证）；视频超 5GB 无法直传。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 任务历史 ============ -->
+  <section class="view hidden" id="view-history">
+    <!-- 任务历史 -->
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>任务历史</h2>
+          <p class="card-sub">点击任务，在下方查看详情、分享链接与执行步骤；行尾 ✕ 可删除单条记录</p>
+        </div>
+        <div class="dist-acc-tools">
+          <button class="btn btn-ghost btn-sm" id="btnDistHistoryClear" title="清掉所有已结束的任务记录，保留执行中与定时队列中的任务">清理已结束</button>
+          <button class="btn btn-ghost btn-sm" id="btnDistHistory">重新加载</button>
+        </div>
+      </div>
+      <div class="job-history" id="distHistory">
+        <div class="empty">加载中…</div>
+      </div>
+    </div>
+
+    <div class="card" id="historyDetail">
+      <div class="card-head">
+        <div><h2>任务详情</h2><p class="card-sub" id="historyJobSub">从上方选择一条任务，查看执行结果与步骤</p></div>
+        <span class="pill pill-gray" id="historyRunState">未选择任务</span>
+      </div>
+      <div class="dist-job-badges" id="historyJobCounts"></div>
+      <div class="dist-progress hidden" id="historyProgress">
+        <div class="dist-progress-bar"><i id="historyProgressFill"></i></div>
+        <span class="muted-sm" id="historyProgressText"></span>
+      </div>
+      <div class="table-wrap" id="historyJobTable"><div class="empty"><b>请选择一条历史任务</b>在此查看每个账号的状态、分享链接及执行步骤</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 设置 ============ -->
+  <section class="view hidden" id="view-settings">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><div><h2>环境隔离机制</h2><p class="card-sub">每个账号一台"独立电脑"</p></div></div>
+        <div class="iso-list" id="isoList"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>运行信息</h2><p class="card-sub">内核、目录与采集适配器</p></div></div>
+        <div class="kv-list" id="runtimeList"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div><h2>操作日志</h2><p class="card-sub">最近 60 条，含启动、采集与异常</p></div>
+        <button class="btn btn-ghost" id="btnRefreshLogs">刷新</button>
+      </div>
+      <div class="log-list" id="logList"></div>
+    </div>
+
+    <div class="card danger-card">
+      <div class="card-head">
+        <div><h2>数据维护</h2><p class="card-sub">示例账号带「示例数据」标记，与真实采集数据分开管理</p></div>
+      </div>
+      <div class="danger-row">
+        <button class="btn btn-ghost" id="btnPurgeDemo">只清理示例账号</button>
+        <button class="btn btn-danger-ghost" id="btnResetDemo">清空全部账号</button>
+        <span class="muted-sm">「只清理示例」保留真实账号；「清空全部」会连各账号浏览器目录（Cookie / 缓存）一起删除，不可恢复</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 抽屉：账号详情 -->
+<div class="drawer-mask hidden" id="drawerMask"></div>
+<aside class="drawer hidden" id="drawer">
+  <div class="drawer-head">
+    <div id="drawerTitle"></div>
+    <button class="icon-btn" id="drawerClose">✕</button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</aside>
+
+<!-- 弹窗：新建账号 -->
+<div class="modal-mask hidden" id="modalMask">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>新建账号环境</h2>
+      <button class="icon-btn" id="modalClose">✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label">主页链接或平台关键词（选填，自动识别平台）</label>
+      <div class="detect-row">
+        <input id="fDetect" />
+        <span class="detect-badge" id="detectBadge">等待输入</span>
+      </div>
+      <p class="muted-sm detect-tip">支持身份同步的平台会自动读取昵称；未同步时显示平台及待同步提示。标注“手动发布”的平台请在其窗口操作。</p>
+
+      <label class="field-label">选择平台</label>
+      <div class="platform-pick" id="platformPick"></div>
+
+      <div class="form-row">
+        <div class="field">
+          <label class="field-label">分组</label>
+          <input id="fGroup" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label">备注</label>
+        <input id="fNote" />
+      </div>
+
+      <label class="field-label">独立代理（可选，推荐填写以保证出口 IP 隔离）</label>
+      <div class="form-row three">
+        <div class="field"><input id="fProxyServer" /></div>
+        <div class="field"><input id="fProxyUser" /></div>
+        <div class="field"><input id="fProxyPass" type="password" /></div>
+      </div>
+
+      <details class="advanced">
+        <summary>高级：指纹种子</summary>
+        <p class="muted-sm">同一 seed 永远生成同一套指纹，便于换机迁移时复现环境。留空则随机生成。</p>
+        <input id="fSeed" />
+      </details>
+    </div>
+    <div class="modal-foot">
+      <span class="muted-sm">创建后打开平台窗口，请完成登录；支持身份同步的平台会读取昵称和头像，登录态保存在独立目录</span>
+      <div>
+        <button class="btn btn-ghost" id="modalCancel">取消</button>
+        <button class="btn btn-primary" id="modalSubmit">创建环境</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗：爆款内容详情 -->
+<div class="modal-mask hidden" id="detailMask" role="dialog" aria-modal="true" aria-label="内容详情">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>内容详情</h2>
+      <button class="icon-btn" id="detailClose">✕</button>
+    </div>
+    <div class="modal-body" id="detailBody"></div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="csvExportMask" role="dialog" aria-modal="true" aria-labelledby="csvExportTitle">
+  <div class="modal">
+    <div class="modal-head"><h2 id="csvExportTitle">选择导出信息</h2><button class="icon-btn" id="csvExportClose" aria-label="关闭导出设置">✕</button></div>
+    <div class="modal-body">
+      <p class="card-sub" id="csvExportScope"></p>
+      <div class="csv-scope" id="csvExportScopeGroup" role="radiogroup" aria-label="导出范围">
+        <label class="csv-scope-option"><input type="radio" name="csvExportScope" value="selected"/><span>仅导出勾选的作品</span><small id="csvScopeSelectedCount"></small></label>
+        <label class="csv-scope-option"><input type="radio" name="csvExportScope" value="all"/><span>导出当前表格全部作品</span><small id="csvScopeAllCount"></small></label>
+      </div>
+      <label class="csv-refresh-option"><input type="checkbox" id="csvRefreshFirst" checked/>导出前刷新账号数据（默认开启）</label>
+      <label class="csv-refresh-option csv-capture-option"><input type="checkbox" id="csvCaptureScreenshots" aria-describedby="csvCaptureHint"/>截图作品后台数据，导出含图片的 Excel</label>
+      <p class="csv-capture-hint" id="csvCaptureHint">按导出范围逐个打开账号后台，确认作品后截图列表中的数据行，图片放入对应作品行；需要登录或未找到作品时，在表格中保留原因。未勾选时导出 CSV。</p>
+      <div class="csv-fields-toolbar"><button class="btn btn-sm btn-ghost" id="csvFieldsAll">全选字段</button><button class="btn btn-sm btn-ghost" id="csvFieldsNone">清空字段</button><span class="muted-sm" id="csvFieldsCount"></span></div>
+      <div class="csv-fields-grid" id="csvExportFields"></div>
+      <p class="csv-export-status" id="csvExportStatus" role="status" aria-live="polite"></p>
+    </div>
+    <div class="modal-foot"><span class="muted-sm">仅导出勾选的字段，记住本次字段选择</span><div><button class="btn btn-ghost" id="csvExportCancel">取消</button><button class="btn btn-primary" id="csvExportConfirm">刷新并导出 CSV</button></div></div>
+  </div>
+</div>
+<dialog class="dist-cover-dialog" id="distCoverDialog" aria-labelledby="distCoverDialogTitle">
+  <div class="dist-cover-dialog-head">
+    <h2 id="distCoverDialogTitle">封面预览</h2>
+    <button type="button" class="icon-btn" id="distCoverDialogClose" aria-label="关闭封面预览">✕</button>
+  </div>
+  <img id="distCoverDialogImage" alt="封面大图" />
+</dialog>
+
+<!-- 封面裁剪器：把竖版取景裁成横版（或反过来），输出 JPG 后写回对应槽位 -->
+<dialog class="cover-studio-dialog" id="coverStudioDialog" aria-labelledby="coverStudioTitle">
+  <div class="cover-studio-head">
+    <h2 id="coverStudioTitle">裁剪封面</h2>
+    <button type="button" class="icon-btn" id="coverStudioClose" aria-label="关闭裁剪器">✕</button>
+  </div>
+  <div class="cover-studio-body">
+    <div class="cover-studio-ratios" id="coverStudioRatios" role="group" aria-label="输出比例"></div>
+    <div class="cover-studio-stage" id="coverStudioStage">
+      <canvas id="coverStudioCanvas" aria-label="封面裁剪画布"></canvas>
+    </div>
+    <div class="cover-studio-zoom">
+      <span>缩放</span>
+      <input type="range" id="coverStudioZoom" min="100" max="500" step="1" value="100" aria-label="缩放比例" />
+      <span id="coverStudioZoomText">100%</span>
+      <button type="button" class="btn btn-sm btn-ghost" id="coverStudioReset">复位</button>
+    </div>
+    <p class="cover-studio-meta" id="coverStudioMeta"></p>
+  </div>
+  <div class="cover-studio-foot">
+    <span class="muted-sm" id="coverStudioHint">拖动图片调整位置，滚轮缩放；输出 JPG，不会放大原图</span>
+    <div>
+      <button type="button" class="btn btn-ghost" id="coverStudioCancel">取消</button>
+      <button type="button" class="btn btn-primary" id="coverStudioApply">应用裁剪</button>
+    </div>
+  </div>
+</dialog>
+<div class="toasts" id="toasts"></div>
+<script src="cover-guidance.js"></script>
+<script src="media-spec-core.js"></script>
+<script src="cover-resolve.js"></script>
+<script src="cover-studio.js"></script>
+<script src="account-groups.js"></script>
+<script src="schedule-picker.js"></script>
+<script src="clipboard-rtf.js"></script>
+<script src="article-import.js"></script>
+<script src="platform-sync.js"></script>
+<script src="app.js"></script>
+<script src="inbox.js"></script>
+<script src="materials.js"></script>
+<script src="platform-window.js"></script>
+<script src="storage.js"></script>
+</body>
+</html>

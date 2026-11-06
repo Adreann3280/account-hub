@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>星车场直播管理 · account-hub</title>
+<link rel="stylesheet" href="/styles.css" />
+<style>
+  /* styles.css 的 body 是给左侧栏布局用的（flex + overflow:hidden），这里要改成普通文档流 */
+  body.xccqc-page { display: block; overflow: auto; background: var(--bg); }
+  .xc-wrap { max-width: 1440px; margin: 0 auto; padding: 24px 24px 60px; }
+  .xc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
+  .xc-title { font-size: 20px; font-weight: 700; margin: 0 0 6px; }
+  .xc-sub { color: var(--muted); font-size: 13px; }
+  .xc-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px; margin-bottom: 16px; }
+  .xc-status { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-size: 13px; background: var(--brand-soft); color: var(--brand-dark); }
+  .xc-status.bad { background: var(--danger-soft); color: var(--danger); }
+  .xc-status i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .xc-filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .xc-filters label { color: var(--text-2); font-size: 13px; }
+  .xc-btn { height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line-strong); background: #fff; cursor: pointer; transition: .15s; }
+  .xc-btn:hover { border-color: var(--brand); color: var(--brand); }
+  .xc-btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .xc-btn.primary:hover { background: var(--brand-dark); }
+  .xc-btn.mini { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+  .xc-btn.danger { color: var(--danger); border-color: #f2c7c7; }
+  .xc-table { width: 100%; border-collapse: collapse; }
+  .xc-table th, .xc-table td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; font-size: 13px; vertical-align: middle; }
+  .xc-table th { color: var(--muted); font-weight: 500; background: #fafbfd; white-space: nowrap; }
+  .xc-table tbody tr:hover { background: #fafbff; }
+  .xc-cover { width: 72px; height: 42px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); background: #f2f4f8; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; line-height: 18px; white-space: nowrap; }
+  .tag.s1 { background: var(--ok-soft); color: var(--ok); }
+  .tag.s2 { background: var(--brand-soft); color: var(--brand-dark); }
+  .tag.s3 { background: #eef0f4; color: #5a6272; }
+  .tag.s4 { background: var(--warn-soft); color: var(--warn); }
+  .tag.s6 { background: #f1f2f5; color: #6b7280; }
+  .xc-pager { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; color: var(--text-2); }
+  .xc-empty { text-align: center; color: var(--muted); padding: 40px 0; }
+  .xc-modal { position: fixed; inset: 0; background: rgba(16, 24, 40, .45); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50; }
+  .xc-modal.open { display: flex; }
+  .xc-modal-box { background: #fff; border-radius: var(--radius); box-shadow: var(--shadow-lg); width: min(760px, 100%); max-height: 86vh; overflow: auto; padding: 20px 22px; }
+  .xc-modal-box h3 { margin: 0 0 14px; font-size: 16px; }
+  .xc-modal-close { float: right; border: 0; background: none; font-size: 20px; cursor: pointer; color: var(--muted); line-height: 1; }
+  .xc-form-row { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  .xc-field { flex: 1 1 220px; display: flex; flex-direction: column; gap: 5px; }
+  .xc-field span { font-size: 12px; color: var(--muted); }
+  .xc-field .req { color: var(--danger); }
+  .xc-kv { display: grid; grid-template-columns: 132px 1fr; gap: 8px 12px; font-size: 13px; }
+  .xc-kv b { color: var(--muted); font-weight: 500; }
+  .xc-kv code { background: #f5f7fa; padding: 2px 6px; border-radius: 5px; word-break: break-all; font-size: 12px; }
+  .xc-toast { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); background: #161b22; color: #fff; padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; z-index: 99; }
+  .xc-toast.show { opacity: 1; }
+  .xc-toast.bad { background: var(--danger); }
+</style>
+</head>
+<body class="xccqc-page">
+<div class="xc-wrap">
+  <div class="xc-head">
+    <div>
+      <h1 class="xc-title">星车场 · 直播管理</h1>
+      <div class="xc-sub">数据来自 admin.xccqc.net 后台接口（/v1/live/*），不走浏览器</div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span class="xc-status" id="statusChip"><i></i><span id="statusText">正在检查登录…</span></span>
+      <button class="xc-btn primary" id="btnCreate">新建直播</button>
+    </div>
+  </div>
+
+  <div class="xc-card">
+    <div class="xc-filters">
+      <label>状态</label>
+      <select id="fState">
+        <option value="0">全部</option>
+        <option value="1">直播中</option>
+        <option value="2">预告</option>
+        <option value="3">回放</option>
+        <option value="4">断流</option>
+        <option value="6">已结束</option>
+      </select>
+      <input id="fHid" placeholder="房间号" style="width:130px" />
+      <input id="fTitle" placeholder="直播标题" style="width:170px" />
+      <input id="fNick" placeholder="主播名称" style="width:130px" />
+      <button class="xc-btn primary" id="btnSearch">查询</button>
+      <button class="xc-btn" id="btnReset">重置</button>
+    </div>
+  </div>
+
+  <div class="xc-card" style="padding:0;overflow:hidden">
+    <div style="overflow:auto">
+      <table class="xc-table">
+        <thead>
+          <tr>
+            <th style="width:120px">房间号</th>
+            <th style="width:76px">状态</th>
+            <th>标题</th>
+            <th style="width:88px">封面</th>
+            <th style="width:120px">开播时间</th>
+            <th style="width:120px">结束时间</th>
+            <th style="width:110px">主播</th>
+            <th style="width:88px">观看人数</th>
+            <th style="width:246px">操作</th>
+          </tr>
+        </thead>
+        <tbody id="tbody">
+          <tr><td colspan="9" class="xc-empty">加载中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="xc-pager">
+    <span id="pageInfo">—</span>
+    <span>
+      <button class="xc-btn mini" id="btnPrev">上一页</button>
+      <button class="xc-btn mini" id="btnNext">下一页</button>
+    </span>
+  </div>
+</div>
+
+<div class="xc-modal" id="modal">
+  <div class="xc-modal-box">
+    <button class="xc-modal-close" id="modalClose">×</button>
+    <h3 id="modalTitle">详情</h3>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div class="xc-toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+  var state = { page: 1, total: 0, pageSize: 20, rows: [] };
+
+  var STATE_TEXT = { 1: '直播中', 2: '预告', 3: '回放', 4: '断流', 6: '已结束' };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function toast(msg, bad) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.className = 'xc-toast show' + (bad ? ' bad' : '');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { t.className = 'xc-toast'; }, 2600);
+  }
+  function api(path, opts) {
+    opts = opts || {};
+    return fetch(path, {
+      method: opts.method || 'GET',
+      headers: opts.body ? { 'Content-Type': 'application/json' } : {},
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    }).then(function (r) {
+      return r.json().then(function (j) {
+        if (r.status === 401 || j.relogin) throw new Error(j.error || '后台登录失效，请重新配置凭据');
+        if (!r.ok || j.ok === false) throw new Error(j.error || ('请求失败 ' + r.status));
+        return j;
+      });
+    });
+  }
+
+  /* ---------- 登录状态 ---------- */
+  function loadStatus() {
+    api('/api/xccqc/status').then(function (j) {
+      var chip = $('statusChip');
+      if (j.configured && j.identity) {
+        chip.className = 'xc-status';
+        $('statusText').textContent = '已连接 · ' + (j.identity.username || j.identity.email) +
+          '（' + (j.identity.roles || []).join(', ') + '）';
+      } else {
+        chip.className = 'xc-status bad';
+        $('statusText').textContent = '未配置凭据';
+        openCredentialForm();
+      }
+    }).catch(function (e) {
+      $('statusChip').className = 'xc-status bad';
+      $('statusText').textContent = e.message;
+    });
+  }
+
+  function openCredentialForm() {
+    openModal('配置星车场后台凭据',
+      '<div class="xc-form-row">' +
+      '<label class="xc-field"><span>后台邮箱 <b class="req">*</b></span><input id="credEmail" placeholder="xxx@xccqc.net" /></label>' +
+      '<label class="xc-field"><span>后台密码 <b class="req">*</b></span><input id="credPass" type="password" placeholder="密码" /></label>' +
+      '</div>' +
+      '<div style="margin-top:8px"><button class="xc-btn primary" id="btnCredSave">保存并验证</button></div>');
+    $('btnCredSave').onclick = function () {
+      var email = $('credEmail').value.trim();
+      var password = $('credPass').value;
+      if (!email || !password) return toast('邮箱和密码都要填', true);
+      this.disabled = true;
+      api('/api/xccqc/credentials', { method: 'POST', body: { email: email, password: password } })
+        .then(function () { toast('凭据已保存'); closeModal(); loadStatus(); loadList(1); })
+        .catch(function (e) { toast(e.message, true); })
+        .then(function () { var b = $('btnCredSave'); if (b) b.disabled = false; });
+    };
+  }
+
+  /* ---------- 列表 ---------- */
+  function loadList(page) {
+    state.page = page || 1;
+    var q = new URLSearchParams();
+    q.set('state', $('fState').value);
+    if ($('fHid').value.trim()) q.set('hid', $('fHid').value.trim());
+    if ($('fTitle').value.trim()) q.set('title', $('fTitle').value.trim());
+    if ($('fNick').value.trim()) q.set('nickname', $('fNick').value.trim());
+    q.set('page', state.page);
+    q.set('limit', state.pageSize);
+
+    $('tbody').innerHTML = '<tr><td colspan="9" class="xc-empty">加载中…</td></tr>';
+    api('/api/xccqc/live?' + q.toString()).then(function (j) {
+      state.rows = j.list || [];
+      state.total = j.total || 0;
+      renderRows();
+    }).catch(function (e) {
+      $('tbody').innerHTML = '<tr><td colspan="9" class="xc-empty">' + esc(e.message) + '</td></tr>';
+    });
+  }
+
+  function renderRows() {
+    var rows = state.rows;
+    if (!rows.length) {
+      $('tbody').innerHTML = '<tr><td colspan="9" class="xc-empty">没有符合条件的数据</td></tr>';
+    } else {
+      var now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      $('tbody').innerHTML = rows.map(function (r) {
+        var st = Number(r.state);
+        var nick = (r.user && r.user.nickname) || '';
+        var views = (Number(r.view_num) || 0) + (Number(r.view_num_sys) || 0);
+        var canStart = st === 2 || (st === 6 && String(r.end_time || '') > now);
+        var ops = '<button class="xc-btn mini" data-act="detail" data-hid="' + esc(r.hid) + '">详情</button> ';
+        ops += '<button class="xc-btn mini" data-act="interact" data-hid="' + esc(r.hid) + '">互动</button> ';
+        if (canStart) ops += '<button class="xc-btn mini" data-act="start" data-hid="' + esc(r.hid) + '">转直播中</button> ';
+        if (st === 1 || st === 4) ops += '<button class="xc-btn mini" data-act="offline" data-hid="' + esc(r.hid) + '">下播</button> ';
+        if (st === 3) ops += '<button class="xc-btn mini danger" data-act="delete" data-hid="' + esc(r.hid) + '">删除</button>';
+        return '<tr>' +
+          '<td><span title="' + esc(r.hid) + '">' + esc(String(r.hid || '').slice(0, 8)) + '…</span></td>' +
+          '<td><span class="tag s' + st + '">' + esc(STATE_TEXT[st] || ('状态' + st)) + '</span></td>' +
+          '<td>' + esc(r.title) + '</td>' +
+          '<td>' + (r.cover ? '<img class="xc-cover" src="' + esc(r.cover) + '" loading="lazy" />' : '—') + '</td>' +
+          '<td>' + esc(r.start_time || '') + '</td>' +
+          '<td>' + esc(r.end_time || '') + '</td>' +
+          '<td>' + esc(nick || '无') + '</td>' +
+          '<td>' + views + '</td>' +
+          '<td>' + ops + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+    var totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    $('pageInfo').textContent = '共 ' + state.total + ' 条 · 第 ' + state.page + ' / ' + totalPages + ' 页';
+    $('btnPrev').disabled = state.page <= 1;
+    $('btnNext').disabled = state.page >= totalPages;
+  }
+
+  /* ---------- 行操作 ---------- */
+  $('tbody').addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    var act = btn.getAttribute('data-act');
+    var hid = btn.getAttribute('data-hid');
+    if (act === 'detail') return showDetail(hid);
+    if (act === 'interact') return showInteract(hid);
+    if (act === 'start') {
+      if (!confirm('确定把这场直播转为「直播中」吗？')) return;
+      return doAction('/api/xccqc/live/' + encodeURIComponent(hid) + '/start', 'POST', '已转为直播中');
+    }
+    if (act === 'offline') {
+      if (!confirm('确定要下播吗？')) return;
+      return doAction('/api/xccqc/live/' + encodeURIComponent(hid) + '/offline', 'POST', '已下播');
+    }
+    if (act === 'delete') {
+      if (!confirm('确定要删除这条回放吗？')) return;
+      return doAction('/api/xccqc/live/' + encodeURIComponent(hid), 'DELETE', '已删除');
+    }
+  });
+
+  function doAction(url, method, okMsg) {
+    api(url, { method: method })
+      .then(function () { toast(okMsg); loadList(state.page); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function showDetail(hid) {
+    api('/api/xccqc/live/' + encodeURIComponent(hid)).then(function (j) {
+      var d = j.data || j.live || j;
+      var plays = d.play_urls || {};
+      var rows = [
+        ['房间号', d.hid],
+        ['标题', d.title],
+        ['状态', STATE_TEXT[Number(d.state)] || d.state],
+        ['主播', (d.user && d.user.nickname) || '无'],
+        ['开播时间', d.start_time + (d.real_start_time ? '（实际 ' + d.real_start_time + '）' : '')],
+        ['结束时间', d.end_time + (d.real_end_time ? '（实际 ' + d.real_end_time + '）' : '')],
+        ['观看人数(系统)', d.view_num_sys],
+        ['介绍', d.description],
+        ['M 站地址', d.m_url],
+        ['推流地址', d.push_url],
+        ['rtmp', plays.rtmp],
+        ['hls', plays.hls],
+        ['flv', plays.flv],
+      ];
+      openModal('直播详情', '<div class="xc-kv">' + rows.map(function (r) {
+        return '<b>' + r[0] + '</b><span>' + (r[1] ? '<code>' + esc(r[1]) + '</code>' : '—') + '</span>';
+      }).join('') + '</div>');
+    }).catch(function (e) { toast(e.message, true); });
+  }
+
+  function showInteract(hid, page) {
+    page = page || 1;
+    api('/api/xccqc/live/' + encodeURIComponent(hid) + '/interact?page=' + page).then(function (j) {
+      var c = j.count || {};
+      var list = j.list || [];
+      var head = '<div style="margin-bottom:12px;color:var(--text-2)">共 <b>' + (c.user_count || 0) +
+        '</b> 个用户看过，产生 <b>' + (c.count_num || 0) + '</b> 条互动</div>';
+      var table = '<table class="xc-table"><thead><tr><th>用户</th><th>内容</th><th>进入时间</th><th>离开时间</th></tr></thead><tbody>' +
+        (list.length ? list.map(function (r) {
+          return '<tr><td>' + esc((r.user && r.user.nickname) || '') + '</td><td>' + esc(r.content) +
+            '</td><td>' + esc(r.start_time || '') + '</td><td>' + esc(r.end_time || '') + '</td></tr>';
+        }).join('') : '<tr><td colspan="4" class="xc-empty">暂无互动</td></tr>') +
+        '</tbody></table>';
+      var pager = '<div class="xc-pager"><span>共 ' + (j.total || 0) + ' 条</span><span>' +
+        '<button class="xc-btn mini" id="irPrev">上一页</button> <button class="xc-btn mini" id="irNext">下一页</button></span></div>';
+      openModal('直播互动', head + table + pager);
+      $('irPrev').onclick = function () { showInteract(hid, Math.max(1, page - 1)); };
+      $('irNext').onclick = function () { showInteract(hid, page + 1); };
+    }).catch(function (e) { toast(e.message, true); });
+  }
+
+  /* ---------- 新建 ---------- */
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function toLocalInput(d) {
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function toApiTime(v) { return String(v || '').replace('T', ' ').slice(0, 16); }
+
+  function openCreate() {
+    var now = new Date();
+    var start = toLocalInput(now);
+    var end = toLocalInput(new Date(now.getTime() + 2 * 3600 * 1000));
+    api('/api/xccqc/live/defaults').then(function (j) {
+      var users = j.users || [];
+      var options = users.map(function (u) {
+        return '<option value="' + esc(u.hid) + '">' + esc(u.nickname) + '（' + esc(String(u.hid).slice(0, 8)) + '）</option>';
+      }).join('');
+      openModal('新建直播',
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>直播标题 <b class="req">*</b>（≤25 字）</span><input id="nTitle" maxlength="25" placeholder="请输入 25 个汉字以内的标题" /></label>' +
+        '<label class="xc-field"><span>主播 <b class="req">*</b></span><select id="nUser">' + options + '</select></label>' +
+        '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>封面图地址 <b class="req">*</b>（16:9，1080×608）</span><input id="nCover" placeholder="https://file.xccqc.net/..." /></label>' +
+        '<label class="xc-field"><span>观看人数 <b class="req">*</b></span><input id="nViews" type="number" min="0" value="0" /></label>' +
+        '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>开播时间 <b class="req">*</b></span><input id="nStart" type="datetime-local" value="' + start + '" /></label>' +
+        '<label class="xc-field"><span>结束时间 <b class="req">*</b></span><input id="nEnd" type="datetime-local" value="' + end + '" /></label>' +
+        '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>屏幕方向</span><select id="nScreen"><option value="1">横屏</option><option value="2">竖屏</option></select></label>' +
+        '<label class="xc-field"><span>开播类型</span><select id="nCate"><option value="1">推流</option><option value="2">拉流</option></select></label>' +
+        '<label class="xc-field"><span>生成回放</span><select id="nRecord"><option value="1">生成</option><option value="2">不生成</option></select></label>' +
+        '<label class="xc-field"><span>推荐位</span><select id="nRecom">' + Array.from({ length: 11 }, function (_, i) {
+          return '<option value="' + i + '">' + (i === 0 ? '暂不选择' : i) + '</option>';
+        }).join('') + '</select></label>' +
+        '</div>' +
+        '<div class="xc-form-row" id="nPushRow" style="display:none">' +
+        '<label class="xc-field"><span>拉流地址（第三方推流地址）</span><input id="nPush" placeholder="rtmp://..." /></label>' +
+        '</div>' +
+        '<div style="margin-top:10px"><button class="xc-btn primary" id="btnCreateSave">创建</button>' +
+        '<span style="margin-left:10px;color:var(--muted);font-size:12px">创建后状态为「预告」，可在列表里点「转直播中」开播</span></div>');
+      $('nCate').onchange = function () { $('nPushRow').style.display = this.value === '2' ? 'flex' : 'none'; };
+      $('btnCreateSave').onclick = function () {
+        var body = {
+          title: $('nTitle').value.trim(),
+          user_hid: $('nUser').value,
+          cover: $('nCover').value.trim(),
+          view_num_sys: Number($('nViews').value) || 0,
+          start_time: toApiTime($('nStart').value),
+          end_time: toApiTime($('nEnd').value),
+          screen_type: Number($('nScreen').value),
+          cate: Number($('nCate').value),
+          is_need_record: Number($('nRecord').value),
+          recom_num: Number($('nRecom').value),
+        };
+        if (body.cate === 2) body.push_url = $('nPush').value.trim();
+        var miss = ['title', 'user_hid', 'cover', 'start_time', 'end_time'].filter(function (k) { return !body[k]; });
+        if (miss.length) return toast('还差：' + miss.join('、'), true);
+        if (body.start_time <= new Date().toISOString().slice(0, 16).replace('T', ' ')) return toast('开始时间不能早于当前时间', true);
+        if (body.end_time <= body.start_time) return toast('结束时间必须晚于开始时间', true);
+        this.disabled = true;
+        var self = this;
+        api('/api/xccqc/live', { method: 'POST', body: body })
+          .then(function () { toast('已创建'); closeModal(); loadList(1); })
+          .catch(function (e) { toast(e.message, true); })
+          .then(function () { self.disabled = false; });
+      };
+    }).catch(function (e) { toast(e.message, true); });
+  }
+
+  /* ---------- 弹层 ---------- */
+  function openModal(title, html) {
+    $('modalTitle').textContent = title;
+    $('modalBody').innerHTML = html;
+    $('modal').classList.add('open');
+  }
+  function closeModal() { $('modal').classList.remove('open'); }
+
+  $('modalClose').onclick = closeModal;
+  $('modal').addEventListener('click', function (e) { if (e.target === $('modal')) closeModal(); });
+
+  /* ---------- 事件绑定 ---------- */
+  $('btnSearch').onclick = function () { loadList(1); };
+  $('btnReset').onclick = function () {
+    $('fState').value = '0'; $('fHid').value = ''; $('fTitle').value = ''; $('fNick').value = '';
+    loadList(1);
+  };
+  $('btnPrev').onclick = function () { if (state.page > 1) loadList(state.page - 1); };
+  $('btnNext').onclick = function () {
+    var totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    if (state.page < totalPages) loadList(state.page + 1);
+  };
+  $('btnCreate').onclick = openCreate;
+  ['fHid', 'fTitle', 'fNick'].forEach(function (id) {
+    $(id).addEventListener('keydown', function (e) { if (e.key === 'Enter') loadList(1); });
+  });
+
+  loadStatus();
+  loadList(1);
+})();
+</script>
+</body>
+</html>

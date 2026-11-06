@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>平台发布预览 · AccountHub</title>
+<link rel="stylesheet" href="platform-preview.css"/>
+</head>
+<body>
+<header><div><span class="eyebrow">AccountHub · 平台发布预览</span><h1 id="platformName">正在打开预览…</h1></div><button id="refreshPreview">刷新预览</button></header>
+<main>
+ <p class="note">此处展示按平台规则适配的内容，最终效果以平台为准。修改主窗口内容后，请刷新预览。</p>
+ <section id="manualPublishingNotice" class="warning" role="status" hidden></section>
+ <section><h2>发送账号</h2><div id="accounts"></div></section>
+ <section id="platformSyncPlan" class="platform-sync-preview" role="status" aria-live="polite"></section>
+ <section id="previewContent"><div id="media"></div><h2 id="previewTitle"></h2><p id="previewDesc"></p><div id="topics"></div><div id="warnings"></div><div id="manualActions" class="actions" hidden><button id="copyTitle">复制标题</button><button id="copyBody">复制正文与话题</button></div></section>
+ <section id="status" role="status" aria-live="polite"></section>
+</main>
+<footer><div><strong id="sendScope">请勾选接收账号</strong><p id="sendHint">点击发送后将提交到上方勾选的账号</p></div><div class="actions"><button id="nextPreview" hidden>准备下一条</button><button id="viewTask" hidden>查看任务</button><button id="sendPreview" class="primary" disabled>发送</button></div></footer>
+<script src="platform-preview.js"></script>
+</body></html>

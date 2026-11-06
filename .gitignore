@@ -1,0 +1,23 @@
+# 运行时数据：含 59 个真实账号的 Cookie / 登录态 profile、上传素材、数据库
+# 绝对不要提交，体积 8.2GB 且含明文凭据
+data/
+
+# 依赖
+node_modules/
+
+# 日志与调试产物
+logs/
+shots/
+tmp-sniff/
+tmp-titles/
+tmp-xccqc/
+*.log
+
+# IDE / 工具缓存（内含架构笔记，迁移到 docs/ 后再删）
+.workbuddy/
+.logs/
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
