@@ -134,9 +134,14 @@ function buildForm(accountIds, opts) {
     console.log('PASS ③ 缺横版时降级为竖版兜底并提示裁剪：' + fb[0].reason.slice(0, 40) + '…');
 
     /* ④ 存档内容（/run 写进 job.content 的形态）过最终闸门时结论一致 */
+    // 存档形态里 covers 的每一项都必须带 path —— 发布引擎要按 path 读文件。
+    // 不要复用 /preview 的响应：那是给人看的摘要，不含 path，拿它构造 content 会被
+    // validateContent 当成"没有封面"而跳过槽位分配。
+    const portraitFile = { name: 'cover-3x4.png', path: path.join(SAMPLES, 'cover-3x4.png'), width: 1080, height: 1440 };
+    const landscapeFile = { name: 'cover-16x9.png', path: path.join(SAMPLES, 'cover-16x9.png'), width: 1920, height: 1080 };
     const content = {
-      cover: r1.covers.portrait,
-      covers: r1.covers,
+      cover: portraitFile,
+      covers: { portrait: portraitFile, landscape: landscapeFile },
       coverRoute: { douyin: 'landscape' },
       video: { name: 'v.mp4', path: path.join(SAMPLES, 'test-vertical.mp4'), width: 1080, height: 1920, durationSec: 20 },
     };
@@ -147,7 +152,7 @@ function buildForm(accountIds, opts) {
     assert.equal(finalBili.errors.length, 0, '双封面齐备时不该有硬性错误');
     // 只有竖版的存档：B 站兜底用竖版，且不因此拦发送
     const onlyPortrait = mediaSpec.validateContent(
-      Object.assign({}, content, { covers: { portrait: r3.covers.portrait }, coverRoute: {} }),
+      Object.assign({}, content, { covers: { portrait: portraitFile }, coverRoute: {} }),
       getPlatform('bilibili')
     );
     assert.equal(onlyPortrait.assignments.bilibili.slot, 'portrait');

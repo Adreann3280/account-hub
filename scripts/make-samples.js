@@ -26,6 +26,19 @@ async function shot(brow, w, h, file, label) {
   await page.close();
 }
 
+/** 用 ffmpeg-static 生成 3 秒 1080×1920 竖版纯色视频；失败返回 false，由调用方退化处理 */
+function makeVideo(out) {
+  const { spawnSync } = require('child_process');
+  let ffmpeg;
+  try { ffmpeg = require('ffmpeg-static'); } catch (e) { return false; }
+  if (!ffmpeg || !fs.existsSync(ffmpeg)) return false;
+  const r = spawnSync(ffmpeg, [
+    '-y', '-f', 'lavfi', '-i', 'color=c=0x2c62f6:s=1080x1920:d=3:r=25',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-t', '3', out,
+  ], { timeout: 120000 });
+  return r.status === 0 && fs.existsSync(out) && fs.statSync(out).size > 1024;
+}
+
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
   const brow = await chromium.launch({ executablePath: browserMod.EXEC.path, headless: true });
@@ -33,12 +46,17 @@ async function shot(brow, w, h, file, label) {
   await shot(brow, 1920, 1080, path.join(OUT, 'cover-16x9.png'), 'HORIZONTAL COVER');
   await brow.close();
 
-  // 占位视频：仅让上传链路有文件可传，内容不是有效视频
+  // 测试视频：必须能过上传层的文件头校验、最好还能被 ffprobe 读出宽高时长。
+  // 以前这里写的是纯文本占位符，媒体校验上线后直接被 415 拒掉，
+  // test-cover-dispatch / test-inbox-image-original 因此长期红着。
   const mp4 = path.join(OUT, 'test-vertical.mp4');
   if (!fs.existsSync(mp4)) {
-    const buf = Buffer.alloc(256 * 1024);
-    buf.write('AccountHub placeholder media - 仅用于上传链路测试', 0, 'utf8');
-    fs.writeFileSync(mp4, buf);
+    if (!makeVideo(mp4)) {
+      // 退化方案：至少给一个合法的 ftyp box 头，能过魔数校验（ffprobe 仍读不出时长）
+      console.warn('ffmpeg 不可用，退化为带合法文件头的占位视频');
+      const head = Buffer.from('000000206674797069736f6d0000020069736f6d69736f32617663316d703431', 'hex');
+      fs.writeFileSync(mp4, Buffer.concat([head, Buffer.alloc(256 * 1024)]));
+    }
   }
   for (const f of ['cover-3x4.png', 'cover-16x9.png', 'test-vertical.mp4']) {
     const p = path.join(OUT, f);

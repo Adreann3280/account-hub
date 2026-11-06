@@ -37,7 +37,8 @@ async function upload(width, height, pending, withCover = false) {
   form.set('images', new Blob([png(width, height)], { type: 'image/png' }), uid + '.png');
   if (withCover) {
     form.set('cover', new Blob([png(width, height)], { type: 'image/png' }), uid + '.png');
-    form.set('video', new Blob([Buffer.alloc(1024)], { type: 'video/mp4' }), 'fixture.mp4');
+    // 必须用真实 MP4 字节：上传层会读文件头校验格式，全零 buffer 会被判 415。
+    form.set('video', new Blob([fs.readFileSync(path.join(__dirname, '..', 'data', 'samples', 'test-vertical.mp4'))], { type: 'video/mp4' }), 'fixture.mp4');
   }
   const response = await fetch(base + '/api/inbox', { method: 'POST', body: form });
   const result = await response.json(); assert.equal(response.status, 200, JSON.stringify(result)); return result;
