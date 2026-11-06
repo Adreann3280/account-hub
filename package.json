@@ -5,6 +5,8 @@
   "description": "基于浏览器内核的多账号环境管理平台：12 平台隔离、采集、一键分发（视频/图文/纯文章，支持拖拽与定时）、按出口 IP 分组",
   "main": "server.js",
   "scripts": {
+    "test": "node scripts/run-all.js",
+    "test:browser": "node scripts/run-all.js --browser",
     "test-platform-sync": "node scripts/test-platform-sync-plan.js && node scripts/test-platform-sync-probe.js && node scripts/test-platform-sync-service.js && node scripts/test-platform-sync-engines.js && node scripts/test-platform-sync-http.js && node scripts/test-platform-sync-ui.js",
     "test-article-import": "node scripts/test-article-layout.js && node scripts/test-word-import.js && node scripts/test-clipboard-rtf.js && node scripts/test-article-import-http.js && node scripts/test-article-import-ui.js && node scripts/test-article-images.js",
     "test-article-images": "node scripts/test-article.js && node scripts/test-article-images-http.js && node scripts/test-article-images-ui.js && node scripts/test-article-images.js",
