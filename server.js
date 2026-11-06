@@ -2073,6 +2073,8 @@ process.on('uncaughtException', (error) => {
 /* ---------------- 启动 ---------------- */
 
 const server = app.listen(PORT, '127.0.0.1', () => {
+  // 凭据文件里是明文密码，启动时补一次权限收紧（修复历史上被继承成 Authenticated Users 可读）
+  try { require('./lib/xccqc').hardenCredentialFile(); } catch (e) { console.warn('[init] 凭据权限收紧失败：' + e.message); }
   uploadCleanup.start();
   platformSync.start();
   for (const job of store.load().jobs || []) if (['pending', 'queued', 'running', 'scheduled'].includes(job.status) && !job.nativeSyncEnabled) {
