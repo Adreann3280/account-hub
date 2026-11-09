@@ -189,20 +189,30 @@ async function mergeTests() {
 
 function pageFixture(payloads, options = {}) {
   const f = fixture();
-  let handler, index = 0;
+  const perPage = !Array.isArray(payloads);
+  f.pageScrolls = {};
+  let handler, index = 0, currentPage = '';
   const emitNext = async () => {
-    if (index >= payloads.length) return;
-    const value = payloads[index++];
-    await handler({ url: () => platform.homeUrl + '/list',
+    const queue = perPage ? payloads[currentPage] || [] : payloads;
+    if (index >= queue.length) return;
+    const value = queue[index++];
+    await handler({ url: () => value.responseUrl || platform.homeUrl + '/list',
       status: () => value.httpStatus || 200, headers: () => ({}),
       json: async () => {
         if (value.failJson) throw Error('fixture interrupted response');
         return Object.hasOwn(value, 'json') ? value.json : value;
       } });
   };
-  const page = { goto: async () => { await emitNext(); },
+  const page = { goto: async url => {
+    currentPage = new URL(url).pathname;
+    if (perPage) index = 0;
+    await emitNext();
+  },
     on: (name, fn) => { assert.equal(name, 'response'); handler = fn; }, off: () => {},
-    waitForTimeout: async () => {}, evaluate: async () => { await emitNext(); },
+    waitForTimeout: async () => {}, evaluate: async () => {
+      f.pageScrolls[currentPage] = (f.pageScrolls[currentPage] || 0) + 1;
+      await emitNext();
+    },
     mouse: { wheel: async () => {} }, close: async () => {} };
   f.ctx.newPage = async () => page;
   f.ctx.on = () => { throw Error('context-wide responses may belong to a different account tab'); };
@@ -259,6 +269,39 @@ async function pageTests() {
   console.log('PASS reconciliation page sniff: full/empty totals, idle/repeat/mismatched total/error protection, recent boundary and missing entrance');
 }
 
+async function pageEntranceIsolationTests() {
+  const newsUrl = platform.homeUrl + '/manage/newslist';
+  const videoUrl = platform.homeUrl + '/manage/videolist';
+  const adapter = {
+    pageUrls: [platform.homeUrl + '/articles', platform.homeUrl + '/videos'],
+    match: /\/(?:newslist|videolist)$/,
+    matchPage: (pageUrl, responseUrl) => /\/videos$/.test(pageUrl)
+      ? /\/videolist$/.test(responseUrl || '') : /\/newslist$/.test(responseUrl || ''),
+  };
+  const article = response([old('article-old')], { total: 1, responseUrl: newsUrl });
+  const delayedArticle = response([old('article-delayed')], { total: 1, responseUrl: newsUrl });
+
+  const missingVideo = pageFixture({
+    '/articles': [article], '/videos': [delayedArticle],
+  }, adapter);
+  protectedRows(missingVideo, await missingVideo.collect.collectAccount(account));
+  assert.ok(missingVideo.pageScrolls['/videos'] >= 1,
+    'a delayed old article response cannot stop scrolling the video entrance');
+
+  const actualVideo = pageFixture({
+    '/articles': [article],
+    '/videos': [delayedArticle,
+      response([work('video-current')], { total: 2, more: true, responseUrl: videoUrl }),
+      response([old('video-old')], { total: 2, more: true, responseUrl: videoUrl })],
+  }, adapter);
+  confirmed(actualVideo, await actualVideo.collect.collectAccount(account),
+    ['article-old', 'article-delayed', 'video-current', 'video-old']);
+  assert.equal(actualVideo.pageScrolls['/videos'], 2,
+    'only a response from the video endpoint can complete its recent window');
+  assert.deepEqual(ids(actualVideo.writes), ['video-current']);
+  console.log('PASS reconciliation entrance isolation: delayed article response cannot complete or stop the video entrance; actual video evidence is required');
+}
+
 function saveTests() {
   const partial = fixture();
   const window = partial.collect.refreshWindow({ refreshScope: 'all' });
@@ -288,5 +331,8 @@ function saveTests() {
   });
 }
 
-(async () => { await cursorTests(); await offsetTests(); await mergeTests(); await pageTests(); await saveTests(); })()
+(async () => {
+  await cursorTests(); await offsetTests(); await mergeTests(); await pageTests();
+  await pageEntranceIsolationTests(); await saveTests();
+})()
   .catch(error => { console.error(error); process.exitCode = 1; });
