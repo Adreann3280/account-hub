@@ -28,7 +28,8 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - run: npm ci
+      # Source packaging and update tests do not execute native media binaries.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify stable tag, main ancestry, source and data exclusions
         run: node scripts/verify-release.js
       - run: npm run test:updates

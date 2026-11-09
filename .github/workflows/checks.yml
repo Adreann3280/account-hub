@@ -26,7 +26,8 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci
+      # These checks use synthetic Git repositories and HTTP fixtures, with no media binaries.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify version, syntax and excluded data
         run: node scripts/verify-release.js
       - name: Isolated version update regression

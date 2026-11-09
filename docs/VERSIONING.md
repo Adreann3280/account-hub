@@ -44,6 +44,8 @@ git push origin main --follow-tags
 
 推送 `main` 会运行 Source checks。推送稳定版本标签会运行 Release，检查标签与包版本一致、提交属于 `origin/main`、源码语法及敏感路径排除，再运行隔离的更新测试。工作流不会连接真实平台账号或执行发布脚本。
 
+这些检查只使用 JavaScript、模拟 Git 仓库和本地 HTTP，因此 CI 安装依赖时跳过安装脚本，不下载或执行 FFmpeg 等媒体程序。实际安装与更新仍执行完整的 `npm ci`；媒体功能和真实平台适配需另行验证。
+
 Release 成功后创建 GitHub Release，附带以下文件：
 
 - `account-hub-vX.Y.Z-source.zip`：`git archive HEAD` 生成的已提交源码。
