@@ -39,8 +39,8 @@
       ...(check ? { headers: { 'content-type': 'application/json' }, body: '{}' } : {}),
       signal: AbortSignal.timeout(check ? 45000 : 10000),
     });
-    if (response.status === 404) throw new Error('版本服务尚未加载，请重启 AccountHub 后重试。');
     const result = await response.json().catch(() => ({}));
+    if (response.status === 404 && !result.code) throw new Error('版本服务尚未加载，请重启 AccountHub 后重试。');
     if (!response.ok || result.ok === false) throw new Error(result.error || '无法获取版本信息，请稍后重试。');
     if (typeof result.currentVersion !== 'string') throw new Error('版本服务尚未就绪，请重启 AccountHub 后重试。');
     return result;
