@@ -11,6 +11,7 @@ const original = store.createAccount({ platform: 'xiaohongshu', nickname: '', gr
 original.createdAt = '2026-01-01T00:00:00.000Z';
 store.updateAccount(original.id, { platformProfile: { id: 'user-123', name: '原昵称', avatar: '/avatars/original.png', at: '2026-01-01T00:00:00.000Z' } });
 store.upsertContents(original.id, original.platform, [{ extId: 'same-post', title: '同一作品', publishedAt: '2026-01-02T00:00:00.000Z', shareUrl: 'https://example.invalid/saved', stats: { views: 1 } }], 'live');
+store.listContents({ accountId: original.id })[0].collectedAt = '2026-01-02T00:00:00.000Z';
 store.upsertMetrics(original.id, [{ date: '2026-01-02', views: 1 }]);
 
 const duplicate = store.createAccount({ platform: 'xiaohongshu', nickname: '', group: '新分组', note: '重复添加时补充的备注' });
@@ -20,6 +21,7 @@ store.upsertContents(duplicate.id, duplicate.platform, [
   { extId: 'same-post', title: '同一作品', publishedAt: '2026-01-02T00:00:00.000Z', stats: { views: 9 } },
   { extId: 'duplicate-only', title: '重复记录独有作品', publishedAt: '2026-01-03T00:00:00.000Z', stats: { views: 2 } },
 ], 'live');
+for (const content of store.listContents({ accountId: duplicate.id })) content.collectedAt = '2026-01-03T00:00:00.000Z';
 store.upsertMetrics(duplicate.id, [{ date: '2026-01-02', views: 9 }, { date: '2026-01-03', views: 2 }]);
 store.createJob({ title: '合并任务', status: 'finished', items: [
   { accountId: original.id, status: 'success', message: '已发布', steps: [{ name: '原账号', ok: true }] },

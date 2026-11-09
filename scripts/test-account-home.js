@@ -77,6 +77,10 @@ ok(weibo.url === 'https://weibo.com/u/1234567890' && weibo.source === 'derived' 
 const weiboPrefer = home.resolveHomeLink('weibo', { platformProfile: { homeId: '7654321', id: '1111111' } });
 ok(weiboPrefer.url === 'https://weibo.com/u/7654321', '微博：homeId 优先于 platformProfile.id');
 ok(home.resolveHomeLink('bilibili', { platformProfile: { id: '354612345' } }).url === 'https://space.bilibili.com/354612345', 'B 站：mid 拼出 space 链接');
+const bilibiliLongMid = home.resolveHomeLink('bilibili', { platformProfile: { id: '3546393664817572' } }, {
+  contents: [{ url: 'https://www.bilibili.com/video/BV1CYtc62Ehf' }],
+});
+ok(bilibiliLongMid.url === 'https://space.bilibili.com/3546393664817572' && bilibiliLongMid.source === 'derived', 'B 站：16 位 mid 生成主页并优先于作品代替');
 ok(home.resolveHomeLink('baijiahao', { platformProfile: { id: '1734000000000' } }).url === 'https://baijiahao.baidu.com/u?app_id=1734000000000', '百家号：app_id 拼接');
 ok(home.resolveHomeLink('autohome', { platformProfile: { id: '12345678' } }).url === 'https://i.autohome.com.cn/12345678', '汽车之家：用户 ID 拼接');
 ok(home.resolveHomeLink('dongchedi', { platformProfile: { id: '98765432101' } }).url === 'https://www.dongchedi.com/user/98765432101', '懂车帝：用户 ID 拼接');
@@ -103,6 +107,7 @@ const zhihuHash = home.resolveHomeLink('zhihu', { platformProfile: { id: '0f3a9b
 ok(zhihuHash.reason === 'id_unconfirmed' && zhihuHash.url === '', '知乎：hash id 不被当成 url_token');
 ok(zhihuHash.reason === 'id_unconfirmed', '知乎：缺 homeId 时 id_unconfirmed');
 ok(home.resolveHomeLink('bilibili', { platformProfile: { id: 'abc' } }).reason === 'id_unconfirmed', 'B 站：非数字 mid 判为 id_unconfirmed');
+ok(home.resolveHomeLink('bilibili', { platformProfile: { id: '35463936648175720' } }).reason === 'id_unconfirmed', 'B 站：超过 16 位的 mid 判为 id_unconfirmed');
 
 /* ---------- 手工值优先 / 非法手工值回落 ---------- */
 

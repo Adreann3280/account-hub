@@ -62,6 +62,9 @@ for (const p of DOMESTIC_PLATFORMS) for (const contentType of ['video', 'imageTe
 }
 const dependencies = { fs: { existsSync: () => false }, path, os: require('node:os'),
   'playwright-core': { chromium: {} }, './inject': {}, './fingerprint': {}, './platforms': { getPlatform },
+  // browser.js 现在会引入人类化等待（human-pacing）做节流；沙箱的 require 白名单必须同步，
+  // 否则这里抛 "Error: ./human-pacing"，测试压根跑不到断言。
+  './human-pacing': { humanizeWaits: (v) => v },
   './authlike': require('../lib/authlike'), './store': {} };
 const sandbox = { module: { exports: {} }, process: { env: {} }, require(id) { if (!dependencies[id]) throw Error(id); return dependencies[id]; } };
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/browser.js'), 'utf8'), sandbox);

@@ -14,6 +14,8 @@ function loadBrowser(platform) {
     'playwright-core': { chromium: {} }, './inject': {}, './fingerprint': {},
     './platforms': { getPlatform: () => platform }, './authlike': require('../lib/authlike'), './store': {},
     './collect-policy': require('../lib/collect-policy'),
+    // 浏览器出口统一套的等待抖动（真实实现，纯函数）
+    './human-pacing': require('../lib/human-pacing'),
   };
   const sandbox = { module: { exports: {} }, process: { env: {} }, console,
     require(id) { if (!(id in dependencies)) throw new Error('Unexpected dependency: ' + id); return dependencies[id]; } };

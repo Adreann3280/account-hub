@@ -81,6 +81,9 @@ const rejects = (buffer, code, filename = 'fixture.docx') => assert.rejects(impo
     assert.ok(Array.isArray(result.messages));
     const plain = await importWord(docx({ body: paragraph('纯文字段落') }), { filename: 'text.docx' });
     assert.equal(plain.html, '<p>纯文字段落</p>');
+    const rich = await importWord(docx({ body: '<w:p><w:r><w:rPr><w:b/><w:u w:val="single"/><w:i/></w:rPr><w:t>加粗下划线斜体</w:t></w:r></w:p>' }));
+    assert.match(rich.html, /<strong>/); assert.match(rich.html, /<u>/); assert.match(rich.html, /<em>/);
+    assert.match(rich.html, /加粗下划线斜体/);
     assert.equal((await importWord(docx(), { filename: path.join(temp, 'never-read.docx') })).html, '<p>Fixture article</p>', 'filename is metadata, never an input file path');
     const jpeg = await importWord(docx({ body: '<w:p>' + drawing('photo') + '</w:p>',
       relationships: [{ id: 'photo', target: 'media/photo.jpg' }], images: [{ name: 'photo.jpg', data: JPEG }] }));

@@ -8,7 +8,7 @@ const { collectAccount, searchAccount, ADAPTERS } = require('./lib/collect');
 const { policy: collectPolicy } = require('./lib/collect-policy');
 const enqueueCollect = require('./lib/collect-queue').createCollectQueue((acc, opts) =>
   opts.screenshotContent
-    ? require('./lib/content-screenshots').captureContentScreenshot(opts.screenshotContent)
+    ? require('./lib/content-screenshots').captureContentScreenshot(opts.screenshotContent, { signal: opts.signal })
     : collectAccount(acc, opts));
 const { PLATFORMS, getPlatform, supportsContentType, CONTENT_TYPE_LABELS } = require('./lib/platforms');
 const { buildFingerprint, summarize } = require('./lib/fingerprint');
@@ -22,6 +22,8 @@ const platformSync = require('./lib/platform-sync');
 const accountWatch = require('./lib/account-watch');
 const accountHome = require('./lib/account-home');
 const homeLinkProbe = require('./lib/home-link-probe');
+// 专有平台（星车场这类走 HTTP 接口的内部后台）：默认不进一键分发，需在 /proprietary.html 显式勾选
+const proprietary = require('./lib/proprietary');
 
 const app = express();
 const PORT = Number(process.env.AH_PORT || 5178);
@@ -36,32 +38,18 @@ app.use('/api', (req, res, next) => {
 app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
+// 路由里抛出的异常统一在这里收口。响应已经发出去（比如下载/流式输出中途失败）时
+// 不能再写第二次响应，只留一行日志。
 const wrap = (fn) => (req, res) => {
   Promise.resolve(fn(req, res)).catch((e) => {
+    // 兼容 throw '字符串' / throw undefined 这类非 Error 抛出
+    const message = e && e.message ? String(e.message) : String(e);
+    if (res.headersSent) return console.error('[api] 响应已发出后报错', req.method, req.originalUrl, message, e);
     console.error('[api]', e);
-    const status = Number.isInteger(e.status) && e.status >= 400 && e.status <= 599 ? e.status : 500;
-    res.status(status).json({ ok: false, error: e.message, ...(e.code ? { code: e.code } : {}) });
+    const status = Number.isInteger(e && e.status) && e.status >= 400 && e.status <= 599 ? e.status : 500;
+    res.status(status).json({ ok: false, error: message, ...(e && e.code ? { code: e.code } : {}) });
   });
 };
-
-// Apply before content validation so stale clients cannot enqueue manual-only platforms.
-function manualPublishingTargets(accountIds) {
-  return accountIds.map(accountId => {
-    const account = store.getAccount(accountId);
-    const platform = account && getPlatform(account.platform);
-    return platform && platform.publishingMode === 'manual'
-      ? { accountId, platform: platform.id, message: platform.publishingNotice } : null;
-  }).filter(Boolean);
-}
-
-function rejectManualPublishing(req, res, targets) {
-  discardUploads(req);
-  return res.status(422).json({
-    ok: false, code: 'MANUAL_PUBLISH_REQUIRED',
-    error: targets[0].message + ' 请取消勾选该平台后再执行其他账号。',
-    manualTargets: targets,
-  });
-}
 
 /* ---------------- 元信息 ---------------- */
 
@@ -93,15 +81,154 @@ app.get('/api/meta', (req, res) => {
   });
 });
 
+/* ---------------- 服务自身（状态 / 重启） ---------------- */
+
+const serviceControl = require('./lib/service-control');
+require('./lib/updates').registerRoutes(app, wrap);
+
+// 控制台左下角「⟳ 重启服务」的状态行：前端靠 pid 是否变化判断新代码是否生效，
+// runningJobs/runningItems 用来在确认弹窗里说清楚「会打断什么」。
+app.get('/api/system/info', wrap(async (req, res) => {
+  const info = serviceControl.info();
+  let runningJobs = 0, runningItems = 0;
+  try {
+    for (const job of (store.load() || {}).jobs || []) {
+      if (!job || job.status !== 'running') continue;
+      runningJobs++;
+      for (const item of job.items || []) if (item && item.status === 'running') runningItems++;
+    }
+  } catch (e) {
+    // 统计只是弹窗里的提示文案，读库失败不能把「服务是否活着」这个接口拖死
+    console.error('[api] 统计运行中任务失败', e && e.message);
+  }
+  res.json(Object.assign({}, info, { runningJobs, runningItems }));
+}));
+
+// 重启：服务先拉一个「接管进程」（新的 node，独立 stdio），再走正常 shutdown。
+// confirm 必须是布尔 true —— 这个操作会关掉所有账号浏览器并中断发布，
+// 不能让 JSON 里漏个字段就随手触发。
+// restarting 是防重入闸门：双击按钮会并发发出两个请求，第二次进来时旧进程还在，
+// 若不拦住就会起两个接管进程抢同一个端口。
+let restarting = false;
+app.post('/api/system/restart', wrap((req, res) => {
+  const b = req.body || {};
+  if (b.confirm !== true) {
+    return res.status(400).json({ ok: false, code: 'CONFIRM_REQUIRED', error: '重启服务需要显式确认（confirm:true）' });
+  }
+  if (restarting) {
+    return res.status(409).json({ ok: false, code: 'RESTART_IN_PROGRESS', error: '已经在重启中，请稍候' });
+  }
+  restarting = true;
+  // delayMs 只是前端文案用的名义值：接管进程不固定 sleep，而是在 listen 拿到
+  // EADDRINUSE 时自己 1 秒一次重试（最多 45 次），所以旧进程关得慢也不会停摆。
+  const delayMs = 8000;
+  // 顺序是硬要求：先把接管进程拉起来，再关自己。反过来接管进程还没起、旧进程先退出，
+  // 服务就停了没人接管。也正因为要先 spawn，失败时还能回 500；所以 spawn 放在响应之前，
+  // 不用 res.on('finish')（keep-alive 连接上 finish 不一定及时触发）。
+  let spawned;
+  try {
+    spawned = serviceControl.spawnRestart({ delayMs });
+    console.log('[system] 接管进程已启动（PID ' + (spawned.pid || '?') + '），日志：' + spawned.logPath);
+  } catch (e) {
+    // spawn 失败时不会走 shutdown，闸门必须放开，否则这个进程再也重启不了
+    restarting = false;
+    console.error('[system] 启动接管进程失败，已取消本次重启：', e);
+    return res.status(500).json({ ok: false, code: e.code || 'RESTART_FAILED', error: e.message });
+  }
+  res.json({ ok: true, pid: process.pid, port: PORT, restarting: true, delayMs });
+  // 固定延时，等响应刷出去再关浏览器 / flush 数据库 / server.close。
+  // shutdown() 自己带 12 秒硬兜底，这里只负责把「万一它 reject」也变成明确退出。
+  setTimeout(() => {
+    // 最坏情况的拦网：接管进程要是刚起来就死了（路径权限、node 缺失、被杀软拦），
+    // 还继续 shutdown 就等于「把唯一活着的服务关掉」—— 用户只能手动重开。
+    // 前端会走到 60 秒超时并提示双击 启动.bat，但至少这里不主动把服务弄死。
+    if (spawned.pid && !serviceControl.isAlive(spawned.pid)) {
+      restarting = false;
+      console.error('[system] 接管进程已退出（PID ' + spawned.pid + '），取消本次重启，服务继续运行。请查看 ' + spawned.logPath);
+      return;
+    }
+    shutdown().catch((e) => {
+      console.error('[system] 关闭失败，强制退出：', e);
+      try { store.flush(); } catch (_) {}
+      process.exit(1);
+    });
+  }, 400);
+}));
+
 /* ---------------- 账号 ---------------- */
 
-app.get('/api/platform-sync', (req, res) => res.json({ ok: true, accounts: platformSync.status() }));
+const bitbrowser = require('./lib/bitbrowser');
+const bitIsolation = require('./lib/bitbrowser-isolation');
+
+app.get('/api/bitbrowser/settings', wrap((req, res) => res.json({ ok: true, ...bitbrowser.getSettings() })));
+app.post('/api/bitbrowser/settings', wrap((req, res) => {
+  if (store.listAccounts().some(acc => acc.browserBinding && (browser.isOpening(acc.id) || browser.isRunning(acc.id)))) {
+    return res.status(409).json({ ok: false, error: '请先关闭已绑定账号窗口，再修改比特 API 配置' });
+  }
+  res.json({ ok: true, ...bitbrowser.saveSettings(req.body || {}) });
+}));
+app.post('/api/bitbrowser/health', wrap(async (req, res) => {
+  await bitbrowser.health();
+  res.json({ ok: true, ...bitbrowser.getSettings() });
+}));
+app.get('/api/bitbrowser/profiles', wrap(async (req, res) => {
+  const result = await bitbrowser.listProfiles({ page: Number(req.query.page || 0), pageSize: Number(req.query.pageSize || 100), name: req.query.name || '' });
+  res.json({ ok: true, ...result });
+}));
+
+function assertBindingEditable(acc) {
+  if (browser.isRunning(acc.id) || browser.isOpening(acc.id)) throw bitIsolation.isolationError('请先关闭该账号浏览器，再修改环境绑定');
+}
+
+app.post('/api/accounts/:id/bitbrowser', wrap(async (req, res) => {
+  const acc = store.getAccount(req.params.id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  if (getPlatform(acc.platform)?.engine === 'xccqc-api') return res.status(400).json({ ok: false, error: '该平台使用独立 HTTP 接口，不支持绑定浏览器环境' });
+  assertBindingEditable(acc);
+  const binding = await bitIsolation.prepareBinding(req.body?.profileId, acc.id);
+  assertBindingEditable(acc);
+  if (store.getAccount(acc.id) !== acc) throw bitIsolation.isolationError('账号已变更，请刷新后重新绑定');
+  bitIsolation.assertUniqueProfile(binding.profileId, acc.id);
+  const next = store.updateAccount(acc.id, { browserBinding: binding, networkIsolation: null,
+    egressIp: null, egressIpAt: null, egressIpSource: null, egressIpRegion: '', loginState: 'unknown', lastLoginCheckAt: null });
+  store.flush();
+  store.addLog(acc.id, 'bitbrowser', '已绑定比特环境 ' + binding.profileName + '，等待实际出口验证', 'info');
+  res.json({ ok: true, account: decorate(next) });
+}));
+app.delete('/api/accounts/:id/bitbrowser', wrap((req, res) => {
+  const acc = store.getAccount(req.params.id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  assertBindingEditable(acc);
+  const next = store.updateAccount(acc.id, { browserBinding: null, networkIsolation: null,
+    egressIp: null, egressIpAt: null, egressIpSource: null, egressIpRegion: '', loginState: 'unknown', lastLoginCheckAt: null });
+  store.flush();
+  res.json({ ok: true, account: decorate(next) });
+}));
+app.post('/api/accounts/:id/bitbrowser/check', wrap(async (req, res) => {
+  const acc = store.getAccount(req.params.id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  if (!acc.browserBinding) return res.status(400).json({ ok: false, error: '账号尚未绑定比特浏览器环境' });
+  const result = await require('./lib/ip').probeEgressIp(acc);
+  if (!result.ok) return res.status(409).json({ ok: false, error: result.reason });
+  res.json({ ...result, account: decorate(store.getAccount(acc.id)) });
+}));
+
+app.get('/api/platform-sync', (req, res) => res.json({ ok: true, accounts: platformSync.status(), progress: platformSync.progress() }));
 app.post('/api/platform-sync/refresh', wrap(async (req, res) => {
   const b = req.body || {}, contentType = ['video', 'imageText', 'article'].includes(b.contentType) ? b.contentType : 'video';
   const ids = Array.isArray(b.accountIds) ? b.accountIds.map(String) : store.listAccounts().map(account => account.id);
   if (ids.length > 1000) return res.status(400).json({ ok: false, error: '每次最多查询1000个账号' });
   await platformSync.refresh(ids, contentType);
   res.json({ ok: true, accounts: platformSync.status() });
+}));
+// 账号管理界面的「刷新同步关系」：异步点火，前端轮询 GET /api/platform-sync 拿进度
+app.post('/api/platform-sync/refresh-all', wrap(async (req, res) => {
+  const b = req.body || {};
+  const accountIds = Array.isArray(b.accountIds) && b.accountIds.length ? b.accountIds.map(String) : null;
+  const contentTypes = Array.isArray(b.contentTypes) ? b.contentTypes.map(String) : null;
+  const result = platformSync.refreshAll({ accountIds, contentTypes });
+  if (!result.started) return res.status(409).json({ ok: false, error: result.reason, progress: result.progress });
+  res.json({ ok: true, started: true, progress: result.progress });
 }));
 app.post('/api/distribute/sync-plan', (req, res) => {
   const b = req.body || {};
@@ -136,6 +263,8 @@ function decorate(acc) {
     loginState: acc.platform === 'xccqc'
       ? (require('./lib/xccqc').hasCredential() ? 'logged_in' : 'logged_out')
       : acc.loginState,
+    // 专有平台标记：前端据此决定"是否受「调用专有外部链接」开关控制"
+    proprietary: !!(platform && platform.proprietary),
     summary: store.accountSummary(acc.id),
   });
 }
@@ -159,7 +288,7 @@ app.get('/api/accounts/:id', (req, res) => {
   res.json({ ok: true, account: decorate(acc), contents, metrics });
 });
 
-app.post('/api/accounts', (req, res) => {
+app.post('/api/accounts', wrap(async (req, res) => {
   const b = req.body || {};
   if (b.overrides && Object.hasOwn(b.overrides, 'seed')) return res.status(400).json({ ok: false, error: '请使用独立的种子字段，不能在指纹覆盖项中修改种子' });
   if (!b.platform || !getPlatform(b.platform)) {
@@ -172,6 +301,16 @@ app.post('/api/accounts', (req, res) => {
   if (store.listAccounts().some(a => !a.deleted && a.fingerprint?.seed === fp.seed)) {
     return res.status(409).json({ ok: false, error: '指纹种子已被其他账号使用，请使用新的种子或留空自动生成' });
   }
+  let binding;
+  if (b.browserBinding) {
+    if (b.browserBinding.provider !== 'bitbrowser') return res.status(400).json({ ok: false, error: '浏览器绑定类型无效' });
+    if (getPlatform(b.platform)?.engine === 'xccqc-api') return res.status(400).json({ ok: false, error: '该平台不支持绑定浏览器环境' });
+    binding = await bitIsolation.prepareBinding(b.browserBinding.profileId);
+    bitIsolation.assertUniqueProfile(binding.profileId);
+    if (store.listAccounts().some(a => !a.deleted && a.fingerprint?.seed === fp.seed)) {
+      return res.status(409).json({ ok: false, error: '指纹种子已被其他账号使用，请使用新的种子或留空自动生成' });
+    }
+  }
   const acc = store.createAccount({
     platform: b.platform,
     nickname: '',
@@ -179,11 +318,12 @@ app.post('/api/accounts', (req, res) => {
     note: b.note,
     proxy: b.proxy,
     fingerprint: fp,
+    browserBinding: binding,
   });
   fs.mkdirSync(store.profileDir(acc.id), { recursive: true });
   store.addLog(acc.id, 'create', `新建账号 ${accountDisplayName(acc)}（${getPlatform(b.platform).name}），指纹种子 ${seed}`, 'success');
   res.json({ ok: true, account: decorate(acc) });
-});
+}));
 
 app.patch('/api/accounts/:id', (req, res) => {
   const acc = store.getAccount(req.params.id);
@@ -191,6 +331,9 @@ app.patch('/api/accounts/:id', (req, res) => {
   const b = req.body || {};
   if (b.overrides && Object.hasOwn(b.overrides, 'seed')) return res.status(400).json({ ok: false, error: '请使用重新生成指纹的种子字段，不能在覆盖项中修改种子' });
   const patch = {};
+  if (acc.browserBinding && (b.proxy !== undefined || b.regenerateFingerprint || b.overrides || b.egressIp !== undefined)) {
+    return res.status(409).json({ ok: false, error: '已绑定比特环境，请在比特浏览器中配置代理与指纹，出口 IP 由实际验证记录' });
+  }
   if ((b.proxy !== undefined || b.regenerateFingerprint || b.overrides) && (browser.isRunning(acc.id) || browser.isOpening(acc.id))) {
     return res.status(409).json({ ok: false, error: '请先关闭该账号浏览器，再修改代理或指纹，避免声明值与实际环境不一致' });
   }
@@ -227,6 +370,154 @@ app.patch('/api/accounts/:id', (req, res) => {
   const next = store.updateAccount(acc.id, patch);
   res.json({ ok: true, account: decorate(next) });
 });
+
+/* ---------------- 专有平台（自家后台 + 外部链接） ----------------
+   星车场这类平台不发大众平台，但也不该被"全选"顺手带上：
+   默认不参与一键分发，必须在 /proprietary.html 里显式勾选（全局开关 + 平台开关两道闸，
+   判定逻辑唯一收口在 lib/proprietary.js#allows，前端只读不被信任）。
+   这里的路由只负责拼展示字段与调唯一的配置层，不重复实现任何判定。 */
+
+/** 各专有平台对外的后台链接。只有这里一处口径，前端不再自己拼 URL。 */
+const PROPRIETARY_LINKS = {
+  xccqc: [
+    { label: '后台首页', url: 'https://admin.xccqc.net/' },
+    { label: '视频列表', url: 'https://admin.xccqc.net/#/video/videoList' },
+    { label: '资讯列表', url: 'https://admin.xccqc.net/#/Information/informationList' },
+    { label: '直播管理', url: '/xccqc-live.html' },
+  ],
+};
+
+/** 凭据状态：只回布尔，绝不把邮箱/密码/token 明文带到前端 */
+function proprietaryCredentialState(platform) {
+  if (!platform || platform.engine !== 'xccqc-api') return { hasEmail: false, hasPassword: false, hasToken: false };
+  try {
+    const xccqc = require('./lib/xccqc');
+    const cred = xccqc.readCred();
+    return {
+      hasEmail: !!cred.email,
+      hasPassword: !!cred.password,
+      hasToken: !!(cred.token && xccqc.tokenAlive(cred.token)),
+    };
+  } catch (_) {
+    return { hasEmail: false, hasPassword: false, hasToken: false };
+  }
+}
+
+function proprietaryRow(id) {
+  const platform = getPlatform(id);
+  const cfg = proprietary.read();
+  const item = (cfg.platforms && cfg.platforms[id]) || {};
+  const account = proprietary.accountOf(id);
+  const credential = proprietaryCredentialState(platform);
+  return {
+    id,
+    name: platform.name,
+    role: platform.role || '',
+    color: platform.color || '',
+    accent: platform.accent || '',
+    icon: platform.icon || '',
+    engine: platform.engine || '',
+    homeUrl: platform.homeUrl || '',
+    entryUrl: item.entryUrl || platform.homeUrl || '',
+    note: platform.note || '',
+    contentTypes: platform.contentTypes || [],
+    proprietaryEnabled: !!item.enabled,
+    // 连通性：走 HTTP 引擎的平台有凭据即视为可用；其它平台先看有没有绑定账号
+    connected: platform.engine === 'xccqc-api'
+      ? require('./lib/xccqc').hasCredential()
+      : !!account,
+    credential,
+    account: account ? { id: account.id, name: accountDisplayName(account) } : null,
+    links: PROPRIETARY_LINKS[id] || [],
+  };
+}
+
+function proprietaryPayload() {
+  const cfg = proprietary.read();
+  return {
+    ok: true,
+    enabled: cfg.enabled,
+    updatedAt: cfg.updatedAt,
+    platforms: proprietary.platformIds().map(proprietaryRow),
+    // 给主界面用的极简快照（开关 + 每个平台是否勾选），省一次请求
+    snapshot: proprietary.snapshot(),
+  };
+}
+
+/**
+ * 把专有平台账号的显示名同步成后台真实身份（星车场 user/info → username）。
+ * accountDisplayName 只认 platformProfile.name，不读 nickname —— 不同步就会一直显示「待同步昵称」。
+ * 拉不到身份不算失败：账号照样可用，只是名字先留空。
+ */
+async function syncProprietaryIdentity(platformId) {
+  const platform = getPlatform(platformId);
+  const account = proprietary.accountOf(platformId);
+  if (!platform || !account) return null;
+  if (String((account.platformProfile || {}).name || '').trim()) return account;
+  if (platform.engine !== 'xccqc-api') return account;
+  try {
+    const xccqc = require('./lib/xccqc');
+    if (!xccqc.hasCredential()) return account;
+    const me = await xccqc.whoami();
+    const name = String((me && me.username) || '').trim();
+    if (!name) return account;
+    return store.updateAccount(account.id, {
+      platformProfile: { name, id: me && me.id != null ? String(me.id) : '' },
+    }) || account;
+  } catch (_) {
+    return account;
+  }
+}
+
+app.get('/api/proprietary', (req, res) => res.json(proprietaryPayload()));
+
+app.post('/api/proprietary/settings', (req, res) => {
+  const b = req.body || {};
+  if (typeof b.enabled !== 'boolean') return res.status(400).json({ ok: false, error: 'enabled 必须是布尔值' });
+  proprietary.setEnabled(b.enabled);
+  res.json(proprietaryPayload());
+});
+
+app.post('/api/proprietary/:id/enable', wrap(async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!proprietary.isProprietary(id)) return res.status(400).json({ ok: false, error: '该平台不是专有平台' });
+  const b = req.body || {};
+  if (typeof b.enabled !== 'boolean') return res.status(400).json({ ok: false, error: 'enabled 必须是布尔值' });
+  proprietary.setPlatformEnabled(id, b.enabled);
+  // 勾选后顺手把身份拉一次：不这么做，目标账号列表里会是一条「星车场 · 待同步昵称」
+  const account = b.enabled ? await syncProprietaryIdentity(id) : proprietary.accountOf(id);
+  const payload = proprietaryPayload();
+  payload.account = account ? { id: account.id, name: accountDisplayName(account) } : null;
+  res.json(payload);
+}));
+
+/** 接入：确保账号条目存在，并真的打一次平台接口确认凭据可用（失败要明确说原因，别假装成功） */
+app.post('/api/proprietary/:id/connect', wrap(async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!proprietary.isProprietary(id)) return res.status(400).json({ ok: false, error: '该平台不是专有平台' });
+  const platform = getPlatform(id);
+  const created = proprietary.ensureAccount(id);
+  let accountInfo = { id: created.id, name: accountDisplayName(created) };
+  if (platform.engine === 'xccqc-api') {
+    const xccqc = require('./lib/xccqc');
+    if (!xccqc.hasCredential()) {
+      return res.status(400).json({ ok: false, error: '未配置后台邮箱与密码（data/xccqc.json），无法接入', account: accountInfo });
+    }
+    try {
+      // 用视频列表探活：比 user/info 稳（后者对部分角色返回无权限），且是发布链路必经接口
+      await xccqc.videoList({ page: 1, page_size: 1 });
+    } catch (e) {
+      return res.status(400).json({ ok: false, error: '后台连接失败：' + (e && e.message ? e.message : String(e)), account: accountInfo });
+    }
+  }
+  const account = (await syncProprietaryIdentity(id)) || created;
+  accountInfo = { id: account.id, name: accountDisplayName(account) };
+  const payload = proprietaryPayload();
+  payload.connected = true;
+  payload.account = accountInfo;
+  store.addLog(account.id, 'proprietary', `专有平台「${platform.name}」已接入（账号 ${accountInfo.name}）`, 'success');
+  res.json(payload);
+}));
 
 /**
  * 批量解析所选账号的公开主页链接。
@@ -492,20 +783,25 @@ app.get('/api/accounts/:id/login', wrap(async (req, res) => {
       return res.json({ ok: true, login: { state: 'unknown', reason: '启动浏览器失败：' + e.message } });
     }
   }
-  const login = await browser.checkLogin(acc);
-  const patch = {};
-  if (['logged_in', 'logged_out', 'unknown'].includes(login.state)) {
-    patch.loginState = login.state;
-    patch.lastLoginCheckAt = new Date().toISOString();
-    patch.loginReason = login.reason || '';
+  // 临时开的窗口无论成功失败都必须关：否则 profile 锁一直挂着，
+  // 该账号之后再 open 会直接失败，用户看到的是「这个账号再也打不开了」。
+  try {
+    const login = await browser.checkLogin(acc);
+    const patch = {};
+    if (['logged_in', 'logged_out', 'unknown'].includes(login.state)) {
+      patch.loginState = login.state;
+      patch.lastLoginCheckAt = new Date().toISOString();
+      patch.loginReason = login.reason || '';
+    }
+    if (login.profile) patch.platformProfile = login.profile;
+    if (Object.keys(patch).length) store.updateAccount(acc.id, patch);
+    const merge = await accountMerge.mergeDuplicates(acc.id);
+    res.json(Object.assign({ ok: true, login }, accountMerge.responseFields(merge), {
+      account: merge.account ? decorate(merge.account) : null,
+    }));
+  } finally {
+    if (tempOpened) await browser.close(acc.id).catch(() => {});
   }
-  if (login.profile) patch.platformProfile = login.profile;
-  if (Object.keys(patch).length) store.updateAccount(acc.id, patch);
-  const merge = await accountMerge.mergeDuplicates(acc.id);
-  if (tempOpened) await browser.close(acc.id).catch(() => {});
-  res.json(Object.assign({ ok: true, login }, accountMerge.responseFields(merge), {
-    account: merge.account ? decorate(merge.account) : null,
-  }));
 }));
 
 // 识别登录身份：昵称 / 平台 ID / 头像（头像会下载到本地再返回）
@@ -529,7 +825,14 @@ app.get('/api/accounts/:id/fingerprint', wrap(async (req, res) => {
 app.post('/api/accounts/:id/collect', wrap(async (req, res) => {
   const acc = store.getAccount(req.params.id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  const result = await enqueueCollect(acc, { headless: !(req.body && req.body.headless === false) });
+  const body = req.body || {};
+  if (body.refreshScope !== undefined && !['recent', 'all'].includes(body.refreshScope)) {
+    return res.status(400).json({ ok: false, error: '刷新范围只能选择最近 7 天或所有项目' });
+  }
+  const opts = { headless: body.headless !== false, refreshScope: body.refreshScope === 'all' ? 'all' : 'recent' };
+  // 界面上的「刷新 / 采集」是用户的显式动作：必须真正回源平台，不能被 60 秒采集缓存吞掉
+  if (body.cache === false) opts.cache = false;
+  const result = await enqueueCollect(acc, opts);
   res.json(Object.assign({ ok: result.ok }, result));
 }));
 
@@ -638,12 +941,8 @@ app.get('/api/ip-groups', (req, res) => {
   });
 });
 
-// IP 备注（给 IP 起个人类可读的名字，如「公司出口」）
-app.post('/api/ip-labels', wrap(async (req, res) => {
-  const b = req.body || {};
-  const labels = store.setIpLabel(b.ip, b.label);
-  res.json({ ok: true, labels });
-}));
+// IP 备注（给 IP 起个人类可读的名字）的写入口已随 /api/ip-labels 一并下线：
+// 前端 public/* 与 scripts/ 均无调用点，ipLabels 字段本身仍保留在库里不动。
 
 /* ---------------- 内容与流量 ---------------- */
 
@@ -679,7 +978,10 @@ app.get('/api/contents', (req, res) => {
 });
 
 app.get('/api/analytics', (req, res) => {
-  const days = Math.min(Number(req.query.days || 30), 90);
+  // ?days=abc / ?days= 这类脏参数不能直接进 new Date()，否则 NaN → toISOString 抛 RangeError 变 500
+  const rawDays = req.query.days;
+  const n = rawDays === undefined || rawDays === '' ? NaN : Number(rawDays);
+  const days = Number.isFinite(n) ? Math.min(Math.max(n, 1), 90) : 30;
   const accounts = store.listAccounts();
   const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
 
@@ -695,7 +997,8 @@ app.get('/api/analytics', (req, res) => {
     // 真实采集只有"作品级"数据，没有平台侧的日粒度曲线：
     // 这种情况按发布日把作品指标聚合出来，保证看板有数可看（粉丝增量无法反推，记 0）
     if (!m.length) {
-      const rows = store.listContents({ accountId: a.id, from: since });
+      const rows = store.listContents({ accountId: a.id, from: since })
+        .filter(c => c.source !== 'distribution' || ['published', 'reviewing'].includes(c.publicationStatus));
       if (rows.length) {
         const byDay = new Map();
         for (const c of rows) {
@@ -743,6 +1046,7 @@ app.get('/api/analytics', (req, res) => {
   const series = Array.from(byDate.values()).sort((a, b) => (a.date < b.date ? -1 : 1));
   const top = store
     .listContents({ from: since })
+    .filter(c => c.source !== 'distribution' || ['published', 'reviewing'].includes(c.publicationStatus))
     .sort((a, b) => (b.stats.views || 0) - (a.stats.views || 0))
     .slice(0, 8);
 
@@ -770,9 +1074,17 @@ app.get('/api/logs', (req, res) => {
 const multer = require('multer');
 const { runJob, PARSE_MODE } = require('./lib/publish');
 const { confirmItem } = require('./lib/job-finalize');
+/* 分步断点：阶段定义与白名单来自同一个纯逻辑模块，前后端共用一份（预览接口把它吐出给前端渲染下拉） */
+const publishStages = require('./lib/publish-stages');
+// 作废任务清理（POST /api/jobs/purge + scripts/purge-void-jobs.js 共用同一份逻辑）
+const jobPurge = require('./lib/job-purge');
+// 收件箱「清理冗余素材」（POST /api/inbox/purge）：同样是 plan/apply 分离 + dry-run 优先
+const inboxPurge = require('./lib/inbox-purge');
 
 const UPLOAD_DIR = path.join(store.DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const phoneHub = require('./lib/phone-hub').createPhoneHub({ store, uploadDir: UPLOAD_DIR });
+require('./lib/phone-routes').registerPhoneRoutes(app, phoneHub, wrap);
 const uploadLifecycle = require('./lib/upload-lifecycle').createUploadLifecycle({
   uploadDir: UPLOAD_DIR,
   isReferenced: filename => uploadCleanup.references().has(path.resolve(filename).toLowerCase()),
@@ -1075,6 +1387,18 @@ function parseTopicsInput(raw) {
   return String(raw).split(/[,，\s]+/).map((t) => t.trim()).filter(Boolean);
 }
 
+/**
+ * 创作声明：只接受白名单里的值，其余一律当「未设置」。
+ * 绝不在这里给默认值 —— 工具替用户声明「无需声明 / 原创」属于虚假声明，
+ * 详见 lib/declaration.js 顶部与 lib/yiche-form.js#configOf。
+ */
+function normalizeDeclaration(raw) {
+  const v = String(raw == null ? '' : raw).trim();
+  if (!v) return '';
+  const { OPTIONS } = require('./lib/declaration');
+  return OPTIONS.indexOf(v) >= 0 ? v : '';
+}
+
 /** 预览用的内容适配：优先走 lib/adapt.js，模块缺失或抛错时退回原始文案 */
 /**
  * 预演用的适配封装
@@ -1170,70 +1494,10 @@ app.post('/api/accounts/detect', wrap(async (req, res) => {
   res.json(Object.assign({ ok: true }, result));
 }));
 
-// 接口嗅探：在账号自己的浏览器环境里打开某个页面，把它发出的 JSON 请求抓回来。
-// 用于校准采集/发布适配器（平台改接口时先跑这个看真实请求，而不是靠猜）。
-app.get('/api/accounts/:id/sniff', wrap(async (req, res) => {
-  const acc = store.getAccount(req.params.id);
-  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  const platform = getPlatform(acc.platform);
-  const target = String(req.query.url || (platform && platform.contentUrl) || platform.loginUrl);
-  const waitMs = Math.min(Math.max(Number(req.query.wait || 9000), 2000), 40000);
-  const filter = String(req.query.filter || '').trim();
+// 接口嗅探的 HTTP 入口（GET /api/accounts/:id/sniff）已下线：它是一个有副作用的 GET，
+// 跨站 <img> 就能把已登录的账号浏览器导航到任意页面。同样的能力改用本地脚本
+// `npm run sniff -- <accountId> [url]`（scripts/sniff.js，直接调 lib/browser）。
 
-  let tempOpened = false;
-  if (!browser.isRunning(acc.id)) {
-    try {
-      await browser.open(acc, { headless: true });
-      tempOpened = true;
-    } catch (e) {
-      return res.status(409).json({ ok: false, error: '启动浏览器失败：' + e.message });
-    }
-  }
-  const sess = browser.sessions.get(acc.id);
-  if (!sess) return res.status(409).json({ ok: false, error: '账号浏览器不可用' });
-  const ctx = sess.context;
-  const page = ctx.pages()[0] || (await ctx.newPage());
-
-  const hits = [];
-  const onResp = async (r) => {
-    try {
-      const ct = String(r.headers()['content-type'] || '').toLowerCase();
-      if (!ct.includes('json')) return;
-      const u = r.url();
-      if (/\.(png|jpe?g|webp|css|js|woff2?|svg)(\?|$)/.test(u)) return;
-      if (filter && !u.includes(filter)) return;
-      let body = '';
-      try {
-        body = (await r.text()).slice(0, 400);
-      } catch (e) {}
-      hits.push({ url: u, status: r.status(), body: body.replace(/\s+/g, ' ') });
-    } catch (e) {}
-  };
-  ctx.on('response', onResp);
-  let title = '';
-  try {
-    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForTimeout(waitMs);
-    title = await page.title();
-  } catch (e) {
-    // 打不开也返回已抓到的内容
-  } finally {
-    ctx.off('response', onResp);
-  }
-
-  // 同路径只留一条，响应体更短，便于人眼扫
-  const seen = new Set();
-  const unique = [];
-  for (const h of hits) {
-    const key = h.url.split('?')[0] + '|' + h.status;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(h);
-  }
-  if (tempOpened) await browser.close(acc.id).catch(() => {});
-
-  res.json({ ok: true, target, finalUrl: page.url(), title, total: hits.length, unique: unique.length, hits: unique });
-}));
 // 分发预演：只算"每个平台会变成什么样"，不启动浏览器
 /* ================= 待发布收件箱 =================
    素材由人在小程序里手动选择文件后提交，落进收件箱；页面确认后再走 /api/distribute/run。
@@ -1301,6 +1565,7 @@ app.get('/api/wechat-sync', (req, res) => {
   try {
     res.json({ ok: true, sync: wechatSync().status() });
   } catch (e) {
+    console.error('[api] 读取素材接收状态失败：' + (e && e.message));
     res.status(500).json({ ok: false, error: e.message });
   }
 });
@@ -1494,12 +1759,8 @@ app.post('/api/inbox/:id/media', uploadFields, wrap(async (req, res) => {
   res.json({ ok: true, item: updated, filled: { video: !!video, images: images.length } });
 }));
 
-app.post('/api/inbox/:id/discard', wrap(async (req, res) => {
-  const item = store.updateInboxItem(req.params.id, { status: 'discarded' });
-  if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  res.json({ ok: true, item });
-}));
-
+// 丢弃走 PATCH /api/inbox/:id { status:'discarded' }（前端 public/inbox.js 就是这条），
+// 单独的 POST /api/inbox/:id/discard 无人调用，已删除。
 app.delete('/api/inbox/:id', wrap(async (req, res) => {
   const item = store.getInboxItem(req.params.id);
   if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
@@ -1507,6 +1768,72 @@ app.delete('/api/inbox/:id', wrap(async (req, res) => {
   // checks all current references before eventually removing unused material.
   store.deleteInboxItem(req.params.id);
   res.json({ ok: true });
+}));
+
+/**
+ * 清理冗余素材：先 dry-run 报数量，确认之后才真删。
+ * 四个口径：used（已提交/已丢弃）、stale（过期待确认）、duplicate（重复素材）、orphan（无引用文件）。
+ * - scopes 缺省 = 四个全开；显式 [] = 一个都不开（返回全零）
+ * - dryRun 默认 true，必须显式 { dryRun:false } 才真删 —— 防误触
+ * - 有任务在跑/排队时 409：清理会摘掉引擎正在回写的收件箱记录
+ * - protectIds：已同步到分发页、还没提交的素材 id，所有口径一律跳过
+ */
+app.post('/api/inbox/purge', wrap(async (req, res) => {
+  const body = req.body || {};
+  const scopes = body.scopes === undefined
+    ? inboxPurge.SCOPES.slice()
+    : (Array.isArray(body.scopes) ? body.scopes.map(String) : [String(body.scopes)]).filter(Boolean);
+  const unknown = scopes.filter((scope) => !inboxPurge.SCOPES.includes(scope));
+  if (unknown.length) {
+    return res.status(400).json({
+      ok: false, code: 'BAD_SCOPE',
+      error: '未知的清理范围：' + unknown.join('、') + '（只支持 ' + inboxPurge.SCOPES.join(' / ') + '）',
+    });
+  }
+  // staleDays 夹逼到 1..365：0 天会把今天的待处理条目也当过期，太长的天数等于不清理
+  const rawDays = body.staleDays == null || body.staleDays === '' ? NaN : Number(body.staleDays);
+  const staleDays = Number.isFinite(rawDays)
+    ? Math.min(365, Math.max(1, Math.round(rawDays)))
+    : inboxPurge.DEFAULT_STALE_DAYS;
+  // 与 /api/jobs/purge 同口径：只把真正在跑/排队的算 busy，scheduled 不算
+  const busy = (store.load().jobs || [])
+    .filter((job) => jobPurge.ACTIVE_STATUS.includes(job.status) && job.status !== 'scheduled');
+  if (busy.length) {
+    return res.status(409).json({
+      ok: false, code: 'BUSY',
+      error: '还有 ' + busy.length + ' 个任务在执行或排队，等它们结束后再清理（清理会摘掉正在回写的收件箱记录）',
+    });
+  }
+  const dryRun = body.dryRun !== false;
+  const protectIds = Array.isArray(body.protectIds) ? body.protectIds.map(String) : [];
+  const plan = inboxPurge.planInboxPurge(store.load(), { scopes, uploadDir: UPLOAD_DIR, staleDays, protectIds });
+  const summary = {
+    ok: true,
+    dryRun,
+    scopes: plan.scopes,
+    staleDays: plan.staleDays,
+    items: plan.items.length,
+    itemIds: plan.itemIds,
+    byReason: plan.byReason,
+    files: plan.files.length,
+    bytes: plan.bytes,
+    freedHuman: plan.freedHuman,
+    orphanFiles: plan.orphanFiles,
+    sample: plan.items.slice(0, 10).map((item) => item.title || item.id),
+  };
+  if (dryRun) return res.json(summary);
+  const result = inboxPurge.applyInboxPurge(store, plan);
+  console.log('[inbox-purge] scopes=' + plan.scopes.join(',') + ' 删除条目 ' + result.removedItems + ' 条 / 素材文件 ' +
+    result.removedFiles + ' 个 / 释放 ' + inboxPurge.humanSize(result.freedBytes));
+  res.json({
+    ...summary,
+    items: result.removedItems,
+    files: result.removedFiles,
+    bytes: result.freedBytes,
+    freedHuman: inboxPurge.humanSize(result.freedBytes),
+    // 执行阶段跳过的（越界/命名不符/不是实体文件）一起回给调用方
+    errors: result.errors.slice(0, 20),
+  });
 }));
 
 const previewMediaCache = require('./lib/preview-media').createPreviewMediaCache();
@@ -1559,6 +1886,8 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
     title: String(b.title || ''),
     desc: String(b.desc || ''),
     topics: parseTopicsInput(b.topics),
+    // 创作声明 / 版权：不填就是空，发布链会发现「未填完整」并转人工，不替用户猜
+    declaration: normalizeDeclaration(b.declaration),
     cover: fileInfo(coverFile) || media.cover || null,
     covers: media.hasCovers ? media.covers : null,
     coverRoute: media.route,
@@ -1568,6 +1897,15 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
   const mediaRowOf = (accId) => media.rows.find((r) => r.accountId === accId) || { errors: [], warnings: [] };
 
   const items = [];
+  /* 分步断点的痕迹回显：平台窗口刷新预览时，任务可能已经在跑（或停住了）。
+   * 传了 jobId 就把该任务里每个账号的 stageTrace 一并带出去，前端据此渲染「走到第几段」；
+   * 不传（首次预览）时没有痕迹，字段直接不出现 —— 老前端读不到也不会有差异。 */
+  const traceJob = b.jobId ? store.getJob(String(b.jobId)) : null;
+  const stageTraceOf = (accId) => {
+    if (!traceJob) return null;
+    const it = (traceJob.items || []).find((x) => x.accountId === accId);
+    return it && Array.isArray(it.stageTrace) && it.stageTrace.length ? it.stageTrace : null;
+  };
   for (const accId of accountIds) {
     const acc = store.getAccount(accId);
     const platform = acc ? getPlatform(acc.platform) : null;
@@ -1606,19 +1944,24 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
       level: 'error',
       message: '[' + e.type + '] ' + e.reason + ' → ' + e.fix,
     }));
-    const manualPublishing = platform.publishingMode === 'manual';
+    // 专有平台未启用：预览里必须直说"不是文案问题，是开关没开"，
+    // 否则用户会以为是适配失败（这两类的修法完全不同）。
+    const proprietaryOff = !!platform.proprietary && !proprietary.allows(platform.id);
     const capabilityWarns = contentSupported
       ? []
       : [{ level: 'error', message: `${platform.name}不支持${contentLabel}发布，请取消勾选该平台` }];
-    const mergedWarnings = capabilityWarns.concat(adapted.warnings || [], mediaWarns,
-      manualPublishing ? [{ level: 'warn', message: platform.publishingNotice }] : []);
+    if (proprietaryOff) {
+      capabilityWarns.push({
+        level: 'error',
+        message: `${platform.name}属于专有平台，未启用参与分发；请在「专有平台」界面勾选，或在分发页打开「调用专有外部链接」`,
+      });
+    }
+    const mergedWarnings = capabilityWarns.concat(adapted.warnings || [], mediaWarns);
     items.push({
       accountId: acc.id,
       accountName: accountDisplayName(acc),
       platform: platform.id,
       platformName: platform.name,
-      manualPublishing,
-      publishingNotice: manualPublishing ? platform.publishingNotice : '',
       title: adapted.title,
       desc: adapted.desc,
       topics: adapted.topics,
@@ -1632,17 +1975,22 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
       warningsFromAdapt: adapted.warnings || [],
       mediaErrors: mRow.errors || [],
       mediaWarnings: mRow.warnings || [],
-      blocked: !contentSupported || !!adapted.blocked || (mRow.errors || []).length > 0,
+      blocked: !contentSupported || proprietaryOff || !!adapted.blocked || (mRow.errors || []).length > 0,
       support: contentSupported,
       unsupported: !contentSupported,
+      proprietaryDisabled: proprietaryOff,
       hasOverride: !!overrides[platform.id],
       charCount: adapted.charCount != null ? adapted.charCount : { title: String(adapted.title || '').length, desc: String(adapted.desc || '').length },
+      // 有断点痕迹才带这个字段（undefined 会被 JSON.stringify 丢掉，老前端无感）
+      stageTrace: stageTraceOf(acc.id) || undefined,
     });
   }
 
   res.json({
     ok: true,
     contentType,
+    // 分步断点的阶段定义：前端拿它渲染「停在哪一步」下拉，不自己复制一份顺序
+    stages: publishStages.STAGE_DEFS,
     video: media.video || fileInfo(videoFile),
     cover: media.cover || fileInfo(coverFile),
     covers: media.hasCovers ? media.covers : null,
@@ -1670,10 +2018,23 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
 
   // 内容形态能力：不支持的平台在建任务前就剔除（例：视频号不能发图文）。
   // 全部不支持时直接拒绝，避免建出一个注定失败的任务；账号已删除的保持原样（仍会记进任务）。
+  // 专有平台（星车场）再多一道闸：全局开关或平台勾选任一关着，同样在建任务前剔除 ——
+  // 前端已经隐藏了它们，这里是防"手改请求/旧页面缓存"绕过前端的服务端兜底。
   const skippedAccounts = [];
+  const proprietarySkipped = [];
   const accountIds = requestedAccountIds.filter((accId) => {
     const acc = store.getAccount(accId);
     const platform = acc ? getPlatform(acc.platform) : null;
+    if (platform && platform.proprietary && !proprietary.allows(platform.id)) {
+      proprietarySkipped.push({
+        accountId: accId,
+        accountName: accountDisplayName(acc),
+        platform: platform.id,
+        platformName: platform.name,
+        reason: '专有平台未启用参与分发',
+      });
+      return false;
+    }
     if (!platform || supportsContentType(platform, contentType)) return true;
     skippedAccounts.push({
       accountId: accId,
@@ -1686,6 +2047,15 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   });
   if (!accountIds.length) {
     discardUploads(req);
+    if (proprietarySkipped.length) {
+      const names = [...new Set(proprietarySkipped.map((x) => x.platformName))].join('、');
+      return res.status(422).json({
+        ok: false,
+        code: 'PROPRIETARY_DISABLED',
+        error: `所选账号都属于专有平台且未启用参与分发：${names}。请先在「专有平台」界面勾选该平台，或取消勾选这些账号`,
+        disabled: proprietarySkipped,
+      });
+    }
     const names = [...new Set(skippedAccounts.map((x) => x.platformName))].join('、');
     return res.status(422).json({
       ok: false,
@@ -1694,12 +2064,13 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
       unsupported: skippedAccounts,
     });
   }
+  if (proprietarySkipped.length) {
+    store.addLog('', 'distribute', `已自动跳过 ${proprietarySkipped.length} 个未启用参与分发的专有平台账号`, 'info');
+  }
   if (skippedAccounts.length) {
     store.addLog('', 'distribute', `已自动跳过 ${skippedAccounts.length} 个不支持${contentLabel}的账号`, 'info');
   }
 
-  const manualTargets = manualPublishingTargets(accountIds);
-  if (manualTargets.length) return rejectManualPublishing(req, res, manualTargets);
   if (platformSync.checking(accountIds)) return res.status(409).json({ ok: false, error: '正在查询所选账号同步关系，请等待查询完成后发送' });
   const syncPlan = platformSync.plan(accountIds, contentType);
   platformSync.assertPlan(syncPlan);
@@ -1711,6 +2082,10 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   if (!mode) {
     return res.status(400).json({ ok: false, error: '不支持的执行模式：' + rawMode + '（可选 preview / fill / submit）' });
   }
+  /* 分步断点：白名单校验，非法值**静默忽略**而不是报错 —— 前端旧缓存/手改请求都不该
+   * 因为一个脏参数把建任务拦在 400 上。不传（或非法）= 不启用断点，
+   * publish / publish-image 的行为与改动前完全一致（文章链未接入阶段，breakAt 对它无影响）。 */
+  const breakAt = publishStages.normalizeBreakAt(b.breakAt);
 
   const overrides = parseOverrides(b.overrides);
   const videoFile = pickFile(req, 'video');
@@ -1769,6 +2144,8 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
     title: String(b.title || ''),
     desc: String(b.desc || ''),
     topics: parseTopicsInput(b.topics),
+    // 创作声明 / 版权：未设置就留空，由发布链判定「未填完整」转人工（不替用户猜）
+    declaration: normalizeDeclaration(b.declaration),
     contentType,
     video: videoMeta || fileInfo(videoFile),
     // cover 保留"主封面"给旧代码 / 详情页兜底；covers 才是按平台分发的那两份
@@ -1808,6 +2185,9 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
     status: scheduledAt ? 'scheduled' : 'pending',
     scheduledAt,
     contentType,
+    /* 断点随任务存一份：定时任务是在调度器里跑的，请求早就不在了，
+     * 不存下来就等于"选了停在第 7 步，到点却直接点了发布"。 */
+    breakAt,
     content,
     items,
     nativeSyncEnabled: true,
@@ -1825,11 +2205,11 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   if (!scheduledAt) {
     // 关键：绝不能 await，否则大文件上传与多账号处理会把请求挂到超时
     setImmediate(() => {
-      runner(job.id).catch((e) => console.error('[distribute] 任务执行失败', job.id, e && e.message));
+      runner(job.id, { breakAt }).catch((e) => console.error('[distribute] 任务执行失败', job.id, e && e.message));
     });
   }
 
-  res.json({ ok: true, jobId: job.id, scheduledAt, contentType, mode, skippedAccounts, syncPlan });
+  res.json({ ok: true, jobId: job.id, scheduledAt, contentType, mode, breakAt, skippedAccounts, syncPlan });
 }));
 
 // 视频号：取某条作品的分享短链。
@@ -1871,10 +2251,8 @@ app.post('/api/accounts/:id/share-link', wrap(async (req, res) => {
 // 真正的写入由 scripts/sync-tencent-docs.js 执行（需要宿主注入的腾讯文档票据）。
 const tencentSync = require('./lib/tencent-sync');
 
-app.get('/api/tencent-sync/status', (req, res) => {
-  res.json(Object.assign({ ok: true }, tencentSync.status()));
-});
-
+// 只读状态查询（GET /api/tencent-sync/status）无调用点，已删除；
+// 前端只在 pagehide 时打 POST /api/tencent-sync/close 记分界线。
 app.post('/api/tencent-sync/close', (req, res) => {
   const at = tencentSync.markClosed((req.body || {}).at);
   res.json(Object.assign({ ok: true, closedAt: at }, tencentSync.status()));
@@ -1918,15 +2296,28 @@ app.post('/api/jobs/:id/retry', wrap(async (req, res) => {
   if (['pending', 'queued', 'running', 'scheduled'].includes(job.status)) {
     return res.status(409).json({ ok: false, error: '任务仍在执行或等待执行，请结束后再重试' });
   }
+  /* paused 也算可重试：它就是"停在断点上等人"，点「继续」本质上就是把条目重跑一遍。
+   * 重跑时不带 breakAt —— 「继续」的意思是一直跑完，而不是在同一个断点上再停一次。 */
   const targets = (job.items || []).filter((it) =>
-    !it.syncFromAccountId && ['failed', 'skipped'].includes(it.status) && (!only || it.accountId === only));
+    !it.syncFromAccountId && ['failed', 'skipped', 'paused'].includes(it.status) && (!only || it.accountId === only));
   if (!targets.length) return res.status(400).json({ ok: false, error: '没有可重试的账号' });
+  // 专有平台：开关已关就别偷偷续发。重试是对"这一条"的显式动作，
+  // 但"关掉开关"通常意味着临时不想再往内部后台推，直接续发会绕过用户的意图。
+  const proprietaryBlocked = targets
+    .map((it) => store.getAccount(it.accountId))
+    .filter((acc) => acc && (getPlatform(acc.platform) || {}).proprietary && !proprietary.allows(acc.platform));
+  if (proprietaryBlocked.length) {
+    const names = [...new Set(proprietaryBlocked.map((acc) => (getPlatform(acc.platform) || {}).name || acc.platform))].join('、');
+    return res.status(422).json({
+      ok: false,
+      code: 'PROPRIETARY_DISABLED',
+      error: `这些账号属于未启用参与分发的专有平台：${names}。请先在「专有平台」界面勾选该平台，再重试`,
+      disabled: proprietaryBlocked.map((acc) => ({ accountId: acc.id, accountName: accountDisplayName(acc), platform: acc.platform })),
+    });
+  }
   if (targets.some(item => item.syncSubmitAttemptedAt)) {
     return res.status(409).json({ ok: false, code: 'PLATFORM_SYNC_UNCERTAIN', error: '该账号已尝试提交，可能已触发平台同步；请先核对两端作品结果，不能自动重发' });
   }
-
-  const manualTargets = manualPublishingTargets(targets.map(it => it.accountId));
-  if (manualTargets.length) return rejectManualPublishing(req, res, manualTargets);
 
   for (const it of targets) {
     store.updateJobItem(job.id, it.accountId, {
@@ -1934,6 +2325,8 @@ app.post('/api/jobs/:id/retry', wrap(async (req, res) => {
       message: '等待重试',
       steps: [],
       screenshot: null,
+      // 断点标记随重跑清掉：否则条目会一直显示"停在点击发布"这一类过期信息
+      pausedAt: null,
     });
   }
   store.updateJob(job.id, { status: 'pending', finishedAt: null, error: null, nativeSyncEnabled: true,
@@ -1985,6 +2378,64 @@ app.delete('/api/jobs', wrap(async (req, res) => {
   const removed = store.deleteFinishedJobs();
   console.log('[distribute] 已清理已结束任务', removed, '条');
   res.json({ ok: true, removed });
+}));
+
+/**
+ * 一键删除「作废的上传任务」：连任务记录带它独占的素材文件一起回收。
+ * - scope=void（默认）：已结束、且一条 success 都没有的任务（纯失败/纯待确认）
+ * - scope=finished：所有已结束任务（等价上面 DELETE /api/jobs?scope=finished，但会回收文件）
+ * 默认 dryRun=true，必须显式传 { dryRun:false } 才真删 —— 防误触。
+ * 只清 jobs 和 uploads，不动 contents / inbox / 账号 / 日志。
+ */
+app.post('/api/jobs/purge', wrap(async (req, res) => {
+  const body = req.body || {};
+  const scope = body.scope === undefined || body.scope === '' ? 'void' : String(body.scope);
+  if (!jobPurge.SCOPES.includes(scope)) {
+    return res.status(400).json({ ok: false, code: 'BAD_SCOPE', error: 'scope 只支持 void 或 finished' });
+  }
+  // 只把真正在跑/排队的算作 busy：scheduled 由 matchesScope 排除，不进删除范围，
+  // 用 ACTIVE_STATUS 全集会把一条卡死的历史定时任务变成永久闸门。
+  const busy = (store.load().jobs || [])
+    .filter((job) => jobPurge.ACTIVE_STATUS.includes(job.status) && job.status !== 'scheduled');
+  if (busy.length) {
+    return res.status(409).json({
+      ok: false, code: 'BUSY',
+      error: '还有 ' + busy.length + ' 个任务在执行或排队，等它们结束后再清理（清理会摘掉正在回写的记录）',
+    });
+  }
+  const dryRun = body.dryRun !== false;
+  const plan = jobPurge.planPurge(store.load(), { scope, uploadDir: UPLOAD_DIR });
+  const summary = {
+    ok: true,
+    dryRun,
+    scope,
+    jobs: plan.jobs.length,
+    jobIds: plan.jobIds,
+    files: plan.files.length,
+    bytes: plan.bytes,
+    freedHuman: plan.freedHuman,
+    // plannedDirs = 计划里目标任务自己的截图目录；dirs 在 apply 时才是「真删掉的空目录数」
+    plannedDirs: plan.dirs.length,
+    dirs: plan.dirs.length,
+    sample: plan.jobs.slice(0, 10).map((job) => job.title || job.id),
+  };
+  if (dryRun) {
+    if (plan.errors.length) summary.errors = plan.errors.slice(0, 20);
+    return res.json(summary);
+  }
+  const result = jobPurge.applyPurge(store, plan);
+  console.log('[purge] scope=' + scope + ' 删除任务 ' + result.removedJobs + ' 条 / 文件 ' + result.removedFiles +
+    ' 个 / 空目录 ' + result.removedDirs + ' 个 / 释放 ' + jobPurge.humanSize(result.freedBytes));
+  res.json({
+    ...summary,
+    jobs: result.removedJobs,
+    files: result.removedFiles,
+    bytes: result.freedBytes,
+    freedHuman: jobPurge.humanSize(result.freedBytes),
+    dirs: result.removedDirs,
+    // 计划阶段跳过的（命名不符/越界）+ 执行阶段失败的，一起回给调用方
+    errors: plan.errors.concat(result.errors).slice(0, 20),
+  });
 }));
 
 /**
@@ -2051,6 +2502,53 @@ app.post('/api/account-watch/config', wrap(async (req, res) => {
   res.json({ ok: true, config, status: accountWatch.status() });
 }));
 
+/* ---------------- 跨链风控冷却 ---------------- */
+// 采集 / 发布 / 巡检 / 回查 共用同一份冷却状态（lib/platform-risk.js）。
+// 前端要能看到「哪个平台现在不能碰」，否则用户只会看到一堆莫名的 need_confirm。
+app.get('/api/risk', (req, res) => {
+  res.json({ ok: true, cooldownMs: require('./lib/platform-risk').cooldownMs(), paused: require('./lib/platform-risk').list() });
+});
+
+// 人工过完验证后手动解除冷却
+app.post('/api/risk/:platform/clear', wrap(async (req, res) => {
+  const platform = String(req.params.platform || '');
+  const removed = require('./lib/platform-risk').clear(platform);
+  res.json({ ok: true, platform, cleared: removed, paused: require('./lib/platform-risk').list() });
+}));
+
+/* ---------------- 未匹配的接口 & 异常兜底 ----------------
+   静态目录之后：/api 下没有任何路由命中的请求，回 JSON 而不是 Express 默认的 HTML 404
+   （前端 fetch().json() 拿到 HTML 会抛 "Unexpected token <"，把「接口写错了」伪装成解析错误）。 */
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    ok: false,
+    code: 'NO_ROUTE',
+    error: '接口不存在：' + req.method + ' ' + req.originalUrl,
+  });
+});
+
+// 4 参数错误中间件：body-parser / multer 这类在进入路由之前就抛错的场景走这里。
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err); // 响应已发出，只能交给 Node 默认处理，不能再写一次
+  const message = err && err.message ? String(err.message) : String(err || '未知错误');
+  const type = err && err.type;
+
+  if (type === 'entity.too.large') {
+    console.error('[api]', req.method, req.originalUrl, '请求体过大：' + message);
+    return res.status(413).json({ ok: false, code: 'PAYLOAD_TOO_LARGE', error: '请求体超过限制（当前 2MB）' });
+  }
+  if (type === 'entity.parse.failed') {
+    console.error('[api]', req.method, req.originalUrl, 'JSON 解析失败：' + message);
+    return res.status(400).json({ ok: false, code: 'BAD_JSON', error: '请求体不是合法 JSON' });
+  }
+
+  const status = [err && err.status, err && err.statusCode].map(Number)
+    .find((code) => Number.isInteger(code) && code >= 400 && code <= 599) || 500;
+  // 只回 message，不回 stack：栈里有本机路径，不该出现在 HTTP 响应里
+  console.error('[api]', req.method, req.originalUrl, message);
+  res.status(status).json({ ok: false, code: (err && err.code) || 'INTERNAL', error: message });
+});
+
 /* ---------------- 全局异常兜底 ---------------- */
 // Node 15+ 遇到未捕获的 promise rejection 会直接退出进程，服务凭空消失、用户只看到"打不开了"，
 // 日志里什么都没有。这里兜住并打印，让它可查。
@@ -2072,7 +2570,48 @@ process.on('uncaughtException', (error) => {
 
 /* ---------------- 启动 ---------------- */
 
-const server = app.listen(PORT, '127.0.0.1', () => {
+// 由「重启服务」拉起的接管进程：旧进程可能还在关浏览器（最多 12s 才硬退出），
+// 端口没释放就 listen 会 EADDRINUSE。手动启动时端口被占应该立刻报错退出（多半是重复启动），
+// 但接管模式必须退避重试 —— 否则「重启」等于把服务关掉不还。
+const RESTART_TAKEOVER = process.env.AH_RESTART_TAKEOVER === '1';
+// 45 × 1s，比旧进程的 12s 硬兜底宽松得多，也给关掉多个账号浏览器留足余量
+const TAKEOVER_RETRY_LIMIT = 45;
+
+let server = null;
+let listenAttempts = 0;
+
+function startServer() {
+  server = app.listen(PORT, '127.0.0.1', (error) => {
+    // Express 5 把监听失败（端口被占等）交给回调，而不是抛异常。
+    // 不判这个 error 就会「假启动」：控制台照样打印「已启动」，界面却连不上。
+    if (error) {
+      if (RESTART_TAKEOVER && error.code === 'EADDRINUSE' && listenAttempts < TAKEOVER_RETRY_LIMIT) {
+        listenAttempts += 1;
+        console.log('[init] 旧进程尚未释放端口，1s 后重试 listen（' + listenAttempts + '/' + TAKEOVER_RETRY_LIMIT + '）');
+        try { server.close(); } catch (e) {}
+        setTimeout(startServer, 1000);
+        return;
+      }
+      console.error('[init] 监听失败：' + (error.code || '') + ' ' + (error.message || error));
+      if (error.code === 'EADDRINUSE') {
+        console.error('[init] 127.0.0.1:' + PORT + ' 已被占用：' +
+          (RESTART_TAKEOVER
+            ? '接管进程重试 ' + TAKEOVER_RETRY_LIMIT + ' 次仍未拿到端口，旧进程可能卡住了。'
+            : '可能已有一个实例在跑。请先关掉它，或用 AH_PORT=其它端口 启动。'));
+      }
+      process.exitCode = 1;
+      return;
+    }
+    onListening();
+  });
+}
+
+function onListening() {
+  // Clear after taking ownership of the port, never while the old service runs.
+  try {
+    const cleared = require('./lib/content-screenshot-routes').resetContentScreenshots(store);
+    console.log('[init] 已清零后台数据截图：' + cleared.files + ' 张图片，' + cleared.rows + ' 条记录');
+  } catch (e) { console.error('[init] 清理后台数据截图失败：' + e.message); }
   // 凭据文件里是明文密码，启动时补一次权限收紧（修复历史上被继承成 Authenticated Users 可读）
   try { require('./lib/xccqc').hardenCredentialFile(); } catch (e) { console.warn('[init] 凭据权限收紧失败：' + e.message); }
   uploadCleanup.start();
@@ -2080,6 +2619,22 @@ const server = app.listen(PORT, '127.0.0.1', () => {
   for (const job of store.load().jobs || []) if (['pending', 'queued', 'running', 'scheduled'].includes(job.status) && !job.nativeSyncEnabled) {
     store.updateJob(job.id, { nativeSyncEnabled: true, syncRequestedAccountIds: (job.items || []).map(item => item.accountId) });
   }
+  // 服务重启（手动重启、崩溃、关窗口）后，上一个进程里在跑的任务不会再有人推进：
+  // 不清理它就永久显示「进行中」，条目永远停在最后一条 message 上（包括已经改掉的过渡文案）。
+  // 定时任务（scheduled）交给调度器接管，paused 是等人点「继续」的断点，都不在这里动。
+  try {
+    const at = new Date().toISOString();
+    for (const job of store.load().jobs || []) {
+      if (!['pending', 'queued', 'running'].includes(job.status)) continue;
+      // 一次性改完 items 再落盘：updateJobItem 每次都会写整个 db.json，几十个账号启动会被拖慢。
+      const items = (job.items || []).map(item => item.status === 'running'
+        ? { ...item, status: 'failed', message: '任务被服务重启中断，请重新发起', at }
+        : item.status === 'pending' ? { ...item, message: '任务已中断，本条未执行', at } : item);
+      store.updateJob(job.id, { items, status: 'failed', finishedAt: at, syncChecking: false,
+        error: job.error || '服务重启导致任务中断；已完成的账号结果保留，未处理的账号需要重新发起' });
+      console.warn('[init] 已收尾服务重启遗留的任务 ' + job.id);
+    }
+  } catch (e) { console.warn('[init] 收尾遗留任务失败：' + e.message); }
   const accountCount = store.listAccounts().length;
   if (accountCount === 0 && process.env.AH_NO_SEED !== '1') {
     try {
@@ -2088,11 +2643,6 @@ const server = app.listen(PORT, '127.0.0.1', () => {
     } catch (e) {
       console.error('[init] 示例数据生成失败', e.message);
     }
-  }
-  // Reconcile persisted tasks before any worker can open an account browser.
-  const manualPublishing = require('./lib/manual-publishing').reconcile();
-  if (manualPublishing.items || manualPublishing.backgroundTasks) {
-    console.log('  人工发布 已转交 ' + manualPublishing.items + ' 个旧条目，停止 ' + manualPublishing.backgroundTasks + ' 个后台回查');
   }
   require('./lib/auto-share').start();
   // 发布后自动核验：把"已点发布但状态没识别出来"的条目按作品列表自动收口，不再等人工点确认
@@ -2135,9 +2685,21 @@ const server = app.listen(PORT, '127.0.0.1', () => {
   console.log('  数据目录 ' + store.DATA_DIR);
   console.log('  浏览器   ' + (browser.EXEC ? browser.EXEC.kind + ' → ' + browser.EXEC.path : '未找到（请设置 AH_CHROME_PATH）'));
   console.log('');
-});
+}
+
+startServer();
 
 async function shutdown() {
+  // 硬兜底：关浏览器是逐个 CDP 通信，卡住时既不退出也不释放端口 —— 重启脚本等 40 秒
+  // 后放弃、新进程没起来，服务就永久停摆。所以无论如何 12 秒后强制退出。
+  // unref 让这个定时器不撑住事件循环：正常路径下 process.exit 会先发生。
+  const hardExit = setTimeout(() => {
+    console.error('[exit] 关闭超时（12s），强制退出');
+    try { store.flush(); } catch (e) { console.error('[exit] 兜底落盘失败：' + e.message); }
+    process.exit(1);
+  }, 12000);
+  hardExit.unref?.();
+  await phoneHub.closeAll();
   platformSync.stop();
   accountWatch.stop();
   uploadCleanup.stop();
@@ -2149,12 +2711,36 @@ async function shutdown() {
   try {
     require('./lib/scheduler').stop();
   } catch (e) {}
-  await browser.closeAll();
+  // 关浏览器失败不能让后面的落盘 / 关监听 / 退出被跳过，否则端口不释放、数据也丢了
+  try {
+    await browser.closeAll();
+  } catch (e) {
+    console.error('[exit] 关闭浏览器失败：' + e.message);
+  }
   let exitCode = 0;
   try { store.flush(); }
   catch (error) { exitCode = 1; console.error('[exit] 数据保存失败，请保留现有数据库和备份：', error.message); }
   server.close(() => process.exit(exitCode));
   setTimeout(() => process.exit(exitCode), 2500);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+if (RESTART_TAKEOVER) {
+  // 接管进程刚起来时最容易吃到「用户关旧窗口」那一下 Ctrl+C：此时它还没拿到端口，
+  // 一按就死，重启就变成「服务没了」。接管窗口（60s）内忽略，之后恢复正常退出行为，
+  // 否则任务栏里会留下一个 Ctrl+C 也杀不掉的进程。
+  let takingOver = true;
+  const takeoverTimer = setTimeout(() => { takingOver = false; }, 60000);
+  takeoverTimer.unref?.();
+  const guard = (signal) => {
+    if (takingOver) {
+      console.log('[init] 接管窗口内忽略 ' + signal + '（正在等待旧进程释放端口）');
+      return;
+    }
+    shutdown();
+  };
+  process.on('SIGINT', () => guard('SIGINT'));
+  process.on('SIGBREAK', () => guard('SIGBREAK'));
+  process.on('SIGTERM', shutdown);
+} else {
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

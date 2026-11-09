@@ -93,6 +93,7 @@ function fixture(options = {}) {
     fs: { existsSync: file => files.has(file), readFileSync: file => files.get(file), mkdirSync() {},
       writeFileSync: (file, data) => files.set(file, data), renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); } },
     path, './store': store, './platforms': platformModule, './account-name': { accountDisplayName: () => 'Fixture account' },
+    './platform-risk': require('../lib/platform-risk'),
     './browser': browser.browser, './share': share, './auto-confirm': { isBusy: () => false },
     './collect': { ADAPTERS: { channels: { probes: [{}] } },
       probe: async () => ({ ok: true, items: options.noMatch ? [] : [{ ...post, ...(options.noNonce ? { nonceId: '' } : {}) }] }) } });

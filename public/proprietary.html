@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>专有外部链接平台 · account-hub</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/styles.css" />
+<style>
+  /* styles.css 的 body 是给左侧栏 flex 布局用的，独立页要改回普通文档流 */
+  body.pp-page { display: block; overflow: auto; background: var(--bg); }
+  .pp-wrap { max-width: 1180px; margin: 0 auto; padding: 26px 24px 64px; }
+  .pp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+  .pp-title { font-size: 20px; font-weight: 700; margin: 0 0 6px; }
+  .pp-sub { color: var(--muted); font-size: 13px; line-height: 1.7; max-width: 720px; }
+  .pp-head-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .pp-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px; margin-bottom: 16px; }
+  .pp-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
+  .pp-card-head h2 { margin: 0; font-size: 14.5px; font-weight: 640; }
+  .pp-card-head p { margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.7; }
+
+  /* 开关：原生 checkbox 藏起来，视觉用轨道 + 圆点，键盘仍然可达 */
+  .pp-switch { display: inline-flex; align-items: center; gap: 12px; cursor: pointer; user-select: none; }
+  .pp-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .pp-track { width: 46px; height: 25px; border-radius: 999px; background: #d5dae4; position: relative; transition: background .18s; flex: 0 0 auto; }
+  .pp-track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 19px; height: 19px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.24); transition: transform .18s; }
+  .pp-switch input:checked + .pp-track { background: var(--brand); }
+  .pp-switch input:checked + .pp-track::after { transform: translateX(21px); }
+  .pp-switch input:focus-visible + .pp-track { box-shadow: 0 0 0 3px rgba(44,98,246,.25); }
+  .pp-switch input:disabled + .pp-track { opacity: .55; }
+  .pp-switch-label { font-size: 13.5px; font-weight: 600; }
+  .pp-switch-hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .pp-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; padding: 7px 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; transition: .15s; }
+  .pp-check:hover { border-color: var(--brand); }
+  .pp-check.on { border-color: var(--brand); background: var(--brand-soft); color: var(--brand-dark); }
+  .pp-check input { accent-color: var(--brand); }
+
+  .pp-role { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .pp-meta { display: flex; flex-direction: column; gap: 5px; }
+  .pp-meta-row { display: flex; gap: 8px; font-size: 12.5px; color: var(--text-2); align-items: baseline; }
+  .pp-meta-row b { color: var(--muted); font-weight: 500; flex: 0 0 62px; }
+  .pp-links { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+  .pp-alert { margin-top: 10px; padding: 8px 11px; border-radius: 8px; font-size: 12.5px; line-height: 1.7; background: var(--warn-soft); color: var(--warn); }
+  .pp-alert.bad { background: var(--danger-soft); color: var(--danger); }
+  .pp-alert.ok { background: var(--ok-soft); color: var(--ok); }
+  .pp-empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 28px 0; font-size: 13px; }
+  .pp-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #161b22; color: #fff; padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; z-index: 99; }
+  .pp-toast.show { opacity: 1; }
+  .pp-toast.bad { background: var(--danger); }
+</style>
+</head>
+<body class="pp-page">
+<div class="pp-wrap">
+  <div class="pp-head">
+    <div>
+      <h1 class="pp-title">专有外部链接平台</h1>
+      <p class="pp-sub">星车场这类「只有自家后台链接、走 HTTP 接口直连」的平台：不开浏览器、不读 Cookie。
+        默认不参与一键分发，勾选之后即可与其他大众平台一起发布。</p>
+    </div>
+    <div class="pp-head-actions">
+      <span class="pill pill-gray" id="ppGlobalState">正在读取…</span>
+      <button class="btn btn-ghost btn-sm" id="ppRefresh" type="button">刷新</button>
+      <a class="btn btn-soft btn-sm" href="/">← 返回 account-hub</a>
+    </div>
+  </div>
+
+  <!-- 1. 分发总开关：对应一键分发页顶部的同一条配置 -->
+  <div class="pp-card">
+    <div class="pp-card-head">
+      <div>
+        <h2>调用专有外部链接</h2>
+        <p>这是「一键分发」页顶部那个开关的同一条配置。关闭后，专有平台账号会从目标账号列表整体隐藏。</p>
+      </div>
+      <span class="pill pill-gray" id="ppSwitchState">—</span>
+    </div>
+    <label class="pp-switch">
+      <input type="checkbox" id="ppSwitch" />
+      <span class="pp-track" aria-hidden="true"></span>
+      <span>
+        <span class="pp-switch-label">允许专有平台参与一键分发</span>
+        <span class="pp-switch-hint">总开关打开后，仍需在下面逐个勾选平台才会真正进入分发列表</span>
+      </span>
+    </label>
+  </div>
+
+  <!-- 2. 平台列表（由 proprietary.js 渲染） -->
+  <div class="pp-card">
+    <div class="pp-card-head">
+      <div>
+        <h2>平台接入</h2>
+        <p>勾选表示「这个平台参与一键分发」；未接入时勾选会自动创建账号条目。</p>
+      </div>
+      <span class="pill pill-gray" id="ppPlatformCount">—</span>
+    </div>
+    <div class="tool-grid" id="ppPlatforms">
+      <div class="pp-empty">正在加载平台…</div>
+    </div>
+  </div>
+
+  <!-- 3. 规则说明：写清平台硬约束，避免用户以为是工具的问题 -->
+  <div class="pp-card">
+    <div class="pp-card-head"><div><h2>规则说明</h2></div></div>
+    <div class="tool-note" id="ppNotes">
+      <p><b>不占浏览器环境</b>：专有平台全部走 HTTP 接口直连，不会启动浏览器、不生成 profile，也不参与登录态巡检。</p>
+      <p><b>两道闸</b>：总开关（本页第一张卡 / 分发页顶部）与平台勾选同时打开，该平台账号才会出现在「一键分发」的目标账号里。关掉任一闸，已选中的账号会自动取消。</p>
+      <p><b>已建任务不受影响</b>：开关只作用于「新建任务时能选到谁」，已经开始或定时中的任务照原计划执行。</p>
+      <p><b>星车场硬约束</b>：标题 6~30 字、简介 ≤100 字、封面必填；视频单文件 ≤2GB；图文封面只能是 1 张或 3 张；没有话题机制。</p>
+    </div>
+  </div>
+</div>
+<div class="pp-toast" id="ppToast" role="status" aria-live="polite"></div>
+<script src="/proprietary.js"></script>
+</body>
+</html>

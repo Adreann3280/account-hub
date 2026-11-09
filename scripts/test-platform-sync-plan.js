@@ -66,11 +66,18 @@ test('a target selected before its one-way source is still covered by that sourc
 test('disabled, string-enabled, unknown-status and untraceable relations cannot skip targets', () => {
   for (const patch of [{ enabled: false }, { enabled: 'true' }, { status: 'unknown' }, { status: '' }, { id: '' }]) noSkip(edge('a', 'b', patch));
 });
-test('checked time, explicit expiry and the independent ten-minute age bound all fail closed at their boundaries', () => {
-  for (const patch of [{ checkedAt: iso(-MAX_AGE_MS) }, { expiresAt: iso(0) }, { expiresAt: iso(-1) },
-    { checkedAt: iso(1) }, { checkedAt: 'invalid' }, { expiresAt: undefined }, { checkedAt: 0 },
-    { checkedAt: iso(-100), expiresAt: iso(-200) }, { checkedAt: iso(-MAX_AGE_MS - 1), expiresAt: iso(86400000) }]) noSkip(edge('a', 'b', patch));
-  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: iso(-MAX_AGE_MS + 1) })] }), ['a']);
+test('evidence never ages out; only unparseable or future timestamps fail closed', () => {
+  // 证据默认永久有效：MAX_AGE_MS 是 Infinity，所以不能用 iso(-MAX_AGE_MS) 造时间。
+  assert.equal(MAX_AGE_MS, Number.POSITIVE_INFINITY, '默认不设年龄上限，只有显式配置 AH_SYNC_EVIDENCE_TTL_MS 才失效');
+  const longAgo = iso(-365 * 24 * 3600 * 1000), twoHoursAgo = iso(-2 * 3600 * 1000);
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: longAgo })] }), ['a'], '一年前的证据仍然覆盖');
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: longAgo, expiresAt: undefined })] }), ['a'], '没有 expiresAt 就永不因时间过期');
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: iso(-100), expiresAt: iso(-200) })] }), ['a'], 'expires 早于 checked 的历史脏数据不再据此拒绝');
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { expiresAt: 'invalid' })] }), ['a'], 'expiresAt 无法解析时忽略，不据此拒绝');
+  // 旧 probe 写下的 expiresAt（checkedAt+10min）默认一律忽略：证据永久有效
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: iso(-100), expiresAt: iso(0) })] }), ['a'], 'expiresAt 已到期也不再判过期');
+  assert.deepEqual(direct({ relations: [edge('a', 'b', { checkedAt: twoHoursAgo, expiresAt: iso(-3600 * 1000) })] }), ['a'], '两小时前检查、一小时前到期仍然覆盖');
+  for (const patch of [{ checkedAt: iso(1) }, { checkedAt: 'invalid' }, { checkedAt: 0 }, { checkedAt: undefined }]) noSkip(edge('a', 'b', patch));
   assert.deepEqual(direct({ now: new Date(NOW) }), ['a']); noSkip(edge(), { now: NaN });
 });
 test('an unverified content type, changed route/query/hash, missing platform or target mismatch cannot skip', () => {
@@ -80,9 +87,13 @@ test('an unverified content type, changed route/query/hash, missing platform or 
   noSkip(edge('a', 'b', { entryUrl: edge().entryUrl + '#another-form' }));
   noSkip(edge('a', 'b', { targetPlatform: 'weibo' })); noSkip(edge(), { contentType: 'unknown-type' });
 });
-test('unselected, manual and unsupported sources never cover another account', () => {
+test('unselected and unsupported sources never cover another account; 小红书恢复为普通自动发布平台', () => {
   const absent = plan({ requestedAccountIds: ['b'] }); assert.deepEqual(absent.directAccountIds, ['b']); assert.deepEqual(absent.covered, []);
-  noSkip(edge('manual', 'b', {}, 'imageText'), { requestedAccountIds: ['manual', 'b'], contentType: 'imageText' });
+  // 小红书不再是人工发布平台：它的图文关系与头条视频关系一样成立
+  const xhs = plan({ relations: [edge('manual', 'b', {}, 'imageText')], requestedAccountIds: ['manual', 'b'], contentType: 'imageText' });
+  assert.deepEqual(xhs.directAccountIds, ['manual']);
+  assert.deepEqual(xhs.covered.map(row => [row.accountId, row.viaAccountId]), [['b', 'manual']]);
+  // 公众号/网易号/企鹅号/大鱼号仍靠 capabilities.autoPublish === false 判 unsupported
   noSkip(edge('unsupported', 'b'), { requestedAccountIds: ['unsupported', 'b'] });
 });
 test('unmatched target ids and ambiguous local account ids never fall back to platform or nickname matching', () => {

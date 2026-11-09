@@ -87,6 +87,27 @@ const plain = { id: 'y', name: '普通平台' };
   ok(routeMatches(TARGET + '?x=1', TARGET), '同一路由带参数视为命中');
   ok(!routeMatches(HOME, TARGET), '首页 ≠ 发布页');
   ok(!routeMatches('', TARGET), '空 URL 不算命中');
+  ok(!routeMatches(TARGET.replace('mp.sohu.com', 'other.invalid'), TARGET), '不同站点的同名路径不算命中');
+  ok(routeMatches(TARGET + '/#section', TARGET), '普通页面锚点和末尾斜杠不影响路由');
+  const hashHome = 'https://mp.yidianzixun.com/#/Home';
+  const hashVideo = 'https://mp.yidianzixun.com/#/Video/create';
+  ok(!routeMatches(hashHome, hashVideo), '一点号哈希首页不能误判为视频发布页');
+  ok(!routeMatches('https://mp.yidianzixun.com/', hashVideo), '未挂载哈希路由不能误判为视频发布页');
+  ok(routeMatches(hashVideo + '/?id=1', hashVideo), '相同哈希路由忽略参数与末尾斜杠');
+  ok(!routeMatches(hashVideo.toLowerCase(), hashVideo), '哈希路由保留大小写');
+  {
+    const { page, state } = fakePage({ start: hashHome });
+    const r = await enterPublishPage(page, plain, hashVideo, { routeTimeoutMs: 200, stableMs: 40 });
+    ok(r.ok && state.gotos[0] === hashVideo, '哈希首页必须实际导航后才能进入视频发布页', r);
+  }
+  {
+    const { page } = fakePage({ start: hashHome });
+    page.goto = async () => {};
+    const r = await enterPublishPage(page, { ...plain, homeUrl: hashHome }, hashVideo, {
+      routeTimeoutMs: 40, stableMs: 10,
+    });
+    ok(!r.ok && r.url === hashHome, '一点号始终退回哈希首页时必须判失败', r);
+  }
 
   /* 2) 关键场景：冷启动被重定向 → 预热后进入 */
   {

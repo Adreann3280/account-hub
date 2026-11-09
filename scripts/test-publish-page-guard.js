@@ -70,6 +70,13 @@ section('[1] 页面类型判定');
 
 // ------------------------------------------------ [2] 平台配置
 section('[2] 懂车号视频入口');
+for (const id of ['autohome', 'yidian']) {
+  const platform = getPlatform(id);
+  ok(classifyPublishPage('', platform.publish.url).kind === 'video', platform.name + ' 视频入口可识别');
+  const articleUrl = id === 'yidian'
+    ? 'https://mp.yidianzixun.com/#/Writing/articleEditor' : platform.publish.article.url;
+  ok(classifyPublishPage('', articleUrl).mismatch, platform.name + ' 文章入口阻止视频任务填写');
+}
 {
   const p = getPlatform('dongchedi');
   ok(!!p, '平台存在');

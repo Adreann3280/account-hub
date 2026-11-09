@@ -28,25 +28,34 @@ if(!process.env.AH_TEST_DATA_DIR)throw new Error('Set AH_TEST_DATA_DIR');
   await page.click('[data-view="content"]');
   await page.waitForFunction(()=>!S.contentsLoading&&S.contents.length===2);
   await page.click('#btnContentExport');
-  assert.equal(await page.locator('#csvRefreshFirst').isChecked(),true);
-  assert.equal(await page.locator('#csvExportFields input:checked').count(),15);
+  // 默认不刷新：弹窗只导出最近一次采集的数据，要回源必须显式勾选
+  assert.equal(await page.locator('#csvRefreshFirst').isChecked(),false);
+  assert.equal(await page.locator('#csvExportConfirm').innerText(),'导出 CSV');
+  await page.check('#csvRefreshFirst');
+  assert.equal(await page.locator('#csvExportConfirm').innerText(),'刷新并导出');
+  // 字段数写死：这是唯一的字段数守卫，不能拿页面里的 CONTENT_CSV_FIELDS 自证（字段被误删时两边会一起变小）
+  // 14 项 = 标题/账号/平台/发布时间/播放/点赞/评论/分享/收藏/作品·分享链接/链接状态/数据来源/采集时间/作品ID
+  assert.equal(await page.locator('#csvExportFields input:checked').count(),14);
+  // 作品链接与分享链接合并成 url 一列，标签必须是合并后的文案
+  assert.equal(await page.locator('#csvExportFields input[value="url"] + span').innerText(),'作品 / 分享链接');
   await page.click('#csvFieldsNone');assert.equal(await page.locator('#csvExportConfirm').isDisabled(),true);
   for(const k of ['title','views','url'])await page.check('#csvExportFields input[value="'+k+'"]');
   await page.screenshot({path:path.join(process.env.AH_TEST_DATA_DIR,'csv-export-options.png')});
   let event=page.waitForEvent('download');await page.click('#csvExportConfirm');
   let file=path.join(process.env.AH_TEST_DATA_DIR,'csv-custom-refreshed.csv');await(await event).saveAs(file);
   let csv=fs.readFileSync(file,'utf8');
-  assert.ok(csv.startsWith('\ufeff"标题","播放量","作品链接"\r\n'));
+  assert.ok(csv.startsWith('\ufeff"标题","播放量","作品 / 分享链接"\r\n'));
   assert.match(csv,/最新作品0","99"/);assert.match(csv,/刷新后新增作品/);assert.ok(!csv.includes('旧作品'));
   assert.equal(refreshes,2);assert.ok(trace.indexOf('download')>trace.indexOf('collect:csv-b'));
   await page.check('[data-content-select="row-1"]');await page.click('#btnContentExportSelected');
   assert.equal(await page.locator('#csvExportFields input:checked').count(),3);
-  assert.equal(await page.locator('#csvRefreshFirst').isChecked(),true);
+  assert.equal(await page.locator('#csvRefreshFirst').isChecked(),false);
+  await page.check('#csvRefreshFirst');
   event=page.waitForEvent('download');await page.click('#csvExportConfirm');
   file=path.join(process.env.AH_TEST_DATA_DIR,'csv-custom-selected.csv');await(await event).saveAs(file);
   csv=fs.readFileSync(file,'utf8');assert.match(csv,/最新作品1/);assert.ok(!csv.includes('最新作品0'));assert.ok(!csv.includes('刷新后新增作品'));
   assert.equal(refreshes,4);assert.equal(await page.locator('[data-content-select="row-1"]').isChecked(),true);
-  fail=true;await page.click('#btnContentExport');await page.click('#csvExportConfirm');
+  fail=true;await page.click('#btnContentExport');await page.check('#csvRefreshFirst');await page.click('#csvExportConfirm');
   await page.waitForFunction(()=>!document.querySelector('#csvExportConfirm').disabled&&document.querySelector('#csvExportStatus').innerText.includes('刷新未全部成功'));
   assert.equal(downloads,2);assert.equal(await page.locator('#csvExportMask').isVisible(),true);
   assert.equal(await page.locator('#csvExportCancel').isDisabled(),false);
@@ -56,9 +65,9 @@ if(!process.env.AH_TEST_DATA_DIR)throw new Error('Set AH_TEST_DATA_DIR');
   event=page.waitForEvent('download');await page.click('#csvExportConfirm');await(await event).path();assert.equal(refreshes,before);
   await page.reload({waitUntil:'networkidle'});await page.click('[data-view="content"]');
   await page.waitForFunction(()=>!S.contentsLoading&&S.contents.length===3);
-  await page.click('#btnContentExport');assert.equal(await page.locator('#csvExportFields input:checked').count(),3);assert.equal(await page.locator('#csvRefreshFirst').isChecked(),true);
+  await page.click('#btnContentExport');assert.equal(await page.locator('#csvExportFields input:checked').count(),3);assert.equal(await page.locator('#csvRefreshFirst').isChecked(),false);
   await page.keyboard.press('Escape');assert.equal(await page.locator('#csvExportMask').isVisible(),false);
   assert.deepEqual(errors,[]);
-  console.log('PASS: column chooser, all/none, persisted fields, default refresh before download, fresh/new records, selected IDs preserved, refresh failure blocks stale export, optional cached export, cancel/Escape, no real account operations.');
+  console.log('PASS: column chooser, all/none, persisted fields, refresh is opt-in (off by default), fresh/new records, selected IDs preserved, refresh failure blocks stale export, cached export by default, cancel/Escape, no real account operations.');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

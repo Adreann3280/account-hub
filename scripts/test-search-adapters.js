@@ -199,9 +199,22 @@ assert.ok(!ADAPTERS.xiaohongshu.searchMatch.test('https://creator.xiaohongshu.co
 // 小红书虽然有探针，但接口带 x-s 签名，直连会 406 → 搜索同样走嗅探
 assert.ok(ADAPTERS.xiaohongshu.searchMode === 'page');
 // 视频号 pageSize 实测可到 100（一次 100 条），用于「取全部作品」；搜索另走 post_search_user_page
-assert.equal(ADAPTERS.channels.probes[0].body.pageSize, 100, '视频号 pageSize 必须是实测上限 100');
+// 2026-11-07 实测破案：列表接口的游标在 **body.lastBuff**（响应 data.lastBuff），
+// 之前回填 body.lastBuffer 才一直返回首页、误判成「翻页调不通」→ body 现在是函数。
+assert.equal(typeof ADAPTERS.channels.probes[0].body, 'function', '视频号列表 body 必须是函数（游标在 body 里）');
+assert.equal(ADAPTERS.channels.probes[0].body('').pageSize, 100, '视频号 pageSize 必须是实测上限 100');
+assert.equal(ADAPTERS.channels.probes[0].body('').lastBuff, '', '第 1 页游标必须为空');
+assert.equal(ADAPTERS.channels.probes[0].body('CUR').lastBuff, 'CUR', '后续页要带 lastBuff 游标');
+assert.equal(ADAPTERS.channels.probes[0].cursorOf({ data: { lastBuff: 'X' } }), 'X', '游标字段是 lastBuff 不是 lastBuffer');
+assert.equal(ADAPTERS.channels.probes[0].body('').lastBuffer, undefined, '列表 body 里不能再传 lastBuffer（平台不认）');
+assert.equal(ADAPTERS.channels.probes[0].totalOf({ data: { totalCount: 67 } }), 67, '平台总数取 data.totalCount');
+assert.equal(ADAPTERS.channels.probes[0].hasMore({ data: { continueFlag: true } }), true, 'continueFlag 判到底');
+// 搜索结果里的游标同样是 lastBuff（请求 body 的字段名 lastBuffer 反而是对的，别改）
+assert.equal(ch.cursorOf({ data: { lastBuff: 'Y' } }), 'Y', '搜索响应游标字段也是 lastBuff');
+assert.equal(ch.cursorOf({ data: { lastBuffer: 'Z' } }), 'Z', '老写法 lastBuffer 要兼容，不能直接丢');
 
 console.log('PASS: 全 ' + all.length + ' 个平台都能按需搜索 —— '
   + keywordCases.length + ' 个 URL 原生关键词 + 1 个 body 原生关键词（视频号 wording）、'
   + '1 个静态地址（懂车帝，标 partial）、4 个后台搜索框、抖音手写游标翻页、'
-  + '头条手写 filter_params JSON 搜索（限最近 20 条）。未触网。');
+  + '头条手写 filter_params JSON 搜索（限最近 20 条）。'
+  + '视频号列表游标走 body.lastBuff（响应 data.lastBuff / continueFlag / totalCount）。未触网。');

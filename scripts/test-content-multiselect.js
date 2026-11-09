@@ -26,7 +26,9 @@ if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
    const p = new URL(route.request().url()).searchParams;
    queries.push(Object.fromEntries(p));
    assert.equal(p.has('accountIds'), false); assert.equal(p.has('platformIds'), false);
-   if (fail && p.get('accountId') === 'ms-b') return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'Fixture query failed' }) });
+   // fail 支持三种模式：false 全部成功 / 'one' 只让一个账号分片失败（降级渲染）/ 'all' 全部分片失败（加载失败兜底）
+   if (fail === 'all') return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'Fixture query failed' }) });
+   if (fail === 'one' && p.get('accountId') === 'ms-b') return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'Fixture query failed' }) });
    const found = rows.filter(c => (!p.get('accountId') || c.accountId === p.get('accountId')) && (!p.get('platform') || c.platform === p.get('platform')) && (!p.get('q') || c.title.includes(p.get('q'))));
    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, total: found.length, contents: found }) });
   });
@@ -86,11 +88,20 @@ if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
   await page.check('[data-content-select="ms-1"]');
   await page.check('[data-content-select="ms-2"]');
   await page.screenshot({ path: path.join(process.env.AH_TEST_DATA_DIR, 'content-multiselect.png') });
-  fail = true;
+  fail = 'all';
   await page.evaluate(() => loadContents());
   await page.locator('#contentTable .empty b').waitFor();
   assert.match(await page.locator('#contentTable').innerText(), /Fixture query failed/);
   assert.equal(await page.locator('#btnContentExport').isDisabled(), true);
+  fail = false;
+  // 部分账号查询失败只降级：已取回的内容照常渲染，并在提示里点明是哪个账号缺了
+  fail = 'one';
+  await page.evaluate(() => loadContents());
+  await page.waitForFunction(() => !S.contentsLoading);
+  assert.ok(await page.locator('#contentTable tbody tr').count() > 0, 'partial query failure must still render the fetched rows');
+  assert.match(await page.locator('#contentHint').innerText(), /1 个账号查询失败/);
+  assert.match(await page.locator('#contentHint').innerText(), /账号乙/);
+  assert.equal(await page.locator('#contentTable .empty').count(), 0);
   fail = false;
   // A platform-only selection must query the chosen platforms, not all accounts.
   await open('filterAccount'); await page.check('[data-content-filter-all="account"]'); await ready(4);
@@ -125,6 +136,6 @@ if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
   await page.locator('#filterAccount summary').click();
   await page.screenshot({ path: path.join(process.env.AH_TEST_DATA_DIR, 'content-linked-filters.png') });
   assert.deepEqual(errors, []);
-  console.log('PASS: multiple account/platform filters, intersection, dates/keyword, empty selection, polling preservation, row select/all/partial, selected/full CSV, scoped collect/search, fail closed on partial query error, legacy service compatibility.');
+  console.log('PASS: multiple account/platform filters, intersection, dates/keyword, empty selection, polling preservation, row select/all/partial, selected/full CSV, scoped collect/search, fail closed only when every scope errors, partial scope failure degrades and names the missing account, legacy service compatibility.');
  } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

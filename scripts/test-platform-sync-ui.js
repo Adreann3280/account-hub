@@ -44,15 +44,15 @@ async function controllerTests() {
   waiting[0].resolve({ plan: planFor([source, target], 'video') }); await first;
   assert.deepEqual(Array.from(controller.state.plan.directAccountIds), [target]);
   assert.equal(controller.state.plan.covered.length, 0, 'a late source selection must not suppress a target-only plan');
-  assert.equal(refreshes, 1, 'overlapping selections reuse already queried accounts');
+  assert.equal(refreshes, 0, '前端不再自动 POST 查询同步关系，只读服务端缓存');
   await controller.update([target], 'video'); assert.equal(waiting.length, 2, 'unchanged plans are cached');
   time += 10 * 60 * 1000 + 1;
-  const expired = controller.update([target], 'video'); await new Promise(resolve => setImmediate(resolve));
-  waiting[2].resolve({ plan: planFor([target], 'video') }); await expired;
-  assert.equal(refreshes, 2, 'expired account queries refresh once after ten minutes');
+  // 计划缓存不再按十分钟过期：同一勾选只在首次算一次
+  await controller.update([target], 'video'); assert.equal(waiting.length, 2, '计划不再按十分钟自动重算');
+  assert.equal(refreshes, 0, '时间过去多久都不会自动查询平台');
   const independent = manager.createController();
   const independentWork = independent.update([source, target], 'video'); await new Promise(resolve => setImmediate(resolve));
-  waiting[3].resolve({ plan: planFor([source, target], 'video') }); await independentWork;
+  waiting[2].resolve({ plan: planFor([source, target], 'video') }); await independentWork;
   assert.equal(independent.state.plan.covered.length, 1); assert.equal(controller.state.plan.covered.length, 0);
   const calls = [];
   const legacyManager = window.PlatformSync.createManager({ getAccounts: () => accounts, request: async url => { calls.push(url); return { ok: true, items: [] }; } });
@@ -72,22 +72,54 @@ async function controllerTests() {
   await typed.update([source, target], 'article'); assert.ok(typed.state.plan.unknown.some(row => row.accountId === source));
   await typed.update([source, target], 'video');
   assert.equal(typed.state.plan.unknown.length, 0, 'returning to video must not use the latest unknown article status');
-  assert.equal(typed.state.plan.covered.length, 1); assert.equal(typedRefreshes, 0, 'GET byType populates both independent ten-minute caches');
-  console.log('PASS: stale/aborted plans ignored, ten-minute query cache, independent popup plans and older-service unknown fallback.');
+  assert.equal(typed.state.plan.covered.length, 1); assert.equal(typedRefreshes, 0, 'GET byType populates both content types without any query');
+  console.log('PASS: stale/aborted plans ignored, permanent plan cache, independent popup plans and older-service unknown fallback.');
 }
 
 const refreshCalls = [], planCalls = [], retryCalls = [];
-let releaseInitialRefresh, refreshStarted;
-const initialRefresh = new Promise(resolve => { refreshStarted = resolve; });
+let releaseInitialPlan, planStarted;
+const initialPlan = new Promise(resolve => { planStarted = resolve; });
 const app = express(); app.use(express.json());
-app.get('/api/platform-sync', (req, res) => res.json({ ok: true, accounts: [] }));
+// 服务端缓存：前端只能读这份，绝不能自己发起查询（POST /api/platform-sync/refresh 已不再被调用）。
+const cachedStatus = accountId => accountId === other ? 'unknown' : 'verified';
+const cachedRow = accountId => ({ accountId, platform: accounts.find(row => row.id === accountId).platform, status: cachedStatus(accountId),
+  checkedAt: new Date().toISOString(), relations: [], reason: cachedStatus(accountId) === 'verified' ? '' : '尚未查询关联同步',
+  byType: Object.fromEntries(['video', 'imageText', 'article'].map(type => [type, {
+    status: accountId === source && type === 'article' ? 'unsupported' : cachedStatus(accountId),
+    checkedAt: new Date().toISOString(), relations: [],
+    reason: accountId === source && type === 'article' ? '该内容形态不支持自动查询发布同步' : cachedStatus(accountId) === 'verified' ? '' : '尚未查询关联同步' }])) });
+const refreshAllCalls = [];
+let syncProgress = null, syncPolls = 0;
+app.get('/api/platform-sync', (req, res) => {
+  if (syncProgress?.active) {
+    // 前两次轮询还在跑，第三次收工：驱动前端轮询与完成提示
+    if (++syncPolls >= 3) syncProgress = { ...syncProgress, done: syncProgress.total, active: false, finishedAt: new Date().toISOString() };
+    else syncProgress = { ...syncProgress, done: syncPolls };
+  }
+  res.json({ ok: true,
+    progress: syncProgress || { total: 0, done: 0, current: '', startedAt: null, finishedAt: null, error: '', active: false },
+    accounts: accounts.map(account => cachedRow(account.id)) });
+});
 app.post('/api/platform-sync/refresh', (req, res) => {
   refreshCalls.push(req.body);
-  const reply = () => res.json({ ok: true, accounts: req.body.accountIds.map(accountId => ({ accountId, contentType: req.body.contentType, platform: accounts.find(row => row.id === accountId).platform, status: accountId === other ? 'unknown' : accountId === source && req.body.contentType === 'article' ? 'unsupported' : 'verified', checkedAt: new Date().toISOString(), relations: accountId === source && req.body.contentType === 'video' ? [{ sourceAccountId: source, targetAccountId: target, targetPlatform: 'toutiao', enabled: true, contentTypes: ['video'], verifiedAt: new Date().toISOString() }] : [] })) });
-  if (refreshCalls.length === 1) { releaseInitialRefresh = reply; refreshStarted(); }
+  res.json({ ok: true, accounts: req.body.accountIds.map(accountId => ({ accountId, contentType: req.body.contentType, platform: accounts.find(row => row.id === accountId).platform, status: 'unknown', checkedAt: new Date().toISOString(), relations: [] })) });
+});
+// 账号管理界面的「刷新同步关系」：异步点火 + 轮询进度
+app.post('/api/platform-sync/refresh-all', (req, res) => {
+  refreshAllCalls.push(req.body);
+  const types = req.body.contentTypes || [];
+  syncProgress = { total: types.length * accounts.length, done: 0, current: source + ' · video',
+    startedAt: new Date().toISOString(), finishedAt: null, error: '', active: true };
+  syncPolls = 0;
+  res.json({ ok: true, started: true, progress: syncProgress });
+});
+app.post('/api/distribute/sync-plan', (req, res) => {
+  planCalls.push(req.body);
+  const reply = () => res.json({ ok: true, plan: planFor(req.body.accountIds, req.body.contentType) });
+  // 第一次计划请求挂起：等价于「首次核对还没完成」，此时必须禁发
+  if (planCalls.length === 1) { releaseInitialPlan = reply; planStarted(); }
   else reply();
 });
-app.post('/api/distribute/sync-plan', (req, res) => { planCalls.push(req.body); res.json({ ok: true, plan: planFor(req.body.accountIds, req.body.contentType) }); });
 app.post('/api/jobs/:id/retry', (req, res) => { retryCalls.push(req.body); res.json({ ok: true }); });
 app.use('/api', (req, res) => {
   if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
@@ -129,16 +161,16 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     await page.fill('#distTitle', '同步视频夹具'); await page.fill('#distDesc', '测试文案');
     await page.setInputFiles('#distVideo', { name: 'fixture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video fixture, not a real upload') });
     await page.check('[data-acc="' + source + '"]');
-    await initialRefresh;
+    await initialPlan;
     assert.equal(await page.locator('#btnDistRun').isDisabled(), true);
     assert.ok((await page.evaluate(() => distGuardReasons(true))).some(reason => reason.includes('同步关系')));
     await page.evaluate(() => runDistribute());
-    assert.equal(runPosts, 0, 'a direct run call also refuses to submit while automatic source checking is unfinished');
-    releaseInitialRefresh();
+    assert.equal(runPosts, 0, 'a direct run call also refuses to submit while the first plan is unfinished');
+    releaseInitialPlan();
     await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('涉及未勾选账号'));
     assert.equal(await page.locator('[data-acc="' + target + '"]').isChecked(), false);
     assert.match(await page.locator('#distSyncPlan').innerText(), /懂车帝.*今日头条/s);
-    assert.deepEqual(refreshCalls[0].accountIds, [source], 'selecting the source queries only selected source accounts');
+    assert.equal(refreshCalls.length, 0, '选择账号只向后端要计划，前端不发起任何平台查询');
     await page.check('[data-acc="' + target + '"]');
     await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 1 个'));
     assert.equal(await page.locator('[data-acc="' + target + '"]').isChecked(), true, 'coverage must preserve the requested target checkbox');
@@ -167,32 +199,34 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.ok(planCalls.some(call => call.accountIds.length === 1 && call.accountIds[0] === target), 'the target-only popup fetches its own plan');
     assert.match(await page.locator('#distSyncPlan').innerText(), /预计平台同步 1 个/);
     await popup.close();
-    const beforeManual = refreshCalls.length;
-    await page.click('#distSyncPlan [data-sync-selected]');
-    await page.waitForFunction(() => !document.querySelector('#distSyncPlan [data-sync-selected]').disabled);
-    assert.equal(refreshCalls.length, beforeManual + 1);
-    assert.deepEqual(refreshCalls.at(-1).accountIds, [source, target, other]);
-    await page.click('#distSyncPlan [data-sync-all]');
-    await page.waitForFunction(() => !document.querySelector('#distSyncPlan [data-sync-all]').disabled);
-    assert.equal(refreshCalls.at(-1).accountIds.length, accounts.length);
-    await page.locator('#distSyncPlan .platform-sync-platforms').evaluate(element => { element.open = true; });
-    await page.click('#distSyncPlan [data-sync-platform="toutiao"]');
-    await page.waitForFunction(() => !document.querySelector('#distSyncPlan [data-sync-all]').disabled);
-    assert.deepEqual(refreshCalls.at(-1).accountIds, [target, other]);
-    const beforeType = refreshCalls.length;
+    // 分发页不再有任何查询按钮：唯一入口是跳到账号管理界面手动刷新
+    assert.equal(await page.locator('#distSyncPlan [data-sync-selected], #distSyncPlan [data-sync-all], #distSyncPlan [data-sync-platforms]').count(), 0, '分发页不允许发起任何平台查询');
+    assert.equal(await page.locator('#distSyncPlan [data-sync-goto]').count(), 1);
+    await page.click('#distSyncPlan [data-sync-goto]');
+    await page.waitForFunction(() => !document.querySelector('#view-accounts').classList.contains('hidden'));
+    assert.equal(await page.locator('#syncPanel').count(), 1, '账号管理界面有手动刷新同步关系的面板');
+    assert.equal(refreshCalls.length, 0, '跳到账号管理也不会自动发起查询，必须用户点按钮');
+    // 点「刷新同步关系」：三个内容形态一起查，进度靠轮询 GET /api/platform-sync
+    await page.click('#btnSyncRefresh');
+    await page.waitForFunction(() => !document.querySelector('#syncRunState').classList.contains('hidden'), null, { timeout: 10000 });
+    assert.equal(await page.locator('#btnSyncRefresh').isDisabled(), true, '刷新进行中按钮禁用');
+    await page.waitForFunction(() => /上次刷新/.test(document.querySelector('#syncSummary').textContent), null, { timeout: 30000 });
+    assert.deepEqual(refreshAllCalls.at(-1).contentTypes, ['video', 'imageText', 'article'], '账号管理刷新会查平台支持的全部内容形态');
+    assert.equal(refreshCalls.length, 0, '账号管理刷新走 refresh-all，不再用老的按内容形态接口');
+    assert.equal(await page.locator('#btnSyncRefresh').isDisabled(), false, '刷新结束后按钮恢复可点');
+    await page.click('[data-view="distribute"]');
+    await page.waitForFunction(() => !document.querySelector('#view-distribute').classList.contains('hidden'));
+    const beforeType = planCalls.length;
     await page.check('input[name="distType"][value="article"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 0 个') && !document.querySelector('#distSyncPlan [data-sync-selected]').disabled);
-    assert.equal(refreshCalls.length, beforeType + 1, 'a different content type queries its own publishing-page settings once');
-    assert.equal(refreshCalls.at(-1).contentType, 'article');
-    assert.equal(await page.locator('[data-acc="' + source + '"]').count(), 0, 'DCD video sync must not be applied to unsupported article publishing');
-    await page.click('#distSyncPlan [data-sync-all]');
-    await page.waitForFunction(() => !document.querySelector('#distSyncPlan [data-sync-all]').disabled);
-    const beforeVideo = refreshCalls.length;
-    await page.check('input[name="distType"][value="video"]'); await page.check('[data-acc="' + source + '"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 1 个') && !document.querySelector('#distSyncPlan [data-sync-selected]').disabled);
-    assert.equal(refreshCalls.length, beforeVideo, 'returning to video reuses its own still-fresh status instead of the latest article query');
-    assert.equal(await page.locator('[data-acc="' + source + '"]').locator('xpath=ancestor::label[1]').innerText().then(text => text.includes('尚未验证')), false);
-    console.log('PASS: independent popup scope, selected/all/per-platform read-only refresh and type-specific plans.');
+    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 0 个'));
+    assert.equal(refreshCalls.length, 0, '切换内容形态也不查平台，只重新向后端要计划');
+    assert.ok(planCalls.length > beforeType, 'a different content type asks the server for its own plan');
+    assert.equal(await page.locator('#distAccounts [data-acc="' + source + '"]').count(), 0, 'DCD video sync must not be applied to unsupported article publishing');
+    await page.check('input[name="distType"][value="video"]'); await page.check('#distAccounts [data-acc="' + source + '"]');
+    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 1 个'));
+    assert.equal(refreshCalls.length, 0, '切回视频同样只用缓存，不查平台');
+    assert.equal(await page.locator('#distAccounts [data-acc="' + source + '"]').locator('xpath=ancestor::label[1]').innerText().then(text => text.includes('尚未验证')), false);
+    console.log('PASS: independent popup scope, no query buttons on the distribute page and type-specific plans.');
 
     await page.evaluate(({ source, target, other }) => {
       const job = { id: 'sync-job', status: 'finished', mode: 'submit', content: {}, items: [
@@ -207,11 +241,23 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.equal(await row.count(), 1); assert.equal(await row.locator('[data-retry], [data-confirm]').count(), 0);
     assert.equal(await page.locator('#historyJobTable [data-retry="' + other + '"]').count(), 1);
     assert.equal(retryCalls.length, 0); assert.deepEqual(errors, []);
-    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'pending', syncChecking: true, mode: 'submit', content: {}, items: [{ accountId: 'source-dcd', platform: 'dongchedi', status: 'pending', message: '正在查询同步关系', steps: [] }] }, 'history'));
-    assert.match(await page.locator('#historyRunState').innerText(), /正在查询同步关系/);
-    assert.match(await page.locator('#historyProgressText').innerText(), /正在查询同步关系.*开始上传/);
+    // 旧版本预写进待处理条目的「正在核对已缓存的平台同步关系」必须被归一成真实的排队状态：
+    // 发布链路已经不查询平台，这句文案在任何情况下都不该再出现。
+    await page.evaluate(() => renderDistJob({ id: 'legacy-message-fixture', status: 'running', mode: 'fill', content: {}, items: [
+      { accountId: 'source-dcd', platform: 'dongchedi', status: 'running', message: '开始处理', steps: [] },
+      { accountId: 'target-tt', platform: 'toutiao', status: 'pending', message: '正在核对已缓存的平台同步关系，尚未直接发送', steps: [] }] }, 'history'));
+    const legacyText = await page.locator('#historyJobTable').innerText();
+    assert.equal(legacyText.includes('正在核对已缓存'), false, '旧的预写文案不能再出现在排队条目上');
+    assert.match(legacyText, /排队中，等待前一个账号完成/);
+    // 服务端已经不再写 syncChecking（发布链路不查询平台），这里只验证前端兼容旧数据：
+    // 只有任务确实在跑时才会认这个字段，已结束的任务不会被残留值卡在「正在核对」。
+    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'running', syncChecking: true, mode: 'submit', content: {}, items: [{ accountId: 'source-dcd', platform: 'dongchedi', status: 'pending', message: '正在核对同步关系', steps: [] }] }, 'history'));
+    assert.match(await page.locator('#historyRunState').innerText(), /正在核对同步关系/);
+    assert.match(await page.locator('#historyProgressText').innerText(), /正在核对同步关系.*开始上传/);
     await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'pending', syncChecking: false, mode: 'submit', content: {}, items: [] }, 'history'));
-    assert.equal((await page.locator('#historyRunState').innerText()).includes('正在查询同步关系'), false);
+    assert.equal((await page.locator('#historyRunState').innerText()).includes('正在核对同步关系'), false);
+    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'finished', syncChecking: true, mode: 'submit', content: {}, items: [] }, 'history'));
+    assert.equal((await page.locator('#historyRunState').innerText()).includes('正在核对同步关系'), false, '残留 syncChecking 不能让已结束的任务显示正在核对');
     console.log('PASS: covered job rows await sync verification without retry or premature manual-success actions.');
   } finally {
     if (browser) await browser.close(); await new Promise(resolve => server.close(resolve));

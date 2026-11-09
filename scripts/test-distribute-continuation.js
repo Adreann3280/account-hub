@@ -50,12 +50,16 @@ function engineFixture(file, hooks = {}) {
   const store = { DATA_DIR: 'fixture', getJob: id => jobs.get(id), getAccount: id => ({ id, platform: 'fixture' }), listContents: () => [],
     updateJob: (id, patch) => Object.assign(jobs.get(id), patch),
     updateJobItem(id, accountId, patch) {
-      Object.assign(jobs.get(id).items.find(i => i.accountId === accountId), patch);
+      const item = jobs.get(id).items.find(i => i.accountId === accountId);
+      Object.assign(item, patch);
       if (hooks.updateItem) hooks.updateItem(id, accountId, patch);
+      // 真实现返回被改的条目（找不到则 null）；桩返回 undefined 会让 updateItemOrWarn 误报告警
+      return item || null;
     }, addLog() {}, flush() {} };
   const adapt = c => ({ ...c, blocked: false, warnings: [], topics: [], charCount: { title: c.title.length, desc: c.desc.length }, images: { count: 1 } });
   const engine = load(file, { fs: { existsSync: () => true, mkdirSync() {} }, path, './store': store, './browser': browser,
     './cover-upload': { markVideoInput: async () => {}, ...hooks.coverUpload },
+    './cover-derive': { deriveCover: async source => ({ path: source, derived: false, reason: 'fixture cover' }) },
     './publish-entry': { enterPublishPage: async () => ({ ok: true, via: 'fixture' }), routeMatches: () => true },
     './declaration': { fillDeclaration: async () => ({ found: false, ok: true, detail: 'fixture' }) },
     './article-images': { findArticleBody: async page => page.locator('body'),
@@ -67,8 +71,20 @@ function engineFixture(file, hooks = {}) {
     './autohome-video': hooks.autohomeVideo || {},
     './video-upload': { waitForUploadComplete: hooks.waitForUploadComplete || (async () => ({ state: 'ready', detail: '上传完成' })) },
     './video-upload-queue': { concurrency: 3, enqueue: require('../lib/video-upload-queue').createUploadQueue(3) },
+    // 页面临时标记清理：引擎出口会调，桩里返回 0 即可
+    './dom-marks': { clearMarks: async () => 0, clearMarksInFrame: async () => 0 },
+    // 跨链风控冷却：用真实现（纯内存 Map，无外部依赖），保证闸门逻辑被覆盖到
+    './platform-risk': require('../lib/platform-risk'),
+    // 页面风控词表：用真实现，保证三条发布链用的是同一套判定
+    './page-risk': require('../lib/page-risk'),
+    // 三引擎共用的叶子函数（shortText / pickSelector / shotPath 等），用真实现
+    './publish-common': require('../lib/publish-common'),
+    // 分步断点：引擎里是延迟 require 的，这里必须给出真实现（纯逻辑，无外部依赖）。
+    // 不传 breakAt 时它只往 stageTrace 记一行，本用例的断言（fill/preview/失败恢复）与它无关。
+    './publish-stages': require('../lib/publish-stages'),
     // 封面分槽规则：引擎按平台方向解析 covers，和前端/服务端共用同一份纯函数
     '../public/cover-resolve': require('../public/cover-resolve'),
+    // 封面本地预裁（按平台展示位比例）：夹具不做文件 IO，一律当"裁不出来"，引擎会走原图软失败分支
     './platforms': { getPlatform: () => platform }, './adapt': { adapt, adaptImageText: adapt, adaptArticle: adapt },
     './auto-share': { kick() {}, enqueue() {} },
     './platform-sync': hooks.platformSync,
@@ -76,7 +92,9 @@ function engineFixture(file, hooks = {}) {
     './auto-confirm': { register() { return false; }, canVerify() { return false; }, kick() {} } });
   const run = engine.runJob || engine.runImageJob || engine.runArticleJob;
   const create = (id, mode) => {
-    const job = { id, mode, status: 'pending', items: [{ accountId: 'fixture-account', status: 'pending' }],
+    // nativeSyncEnabled 显式 false：这些用例验证的是并发路径（Promise.allSettled + 槽位）。
+    // 生产默认已改为 true（串行），要测并发必须显式关掉。
+    const job = { id, mode, status: 'pending', nativeSyncEnabled: false, items: [{ accountId: 'fixture-account', status: 'pending' }],
       content: { title: 'Fixture title', desc: 'Fixture body', video: { path: 'fixture.mp4' }, images: [{ path: 'fixture.png' }] } };
     jobs.set(id, job); return job;
   };
@@ -122,7 +140,8 @@ async function engineTests() {
 }
 async function browserTests() {
   const b = load('lib/browser.js', { fs: { existsSync: () => false }, path, os: require('node:os'),
-    'playwright-core': { chromium: {} }, './inject': {}, './fingerprint': {}, './platforms': {}, './authlike': {}, './store': {} }, { process: { env: {} } });
+    'playwright-core': { chromium: {} }, './inject': {}, './fingerprint': {}, './platforms': {}, './authlike': {}, './store': {},
+    './human-pacing': require('../lib/human-pacing'), './page-risk': require('../lib/page-risk'), './platform-risk': require('../lib/platform-risk') }, { process: { env: {} } });
   let originalNavigations = 0, newNavigations = 0, newPages = 0;
   const original = { bringToFront: async () => {}, goto: async () => { originalNavigations++; } };
   const context = { pages: () => [original], newPage: async () => { newPages++; return { bringToFront: async () => {}, goto: async () => { newNavigations++; } }; } };
@@ -187,10 +206,8 @@ async function retryTests() {
   const raw = fs.readFileSync(path.join(root, 'server.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = raw.indexOf("app.post('/api/jobs/:id/retry'");
   const source = raw.slice(start, raw.indexOf('\n}));', start) + 6);
-  const policyStart = raw.indexOf('function manualPublishingTargets(');
-  const policySource = raw.slice(policyStart, raw.indexOf('/* ---------------- 元信息', policyStart));
   let handler, job, ran = 0;
-  vm.runInNewContext(policySource + source, { app: { post: (_, fn) => { handler = fn; } }, wrap: fn => fn,
+  vm.runInNewContext(source, { app: { post: (_, fn) => { handler = fn; } }, wrap: fn => fn,
     getPlatform: () => null,
     store: { getAccount: () => ({ platform: 'fixture' }), getJob: () => job, updateJob: (_, patch) => Object.assign(job, patch),
       updateJobItem: (_, id, patch) => Object.assign(job.items.find(i => i.accountId === id), patch) },
@@ -224,9 +241,6 @@ async function previewTests() {
       if (url.endsWith('/preview')) return { items: [{ accountId: 'a', platform: 'fixture', title: form.get('title') }] };
       submissions.push(form.get('title')); return { jobId: 'job-' + submissions.length };
     } });
-  const appSource = fs.readFileSync(path.join(root, 'public/app.js'), 'utf8');
-  const policyStart = appSource.indexOf('const MANUAL_PUBLISHING_NOTICE =');
-  vm.runInContext(appSource.slice(policyStart, appSource.indexOf('const DIST_STATUS =', policyStart)), c);
   vm.runInContext(fs.readFileSync(path.join(root, 'public/platform-window.js'), 'utf8'), c);
   c.openPlatformWindow('fixture'); await c.reloadDistributionPreview(child);
   await c.sendDistributionPreview(child);

@@ -88,7 +88,7 @@ function withBrowser(browser) {
     assert.equal(relation.targetIdentity.namespace, 'toutiao.user_id');
     assert.equal(relation.entryUrl, publishRuleFor('dongchedi', 'video').url);
     assert.deepEqual(relation.contentTypes, ['video']); assert.equal(relation.checkedAt, new Date(NOW).toISOString());
-    assert.equal(Date.parse(relation.expiresAt) - NOW, 10 * 60 * 1000);
+    assert.equal('expiresAt' in relation, false, '默认证据永久有效，probe 不再写 expiresAt');
     assert.equal(native.calls.disposed, 1);
     const disabled = await inspect(dcd, row('同步发布到今日头条', undefined, '<input type="checkbox">'));
     assert.equal(disabled.result.relations[0].enabled, false, 'An unchecked switch is evidence of off, never auto delivery');
@@ -200,11 +200,14 @@ function withBrowser(browser) {
       } finally { if (!owned.real.isClosed()) await owned.real.close(); }
     }
     let opens = 0;
-    const unsupported = withBrowser({ open: async () => { opens++; throw Error('Must not open manual publishing page'); } });
-    assert.equal((await unsupported.queryAccount({ id: 'manual', platform: 'xiaohongshu' }, accounts)).status, 'unsupported');
-    assert.equal((await unsupported.queryAccount(dcd, accounts, { contentType: 'article' })).status, 'unsupported');
-    assert.equal(opens, 0);
+    const unsupported = withBrowser({ open: async () => { opens++; throw Error('Fixture browser cannot open a real page'); } });
+    assert.equal((await unsupported.queryAccount({ id: 'manual', platform: 'xiaohongshu' }, accounts)).status, 'unknown',
+      '小红书恢复自动发布后按普通平台查询，页面打不开时如实回 unknown');
+    assert.equal(opens, 1, '小红书同步查询应当走发布页，不再被人工发布策略拦在开页之前');
+    assert.equal((await unsupported.queryAccount(dcd, accounts, { contentType: 'article' })).status, 'unsupported',
+      '没有文章发布入口的平台仍然 unsupported');
+    assert.equal(opens, 1, 'unsupported 的平台一条页面都不许开');
     assert.ok(network > 0, 'The tests exercised an actual DOM in isolated Chromium');
-    console.log('PASS sync lifecycle: only owned tabs close on success/error; reused editors/context stay open; empty new context closes by reference even on tab-close failure; manual platform never opens.');
+    console.log('PASS sync lifecycle: only owned tabs close on success/error; reused editors/context stay open; empty new context closes by reference even on tab-close failure; unsupported content types never open a page.');
   } finally { if (browser) await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

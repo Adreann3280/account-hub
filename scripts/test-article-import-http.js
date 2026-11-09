@@ -63,8 +63,8 @@ const title = '导入图文完整链路隔离回归';
 const first = '这是第一段合成正文，用于验证Word识别后第一张图片仍位于原文位置，并完整保存到文章草稿。'.repeat(2);
 const middle = '这是两张图片之间的合成段落，用于确认编辑、预览缓存和未来排期不会把配图移到文末或弄错顺序。'.repeat(2);
 const last = '这是第二张图片后的末尾段落，所有文件和账号只存在于独立临时目录，测试不会连接真实媒体账号。';
-const originalBlocks = [{ type: 'text', text: first + '\n\n' }, { type: 'image', imageIndex: 0 },
-  { type: 'text', text: '\n\n' + middle + '\n\n' }, { type: 'image', imageIndex: 1 }, { type: 'text', text: '\n\n' + last }];
+const originalBlocks = [{ type: 'text', text: first + '\n\n', html: '<p><strong>' + first + '</strong></p>' }, { type: 'image', imageIndex: 0 },
+  { type: 'text', text: '\n\n' + middle + '\n\n' }, { type: 'image', imageIndex: 1 }, { type: 'text', text: '\n\n' + last, html: '<p><u>' + last + '</u></p>' }];
 const textOf = blocks => blocks.filter(block => block.type === 'text').map(block => block.text).join('');
 const normalizeText = value => String(value).replace(/\r\n?/g, '\n');
 const images = [{ name: 'imported-first-red.png', bytes: png(255, 0, 0) }, { name: 'imported-second-blue.png', bytes: png(0, 0, 255) }];

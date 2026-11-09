@@ -1,7 +1,9 @@
 'use strict';
 // Real HTTP server with synthetic accounts and evidence in a disposable data
-// directory. Only nonexistent/manual accounts are refreshed. Jobs never run:
-// new work is scheduled to 2099; retry fixtures are deliberately rejected.
+// directory. Only nonexistent accounts and one synthetic 小红书 account (which
+// is a normal auto-publish platform again) are refreshed; it may open a browser
+// environment but can never verify anything without a real login.
+// Jobs never run: new work is scheduled to 2099; retry fixtures are deliberately rejected.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -124,19 +126,27 @@ async function stop(child) {
     const reversed = await getPlan([reverseDcd.id, reverseTt.id]); assert.deepEqual(reversed.directAccountIds, [reverseTt.id]);
     const wrong = await getPlan([dcd.id, sameNameOther.id]);
     assert.deepEqual(wrong.directAccountIds, [dcd.id, sameNameOther.id]); assert.deepEqual(wrong.covered, []);
-    for (const pair of [[disabledDcd.id, disabledTt.id], [expiredDcd.id, expiredTt.id]]) {
+    for (const pair of [[disabledDcd.id, disabledTt.id]]) {
       const value = await getPlan(pair); assert.deepEqual(value.directAccountIds, pair); assert.deepEqual(value.covered, []); assert.ok(value.unknown.length);
     }
+    // 证据永久有效：旧 probe 写下的 expiresAt（checkedAt+10min）不再让证据失效
+    const legacyExpiry = await getPlan([expiredDcd.id, expiredTt.id]);
+    assert.deepEqual(legacyExpiry.directAccountIds, [expiredDcd.id]);
+    assert.deepEqual(legacyExpiry.covered.map(row => [row.accountId, row.viaAccountId]), [[expiredTt.id, expiredDcd.id]]);
     const article = await getPlan([dcd.id, tt.id], 'article');
     assert.deepEqual(article.directAccountIds, [dcd.id, tt.id]); assert.deepEqual(article.covered, []);
-    console.log('PASS: sync status and plans preserve exact 懂车帝/头条 account IDs; both/single/reverse selections, same-name distinct IDs, disabled/expired evidence and article separation');
+    console.log('PASS: sync status and plans preserve exact 懂车帝/头条 account IDs; both/single/reverse selections, same-name distinct IDs, disabled evidence and legacy expiresAt ignored');
 
     const refreshed = await post('/api/platform-sync/refresh', { accountIds: ['fixture-missing-account', manual.id], contentType: 'video' });
     assert.equal(refreshed.response.status, 200, JSON.stringify(refreshed.body));
-    assert.equal(refreshed.body.accounts.find(row => row.accountId === manual.id).status, 'unsupported');
+    const manualRow = refreshed.body.accounts.find(row => row.accountId === manual.id);
+    assert.notEqual(manualRow.status, 'unsupported', '小红书恢复自动发布后必须真的尝试发布页，不再被人工发布策略直接判 unsupported');
+    assert.ok(['unknown', 'verified'].includes(manualRow.status), '打不开页面时只能落到 unknown，不能凭空变成 verified：' + manualRow.status);
     assert.equal(refreshed.body.accounts.some(row => row.accountId === 'fixture-missing-account'), false);
     assert.deepEqual(refreshed.body.accounts.find(row => row.accountId === dcd.id).relations, active.relations, 'manual-only refresh must not query supported source accounts');
-    assert.deepEqual(fs.readdirSync(path.join(temporary, 'profiles')), []);
+    // 小红书的查询会真的起一次浏览器环境，其它账号一律不得被顺带访问
+    const profileDirs = () => (fs.existsSync(path.join(temporary, 'profiles')) ? fs.readdirSync(path.join(temporary, 'profiles')) : []);
+    assert.deepEqual(profileDirs().filter(name => name !== manual.id), [], '只有被显式查询的小红书账号允许生成环境目录');
 
     const coveredRetry = await post('/api/jobs/' + coveredJob.id + '/retry', { accountId: tt.id });
     assert.equal(coveredRetry.response.status, 409); assert.equal(coveredRetry.body.code, 'PLATFORM_SYNC_COVERED');
@@ -147,7 +157,7 @@ async function stop(child) {
     assert.equal((await request('/api/jobs/' + uncertainJob.id)).body.job.items[0].syncSubmitAttemptedAt, attempted);
     assert.equal((await request('/api/jobs/' + coveredJob.id)).body.job.items[1].syncFromAccountId, dcd.id);
     assert.equal((await request('/api/jobs/' + uncertainJob.id)).body.job.status, 'failed');
-    console.log('PASS: manual/missing-account refresh creates no browser profiles; covered target and uncertain-submit individual/bulk retry are all rejected before execution');
+    console.log('PASS: 小红书同步查询真的进入发布页且不会凭空判 verified；其它账号零环境目录；covered target and uncertain-submit individual/bulk retry are all rejected before execution');
 
     const video = Buffer.alloc(1024 * 1024); video.writeUInt32BE(24, 0); video.write('ftypisom', 4);
     const form = new FormData(); form.append('contentType', 'video'); form.append('mode', 'fill');
@@ -169,7 +179,7 @@ async function stop(child) {
     const persisted = JSON.parse(fs.readFileSync(dbFile, 'utf8')).jobs.find(row => row.id === job.id);
     assert.equal(persisted.nativeSyncEnabled, true); assert.deepEqual(persisted.syncRequestedAccountIds, [tt.id, dcd.id]);
     assert.deepEqual(persisted.syncPlan.covered, job.syncPlan.covered);
-    assert.deepEqual(fs.readdirSync(path.join(temporary, 'profiles')), []);
+    assert.deepEqual(profileDirs().filter(name => name !== manual.id), [], '排期任务不得为头条/懂车帝起浏览器环境');
     const jobs = (await request('/api/jobs')).body.jobs;
     assert.equal(jobs.length, 3); assert.ok(jobs.every(row => row.status === 'failed' || row.id === job.id && row.status === 'scheduled'));
     console.log('PASS: 2099-only video task durably retains nativeSyncEnabled, all requested IDs and cached plan; no publisher/browser account has run');

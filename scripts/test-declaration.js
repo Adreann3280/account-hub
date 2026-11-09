@@ -92,7 +92,7 @@ const plain = { id: 'nosuch', name: '无声明平台' };
     {
       const page = await browser.newPage();
       await page.goto(fixture('ok', PAGE));
-      const r = await fillDeclaration(page, sohu, { timeoutMs: 3000 });
+      const r = await fillDeclaration(page, sohu, { option: '无需声明', timeoutMs: 3000 });
       ok(r.ok === true && r.found === true, '返回 ok：' + r.detail);
       ok(r.picked === '无需声明', '勾的是「无需声明」');
       const st = await page.evaluate(() => ({
@@ -106,7 +106,7 @@ const plain = { id: 'nosuch', name: '无声明平台' };
 
       // 幂等：已经选中时不能再点
       const before = await page.evaluate(() => window.__clicks);
-      const r2 = await fillDeclaration(page, sohu, { timeoutMs: 3000 });
+      const r2 = await fillDeclaration(page, sohu, { option: '无需声明', timeoutMs: 3000 });
       const after = await page.evaluate(() => window.__clicks);
       ok(r2.ok === true, '重复执行仍返回 ok：' + r2.detail);
       ok(after === before, '已选中时不重复点击（' + before + ' → ' + after + '）');
@@ -114,11 +114,28 @@ const plain = { id: 'nosuch', name: '无声明平台' };
       await page.close();
     }
 
+    section('[1b] 内容没设置 declaration → 绝不替用户勾，返回 needsChoice 供发布链阻断');
+    {
+      const page = await browser.newPage();
+      await page.goto(fixture('nodecl2', PAGE));
+      const r = await fillDeclaration(page, sohu, { timeoutMs: 1500 });
+      ok(r.ok === false && r.needsChoice === true, '返回 needsChoice：' + r.detail);
+      ok(r.found === true, 'found=true，调用方会把它算进「未填完整」');
+      const clicks = await page.evaluate(() => window.__clicks);
+      ok(clicks === 0, '一个单选框都没点（clicks=' + clicks + '）');
+      // 非法值同样不能回落成任何默认项
+      const r2 = await fillDeclaration(page, sohu, { option: '随便什么', timeoutMs: 800 });
+      ok(r2.needsChoice === true, '非法选项也不勾：' + r2.detail);
+      const clicks2 = await page.evaluate(() => window.__clicks);
+      ok(clicks2 === 0, '非法值下仍然零点击（clicks=' + clicks2 + '）');
+      await page.close();
+    }
+
     section('[2] 页面没有「创作声明」区块 → found=false，不阻断');
     {
       const page = await browser.newPage();
       await page.goto(fixture('nodecl', PAGE_NO_DECL));
-      const r = await fillDeclaration(page, sohu, { timeoutMs: 1000 });
+      const r = await fillDeclaration(page, sohu, { option: '无需声明', timeoutMs: 1000 });
       ok(r.found === false && r.ok === false, '判定为"没有这一项"：' + r.detail);
       await page.close();
     }
@@ -132,11 +149,14 @@ const plain = { id: 'nosuch', name: '无声明平台' };
       await page.close();
     }
 
-    section('[4] 平台配置锁：搜狐号必须有必选声明配置');
+    section('[4] 平台配置锁：搜狐号必须有必选声明配置，且不携带默认勾选项');
     {
       ok(!!(sohu.publish && sohu.publish.declaration), 'sohu.publish.declaration 已配置');
-      ok(sohu.publish.declaration.option === '无需声明', '默认项是「无需声明」');
       ok(sohu.publish.declaration.container === '#info-source-signature', '容器是 #info-source-signature');
+      // 关键回归：模块级与平台级都不得再有「默认勾哪个」的兜底，否则等于替用户做虚假声明
+      const { PLATFORM_DEFAULTS } = require('../lib/declaration');
+      ok(!PLATFORM_DEFAULTS.sohu || PLATFORM_DEFAULTS.sohu.option === undefined,
+        'PLATFORM_DEFAULTS 不再带 option 默认值');
     }
   } finally {
     await browser.close();

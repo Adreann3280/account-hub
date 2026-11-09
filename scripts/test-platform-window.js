@@ -61,7 +61,7 @@ function fields(request) {
    if (f.transport === 'json' && f.contentType !== 'article') assert.ok(f.mediaId, 'JSON previews must reference a probed media ID');
    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, contentType: f.contentType, items: f.accountIds.map(id => {
     const a = accounts.find(a => a.id === id);
-    return { accountId: id, accountName: a.nickname, platform: a.platform, platformName: a.platformName, manualPublishing: a.platform === 'xiaohongshu', title: '适配标题：' + f.title, desc: a.platform === 'xiaohongshu' ? f.desc + '\n\n#测试' : f.desc, topics: ['测试'], blocked, warnings: blocked ? [{ level: 'error', message: 'Fixture blocked' }] : [], limits: { titleMax: 60, descMax: 2000 }, charCount: {} };
+    return { accountId: id, accountName: a.nickname, platform: a.platform, platformName: a.platformName, title: '适配标题：' + f.title, desc: a.platform === 'xiaohongshu' ? f.desc + '\n\n#测试' : f.desc, topics: ['测试'], blocked, warnings: blocked ? [{ level: 'error', message: 'Fixture blocked' }] : [], limits: { titleMax: 60, descMax: 2000 }, charCount: {} };
    }) }) });
   });
   await context.route('**/api/distribute/run', async route => {
@@ -105,6 +105,8 @@ function fields(request) {
   await popup.uncheck('#accounts input[value="pop-a"]');
   assert.equal(await popup.locator('#sendPreview').isDisabled(), true);
   await popup.check('#accounts input[value="pop-a"]');
+  // 同步计划是异步核对的：等它落地再看按钮，别和 500ms 渲染赛跑
+  await popup.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
   assert.equal(await popup.locator('#sendPreview').isDisabled(), false);
   await page.fill('#distTitle', 'Changed title after preview');
   await popup.screenshot({ path: path.join(output, 'platform-popup.png') });
@@ -118,73 +120,70 @@ function fields(request) {
   await popup.close();
   console.log('PASS: other-platform popup account scope, immutable snapshot, duplicate-send guard and history linkage.');
 
-  // Manual XHS keeps local previews/copy/download, never sends through any mode.
+  // XHS runs the normal auto-publish chain again: main entry previews and submits, popup sends.
   await page.click('[data-view="distribute"]');
   await page.click('#btnDistNone'); await page.check('[data-acc="pop-c"]');
   await page.check('input[name="distType"][value="imageText"]');
-  await page.setInputFiles('#distImages', { name: 'manual-image.png', mimeType: 'image/png', buffer: png });
-  assert.equal(await page.locator('#btnDistRun').isDisabled(), true);
-  assert.equal(await page.locator('#distManualPublishing').isVisible(), true);
-  assert.match(await page.locator('#distManualPublishing').innerText(), /人工发布/);
-  assert.equal(await page.locator('#distModes input:enabled').count(), 0);
+  await page.setInputFiles('#distImages', { name: 'xhs-image.png', mimeType: 'image/png', buffer: png });
+  assert.equal(await page.locator('#btnDistRun').isDisabled(), false, 'XHS must be dispatchable from the main entry again');
+  assert.equal(await page.locator('#distManualPublishing').isVisible(), false, 'the manual-publishing notice block must be gone');
+  assert.equal(await page.locator('#distModes input:enabled').count(), 3, 'all three modes must stay selectable for XHS');
   await page.click('#btnDistPreview');
-  await page.waitForFunction(() => document.querySelector('#distPreview').textContent.includes('人工发布预览'));
-  assert.match(await page.locator('#distPreview').innerText(), /人工发布预览/);
-  await page.locator('#distManualPublishing').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: path.join(output, 'platform-main-manual.png') });
+  await page.waitForFunction(() => document.querySelector('#distPreview').textContent.includes('Changed title after preview'));
+  assert.equal(/人工发布/.test(await page.locator('#distPreview').innerText()), false, 'the preview card may not claim manual publishing any more');
+  await page.screenshot({ path: path.join(output, 'platform-main-xhs-auto.png') });
+  const xhsMainSend = sends.length;
   await page.evaluate(() => runDistribute());
-  assert.equal(sends.length, 1, 'Main entry must refuse manual XHS even when called directly');
+  assert.equal(sends.length, xhsMainSend + 1, 'Main entry must actually submit the XHS task now');
+  assert.deepEqual(sends[sends.length - 1].accountIds, ['pop-c']);
+  assert.equal(sends[sends.length - 1].contentType, 'imageText');
   const imageEvent = page.waitForEvent('popup'); await page.click('#distAccounts [data-platform-window="xiaohongshu"]');
   const image = await imageEvent; await image.waitForLoadState();
-  await image.waitForFunction(() => !document.querySelector('#manualPublishingNotice').hidden && document.querySelector('#media img')?.naturalWidth > 0);
-  assert.equal(await image.locator('#sendPreview').isDisabled(), true);
-  assert.equal(await image.locator('#sendPreview').innerText(), '请手动发布');
-  assert.match(await image.locator('#sendHint').innerText(), /不执行上传、填写、发布或定时发送/);
-  await image.bringToFront();
-  await image.click('#copyTitle');
-  await image.waitForFunction(() => document.querySelector('#status').textContent.includes('标题已复制'));
-  assert.equal(await image.evaluate(() => navigator.clipboard.readText()), '适配标题：Changed title after preview');
-  await image.click('#copyBody');
-  await image.waitForFunction(() => document.querySelector('#status').textContent.includes('正文与话题已复制'));
-  assert.equal((await image.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'), 'Snapshot description\n\n#测试');
-  const downloadEvent = image.waitForEvent('download'); await image.locator('#media a[download]').click();
-  const download = await downloadEvent;
-  assert.equal(download.suggestedFilename(), 'manual-image.png');
-  assert.deepEqual(fs.readFileSync(await download.path()), png, 'Manual handoff downloads the selected source image');
+  await image.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
+  assert.equal(await image.locator('#sendPreview').isDisabled(), false, 'XHS popup must be able to send');
+  assert.equal(await image.locator('#sendPreview').innerText(), '发送');
+  assert.equal(/请手动发布|不执行上传、填写、发布/.test(await image.locator('#sendHint').innerText()), false, 'the hint must describe a normal automated send');
+  assert.equal(await image.locator('#manualPublishingNotice').isVisible(), false);
+  assert.match(await image.locator('#previewTitle').innerText(), /适配标题：Changed title after preview/);
+  // A future schedule is a normal scheduled send now, not a dead end.
   await page.evaluate(() => SchedulePicker.setValue('2099-01-01T12:00')); await image.click('#refreshPreview');
-  await image.waitForFunction(() => document.querySelector('#previewTitle').textContent.includes('Changed title') && !document.querySelector('#copyTitle').disabled);
-  assert.equal(await image.locator('#sendPreview').isDisabled(), true, 'Future schedules cannot enable XHS sends');
+  await image.waitForFunction(() => document.querySelector('#sendPreview').textContent === '定时发送' && !document.querySelector('#sendPreview').disabled);
+  assert.equal(await image.locator('#sendPreview').isDisabled(), false, 'a future schedule must not disable XHS sends');
+  await page.evaluate(() => SchedulePicker.setValue('')); await image.click('#refreshPreview');
+  await image.waitForFunction(() => document.querySelector('#sendPreview').textContent === '发送' && !document.querySelector('#sendPreview').disabled);
+  await image.screenshot({ path: path.join(output, 'platform-popup-xhs-auto.png') });
+  const imageSend = sends.length;
+  await image.click('#sendPreview');
+  await image.waitForFunction(() => document.querySelector('#sendPreview').textContent === '任务已提交');
+  assert.equal(sends.length, imageSend + 1, 'the XHS popup must submit through the normal path');
+  assert.deepEqual(sends[sends.length - 1].accountIds, ['pop-c']);
+  assert.equal(sends[sends.length - 1].mode, 'submit');
   await image.evaluate(() => window.opener.sendDistributionPreview(window));
-  assert.equal(sends.length, 1, 'Direct popup bridge calls cannot send manual XHS');
-  await image.screenshot({ path: path.join(output, 'platform-popup-manual.png') });
-  // A local preview may validate a compressed copy, while manual handoff keeps the source.
-  await page.setInputFiles('#distImages', { name: 'large-original.png', mimeType: 'image/png', buffer: Buffer.concat([png, Buffer.alloc(33 * 1048576 - png.length)]) });
-  await image.click('#refreshPreview');
-  await image.waitForFunction(() => document.querySelector('#manualPublishingNotice').textContent.includes('33.0 MB'));
-  assert.match(await image.locator('#manualPublishingNotice').innerText(), /超过当前单张 32 MB 限制，请自行压缩后再手动上传/);
-  assert.match(await image.locator('#media').innerText(), /33.0 MB.*下载原图/s);
-  assert.equal(await image.locator('#sendPreview').isDisabled(), true);
-  // Video handoff includes the actual platform cover selected by the shared routing rule.
+  assert.equal(sends.length, imageSend + 1, 'a sent preview may never resend through the direct bridge');
+  // Reopening after a send shows the video cover the shared routing rule actually hands over.
+  await image.close();
   await page.check('input[name="distType"][value="video"]');
   await page.setInputFiles('#distCoverPortrait', { name: 'portrait-cover.png', mimeType: 'image/png', buffer: png });
   await page.setInputFiles('#distCoverLandscape', { name: 'landscape-cover.png', mimeType: 'image/png', buffer: png });
-  await image.click('#refreshPreview');
-  await image.waitForFunction(() => document.querySelector('#media video') && document.querySelector('#media').textContent.includes('portrait-cover.png'));
-  assert.equal(await image.locator('#media a[download]').count(), 2);
-  assert.equal(await image.locator('#media a[download="portrait-cover.png"]').count(), 1);
-  assert.match(await image.locator('#media').innerText(), /下载原视频/);
-  await image.evaluate(() => window.opener.sendDistributionPreview(window));
-  assert.equal(sends.length, 1);
-  await page.evaluate(() => SchedulePicker.setValue('')); await image.close();
+  const videoEvent = page.waitForEvent('popup'); await page.click('#distAccounts [data-platform-window="xiaohongshu"]');
+  const xhsVideo = await videoEvent; await xhsVideo.waitForLoadState();
+  await xhsVideo.waitForFunction(() => document.querySelector('#media video') && document.querySelector('#media').textContent.includes('portrait-cover.png'));
+  assert.match(await xhsVideo.locator('#media').innerText(), /portrait-cover\.png/, 'the portrait cover must be the one XHS receives');
+  assert.equal(/请手动发布|不执行上传、填写、发布/.test(await xhsVideo.locator('#sendHint').innerText()), false);
+  assert.equal(await xhsVideo.locator('#manualPublishingNotice').isVisible(), false);
+  await xhsVideo.close();
+  // 回到图文形态再验混合勾选：视频封面是 1×1 夹具，媒体规格本来就会拦住它
+  await page.check('input[name="distType"][value="imageText"]');
   await page.check('[data-acc="pop-a"]');
-  assert.equal(await page.locator('#btnDistRun').isDisabled(), true, 'Mixed selection must clearly require excluding XHS');
+  await page.waitForFunction(() => !document.querySelector('#btnDistRun').disabled, null, { timeout: 5000 });
+  assert.equal(await page.locator('#btnDistRun').isDisabled(), false, 'XHS can now be dispatched together with other platforms');
   await page.uncheck('[data-acc="pop-c"]');
   assert.equal(await page.locator('#distManualPublishing').isVisible(), false);
   assert.equal(await page.locator('#distModes input:enabled').count(), 3);
-  await page.evaluate(() => renderDistJob({ id: 'manual-share', mode: 'submit', status: 'finished', content: {}, items: [{ accountId: 'pop-c', platform: 'xiaohongshu', status: 'need_confirm', shareLink: { status: 'manual' }, steps: [] }] }, 'history'));
-  assert.match(await page.locator('#historyJobTable').innerText(), /已停止自动获取分享链接，请在平台手动复制并保存/);
-  assert.equal((await page.locator('#historyJobTable').innerText()).includes('正在后台自动获取分享链接'), false);
-  console.log('PASS: XHS main/mixed/scheduled/direct sends blocked; local preview, real clipboard copy and source-image download available.');
+  // Legacy rows keep their terminal shareLink state instead of being re-queued for auto fetch.
+  await page.evaluate(() => renderDistJob({ id: 'legacy-share', mode: 'submit', status: 'finished', content: {}, items: [{ accountId: 'pop-c', platform: 'xiaohongshu', status: 'need_confirm', shareLink: { status: 'manual' }, steps: [] }] }, 'history'));
+  assert.equal((await page.locator('#historyJobTable').innerText()).includes('正在后台自动获取分享链接'), false, 'legacy manual share rows must not be resurrected as auto fetch');
+  console.log('PASS: XHS dispatches from the main entry and from its popup, keeps future schedules sendable, and leaves legacy manual share rows terminal.');
 
   // Other-platform articles still refresh, block invalid content and protect uncertain sends.
   await page.check('input[name="distType"][value="article"]');
@@ -200,14 +199,16 @@ function fields(request) {
   assert.equal(await article.locator('#sendPreview').isDisabled(), true);
   blocked = false; await article.click('#refreshPreview');
   await article.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
+  const articleSend = sends.length;
   failSend = true; await article.click('#sendPreview');
   await article.waitForFunction(() => document.querySelector('#sendPreview').textContent === '结果未确认');
-  assert.equal(sends.length, 2); assert.deepEqual(sends[1].accountIds, ['pop-a']);
-  assert.equal(sends[1].contentType, 'article');
+  assert.equal(sends.length, articleSend + 1);
+  assert.deepEqual(sends[sends.length - 1].accountIds, ['pop-a']);
+  assert.equal(sends[sends.length - 1].contentType, 'article');
+  assert.equal(sends[sends.length - 1].accountIds.includes('pop-c'), false, 'the article send may never drag the unselected XHS account in');
   assert.match(await article.locator('#status').innerText(), /避免重复发布/);
   assert.equal(await article.locator('#refreshPreview').isDisabled(), true);
-  await page.evaluate(() => sendDistributionPreview(window)); assert.equal(sends.length, 2);
-  assert.equal(sends.some(send => send.accountIds.includes('pop-c')), false);
+  await page.evaluate(() => sendDistributionPreview(window)); assert.equal(sends.length, articleSend + 1);
   assert.deepEqual(unexpectedMutations, []);
   assert.deepEqual(errors, []);
   console.log('PASS: article refresh, blocked adaptations, uncertain-send guard, unregistered-window rejection; all APIs are local fixtures.');

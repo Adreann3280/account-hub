@@ -32,6 +32,8 @@ if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
   await page.goto('http://127.0.0.1:5178/', { waitUntil: 'networkidle' });
   await page.click('[data-view="content"]');
   await page.waitForFunction(() => !document.querySelector('#btnContentExport').disabled);
+  // 补分享链接已改为后台执行（不再阻塞导出按钮），这里等它补完再断言链接列
+  await page.waitForFunction(() => !S.contentsLinksPending);
   assert.equal(await page.locator('#contentTable tbody tr').count(), 4);
   assert.match(await page.locator('[data-content-links="fixture-1"]').innerText(), /https:\/\/www.toutiao.com\/article\/123/);
   assert.match(await page.locator('[data-content-links="fixture-1"]').innerText(), /https:\/\/www.toutiao.com\/share\/123/);

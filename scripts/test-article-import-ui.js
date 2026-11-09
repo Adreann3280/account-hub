@@ -72,7 +72,11 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
       return { text: form.get('desc'), blocks: JSON.parse(form.get('articleBlocks')), images: form.getAll('images').map(file => ({ name: file.name, type: file.type })), raw: document.querySelector('#distDesc').value };
     });
     const paste = (html, rtf = '', text = '') => page.evaluate(({ html, rtf, text }) => {
-      const textarea = document.querySelector('#distDesc'); textarea.focus(); textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      const textarea = document.querySelector(S.distType === 'article' ? '#distArticlePreview' : '#distDesc'); textarea.focus();
+      if (S.distType === 'article') {
+        const range = document.createRange(); range.selectNodeContents(textarea); range.collapse(false);
+        const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      } else textarea.setSelectionRange(textarea.value.length, textarea.value.length);
       const data = new DataTransfer(); data.setData('text/html', html); if (rtf) data.setData('text/rtf', rtf);
       if (text) data.setData('text/plain', text);
       const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data });
@@ -84,7 +88,18 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.deepEqual(result.blocks.map(block => block.type), ['text', 'image', 'text', 'image', 'text']);
     assert.equal(result.text.includes('【图片'), false); assert.equal(await page.evaluate(() => window.BAD), undefined);
     assert.equal(await page.locator('#distArticlePreview img').count(), 2);
-    await page.fill('#distDesc', result.raw.replace('中间', '改过的中间'));
+    await page.evaluate(() => {
+      const root = document.querySelector('#distArticlePreview'), nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = nodes.nextNode())) {
+        const index = node.nodeValue.indexOf('中间');
+        if (index < 0) continue;
+        const range = document.createRange(); range.setStart(node, index); range.setEnd(node, index + 2);
+        root.focus(); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); return;
+      }
+      throw new Error('Expected middle article paragraph');
+    });
+    await page.keyboard.type('改过的中间');
     result = await state(); assert.ok(result.text.includes('改过的中间')); assert.equal(result.images.length, 2);
     await page.click('[data-remove-dist-image="0"]');
     result = await state(); assert.equal(result.images.length, 1); assert.ok(result.text.includes('改过的中间'));
@@ -180,8 +195,8 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     console.log('PASS: Word result size is separate from clipboard limits, and native file drop imports ordered text and pictures.');
     const popupEvent = page.waitForEvent('popup'); await page.locator('#distAccounts [data-platform-window="toutiao"]').first().click();
     const popup = await popupEvent; await popup.waitForFunction(() => document.querySelectorAll('#media img').length === 2);
-    const ordered = await popup.locator('#media').evaluate(element => [...element.children].map(node => node.tagName));
-    assert.deepEqual(ordered, ['P', 'FIGURE', 'P', 'FIGURE', 'P']);
+    const ordered = await popup.locator('#media').evaluate(element => [...element.children].map(node => node.tagName === 'FIGURE' ? 'image' : 'text'));
+    assert.deepEqual(ordered, ['text', 'image', 'text', 'image', 'text']);
     console.log('PASS: Word file field/import, structured messages, legacy DOC error preservation and inline popup snapshot preview.');
 
     await page.evaluate(() => { clearDistMedia(); document.querySelector('#distDesc').value = ''; });

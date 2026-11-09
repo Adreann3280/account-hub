@@ -12,6 +12,9 @@
  * 跑法：node scripts/test-home-link-probe.js
  */
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const probe = require('../lib/home-link-probe');
 const home = require('../lib/account-home');
 
@@ -32,6 +35,18 @@ ok(probe.sniff('https://www.douyin.com/user/' + SEC).sec === SEC, '从 /user/<se
 ok(probe.sniff(`{"user":{"sec_uid":"${SEC}"}}`).sec === SEC, '从接口 JSON 里认出 sec_uid');
 ok(probe.sniff('https://www.douyin.com/user/self?from_tab_name=main').sec === '', '/user/self 里没有 sec_uid');
 ok(probe.sniff('https://v.douyin.com/iAbCdEfG/').short === 'https://v.douyin.com/iAbCdEfG/', '认出抖音分享短链');
+ok(probe.douyinUrlFromSec(SEC + '/video') === '', 'sec_uid 后面混入路径时拒绝拼链接');
+
+section('抖音主页必须核对 UID');
+const OTHER_SEC = 'MS4wLjABAAAAanother_test_token';
+ok(probe.douyinSecForUid(JSON.stringify({ users: [{ uid: '999', sec_uid: OTHER_SEC }, { uid: '123', sec_uid: SEC }] }), '123') === SEC, '推荐账号排在前面时仍只取本账号的 sec_uid');
+ok(probe.douyinSecForUid(JSON.stringify({ uid: '999', sec_uid: OTHER_SEC }), '123') === '', '其他账号的 sec_uid 不采纳');
+ok(probe.douyinSecForUid(JSON.stringify({ uid: '123', author: { uid: '999', sec_uid: OTHER_SEC } }), '123') === '', 'UID 与 sec_uid 分属不同用户对象时不串号');
+ok(probe.douyinSecForUid(JSON.stringify({ user: { userId: '123', secUid: SEC } }), '123') === SEC, '兼容 userId/secUid 字段');
+ok(probe.douyinSecForUid('{"user":{"uid":1234567890123456789,"sec_uid":"' + SEC + '"}}', '1234567890123456789') === SEC, '数字长 UID 解析时保留原始精度');
+ok(probe.douyinSecForUid(JSON.stringify({ uid: '123', sec_uid: SEC }), '') === '', '没有本账号 UID 时不采纳');
+ok(probe.douyinSecForUid('https://www.douyin.com/user/' + SEC, '123') === '', '单独主页链接无法证明 UID 归属');
+ok(probe.douyinSecForUid(JSON.stringify({ users: [{ uid: '123', sec_uid: SEC }, { uid: '123', sec_uid: OTHER_SEC }] }), '123') === '', '同一 UID 出现冲突 sec_uid 时不采纳');
 
 section('头条 token');
 ok(probe.toutiaoUrlFromToken('MS4wLjABAAAA_token=') === 'https://www.toutiao.com/c/user/token/MS4wLjABAAAA_token=/', 'token 里的 = 原样保留，不被编码');
@@ -81,4 +96,53 @@ const probedRow = home.buildHomeLinks([{ id: 'x', platform: 'douyin', nickname: 
 ok(probedRow.source === 'probe' && probedRow.url === 'https://v.douyin.com/iAbCdEfG/', '批量行：短链也能作为浏览器读取结果导出');
 ok(probedRow.note.includes('浏览器'), '说明列写明是浏览器读到的');
 
-console.log('\n' + (fail === 0 ? '✓ 全部 ' + pass + ' 条断言通过' : '✗ 失败 ' + fail + ' 条，通过 ' + pass + ' 条'));
+async function probeDouyinFixture(creatorBody, pageBodies) {
+  let listener;
+  const calls = { navigations: [], closed: 0 };
+  const page = {
+    on: (_, callback) => { listener = callback; },
+    off: () => { listener = null; },
+    goto: async (url) => {
+      calls.navigations.push(url);
+      for (const body of pageBodies) {
+        await listener({ url: () => 'https://www.douyin.com/aweme/v1/web/user/profile/self/',
+          headers: () => ({ 'content-type': 'application/json' }), text: async () => JSON.stringify(body) });
+      }
+    },
+    waitForTimeout: async () => {},
+    url: () => 'https://www.douyin.com/user/self',
+    close: async () => { calls.closed++; },
+    evaluate: async () => { throw new Error('Unverified DOM links must not be read'); },
+  };
+  const context = { request: { get: async (url) => {
+    assert.equal(url, 'https://creator.douyin.com/web/api/media/user/info/');
+    return { ok: () => true, text: async () => JSON.stringify(creatorBody) };
+  } } };
+  const dependencies = {
+    './store': { addLog() {}, updateAccount() { throw new Error('Isolated probe must not save'); } },
+    './browser': { open: async () => ({ page, context, reused: true }) },
+    './account-home': home,
+    './platforms': { getPlatform: () => ({ homeUrl: 'https://creator.douyin.com/creator-micro/home' }) },
+  };
+  const sandbox = { module: { exports: {} }, require: (id) => {
+    assert.ok(id in dependencies, 'Unexpected fixture dependency');
+    return dependencies[id];
+  } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/home-link-probe.js'), 'utf8'), sandbox);
+  const result = await sandbox.module.exports.probeHomeLink({ id: 'fixture-account', platform: 'douyin', platformProfile: { id: '123' } });
+  return { result, calls };
+}
+
+(async () => {
+  section('抖音真实探针入口的隔离回归');
+  const self = { user: { uid: '123', sec_uid: SEC } };
+  const other = { user: { uid: '999', sec_uid: OTHER_SEC } };
+  const api = await probeDouyinFixture(self, []);
+  ok(api.result.url === 'https://www.douyin.com/user/' + SEC && api.calls.navigations.length === 0, '本人创作者接口核对成功后直接返回');
+  const captured = await probeDouyinFixture(other, [other, self]);
+  ok(captured.result.url === 'https://www.douyin.com/user/' + SEC && captured.result.via === 'profile-api-uid', '先收到推荐账号响应时继续等待本账号 UID');
+  const rejected = await probeDouyinFixture(other, [other]);
+  ok(rejected.result.ok === false && !rejected.result.url, '所有响应均为其他账号时报告无法确认');
+  ok([api, captured, rejected].every((fixture) => fixture.calls.closed === 1), '每种结果均关闭自己的临时标签页');
+  console.log('\n' + (fail === 0 ? '✓ 全部 ' + pass + ' 条断言通过' : '✗ 失败 ' + fail + ' 条，通过 ' + pass + ' 条'));
+})().catch((error) => { console.error(error); process.exitCode = 1; });

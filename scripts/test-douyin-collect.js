@@ -30,11 +30,19 @@ const item = (id, extra = {}) => ({ aweme_id: String(id), desc: '作品 ' + id, 
  assert.equal(result.ok, true); assert.equal(result.items.length, 79); assert.equal(result.pages, 7);
  assert.equal(new URL(urls[1]).searchParams.get('max_cursor'), '12');
  const repeat = await probeAll(context(() => ({ json: { status_code: 0, aweme_list: [item(1)], total: 2, has_more: true, max_cursor: 0 } })), p, platform);
- assert.equal(repeat.ok, false);
+ // 游标不前进但第 1 页已有数据 → ok:true + partial（否则上层判「所有采集方式均未取到数据」，已采的数据全丢）
+ assert.equal(repeat.ok, true); assert.equal(repeat.partial, true);
+ assert.equal(repeat.items.length, 1); assert.match(repeat.note, /游标/);
  const pageFail = await probeAll(context(url => Number(new URL(url).searchParams.get('max_cursor')) ? { status: 500, json: { error: 'Temporary' } } : { json: { status_code: 0, aweme_list: [item(1)], has_more: true, max_cursor: 12 } }), p, platform);
- assert.equal(pageFail.ok, false); assert.match(pageFail.reason, /第 2 页/);
+ // 第 2 页失败也不能丢掉第 1 页的数据
+ assert.equal(pageFail.ok, true); assert.equal(pageFail.partial, true);
+ assert.equal(pageFail.items.length, 1); assert.match(pageFail.note, /第 2 页/);
+ const firstFail = await probeAll(context(() => ({ status: 500, json: { error: 'Temporary' } })), p, platform);
+ assert.equal(firstFail.ok, false, '第 1 页就失败（一条都没拿到）时仍要判失败');
  const limit = await probeAll(context(() => ({ json: { status_code: 0, aweme_list: [item(1)], has_more: true, max_cursor: 12 } })), { ...p, pages: 1 }, platform);
- assert.equal(limit.ok, false);
+ // 翻到页数上限：已拿到的数据要返回（不能判成"完全失败"），但必须标 partial + note 说明不完整
+ assert.equal(limit.ok, true); assert.equal(limit.partial, true);
+ assert.equal(limit.items.length, 1); assert.match(limit.note, /分页上限/);
  assert.equal(ADAPTERS.douyin.search.url(12), douyin.workListUrl(12));
  console.log('PASS: current endpoint parsing, exact IDs, zero counts, real empty vs unknown shape, auth errors, 79 records/7 cursor pages, cursor loop/failure/limit guards, search adapter. No real account data touched.');
 })().catch(e => { console.error(e); process.exitCode = 1; });

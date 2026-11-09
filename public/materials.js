@@ -10,8 +10,18 @@
 
   async function api(url, options) {
     const response = await fetch(url, options);
-    const data = await response.json();
+    // 生成草稿是写操作：服务端「数据没落盘」的告警只在响应头里，必须转发出去
+    if (window.notifyStorageWarning) window.notifyStorageWarning(response);
+    // 非 JSON 响应（网关错误页之类）不能把 SyntaxError 直接甩给用户；
+    // 200 但返回空壳的情况下，直接把 {} 当成功会让调用方在读 result.item.id 时炸掉
+    let data;
+    try {
+      data = await response.json();
+    } catch (_) {
+      throw new Error('服务未返回 JSON（HTTP ' + response.status + '）');
+    }
     if (!response.ok || data.ok === false) throw new Error(data.error || '请求失败');
+    if (!data || typeof data !== 'object') throw new Error('服务返回了空响应');
     return data;
   }
   function say(text, error = false) {

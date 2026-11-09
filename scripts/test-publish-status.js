@@ -126,6 +126,118 @@ ok(
   classifyPublishText(longText).matched
 );
 
+/* ---------------- 2.5) 风控识别与致命失败（2026-11-07 风控审计P0-9/P0-7b） ---------------- */
+
+console.log('\n[2.5] 风控文案识别 matchRiskText');
+
+const { matchRiskText, isFatalEnvFailure } = require(PUBLISH);
+
+const RISK_HITS = [
+  '请完成安全验证',
+  '拖动滑块完成拼图',
+  '访问频繁，请稍后再试',
+  '操作频繁',
+  '触发风控',
+  '账号异常，请重新登录',
+  'Too Many Requests',
+  'rate limit exceeded',
+  '请完成 captcha 验证',
+];
+for (const t of RISK_HITS) {
+  ok(!!matchRiskText(t), '命中风控：「' + t + '」→ ' + matchRiskText(t));
+}
+
+// 不能把普通内容问题误判成风控：那会白白冷却整个平台，把能发的内容也堵住
+const RISK_MISS = ['发布成功', '图片尺寸不符合要求', '标题不能为空', '请上传封面', '网络超时', ''];
+for (const t of RISK_MISS) {
+  ok(matchRiskText(t) === '', '不误判为风控：「' + t + '」');
+}
+ok(matchRiskText(null) === '' && matchRiskText(undefined) === '', '非字符串入参不抛错');
+
+console.log('\n[2.6] 致命环境失败 isFatalEnvFailure（命中即中止整批）');
+
+for (const t of ['未登录，请先在账号里完成登录', 'page.waitForTimeout: Target page, context or browser has been closed',
+  'browserContext.newPage: Target page, context or browser has been closed', '上传页面已中断，无法确认上传结果']) {
+  ok(isFatalEnvFailure(t) === true, '判为致命：「' + t.slice(0, 40) + '」');
+}
+// 内容级失败不中止整批：换下一个账号很可能就成功
+for (const t of ['图片尺寸不符合要求', '未找到发布按钮', '标题与正文都未能写入', ''])
+  ok(isFatalEnvFailure(t) === false, '不中止整批：「' + t + '」');
+ok(isFatalEnvFailure(null) === false && isFatalEnvFailure(undefined) === false, '非字符串入参不抛错');
+
+/* ---------------- 2.55) 基线文本排除（2026-11-08 图文/视频误判修复） ----------------
+ *
+ * 背景：微博视频页默认显示「请进行内容声明（必填）」，而 REJECTED_RE 含「必填」。
+ * 提交后 2.5s 采样时表单还没消失 → 已发布的稿子被判"发布被拒"。
+ * 修法不是删词表（真实校验提示必须留住），而是点发布前抓一次基线，
+ * 采样时把"基线里也有的片段"当静态表单文案排除。
+ */
+
+console.log('\n[2.55] 基线文本排除 classifyPublishText(text, { baselineText })');
+
+// 1) 静态「必填」被基线排除：页面上只有静态必填提示 + 成功文案 → 应判 success
+{
+  const baseline = '发布视频\n标题\n简介\n请进行内容声明（必填）\n发布';
+  const text = '发布视频\n标题\n简介\n请进行内容声明（必填）\n发布成功\n返回首页';
+  const r = classifyPublishText(text, { baselineText: baseline });
+  ok(r.state === 'success' && r.matched === '发布成功',
+    '静态「必填」被基线排除 → 不被误判成 rejected', r);
+  // 只有静态必填、没有任何成功文案时，不能凭静态文案判失败
+  const onlyStatic = classifyPublishText(baseline, { baselineText: baseline });
+  ok(onlyStatic.state === 'unknown',
+    '整页都是基线文案时 → unknown（不判 rejected）', onlyStatic);
+}
+
+// 2) 提交后新出现的「标题不能为空」仍判 rejected（真实表单校验必须抓住）
+{
+  const baseline = '发布视频\n标题\n简介\n请进行内容声明（必填）';
+  const text = baseline + '\n标题不能为空';
+  const r = classifyPublishText(text, { baselineText: baseline });
+  ok(r.state === 'rejected' && r.matched === '不能为空',
+    '新出现的「标题不能为空」仍判 rejected', r);
+  // 基线里的静态「必填」不能把同一类别里的新证据一起吞掉
+  ok(r.matched !== '必填', '命中的是新证据而不是静态的「必填」', r.matched);
+}
+
+// 3) 成功文案不受影响：带基线时 success / reviewing 的判定与片段都不变
+{
+  const baseline = '创作中心\n内容管理\n已发布的视频\n请上传封面';
+  const cases = [
+    ['发布成功', 'success', '发布成功'],
+    ['提交成功，正在审核', 'success', '提交成功'],
+    ['作品审核中，请耐心等待', 'reviewing', '审核中'],
+  ];
+  for (const [t, st, frag] of cases) {
+    const r = classifyPublishText(t + '\n' + baseline, { baselineText: baseline });
+    ok(r.state === st && r.matched === frag,
+      '带基线时成功文案判定不变：「' + t + '」→ ' + st + ' / ' + frag, r);
+  }
+  // 基线里就有「已发布」（历史作品列表）时，不能靠它把结果判成功
+  const fromBaselineOnly = classifyPublishText(baseline, { baselineText: baseline });
+  ok(fromBaselineOnly.state === 'unknown',
+    '只命中基线里的「已发布」→ unknown（历史列表不算本次发布证据）', fromBaselineOnly);
+}
+
+// 4) 不传 baselineText 时行为与改造前完全一致（旧断言已在上面的 CASES 里全量回归）
+{
+  const text = '请进行内容声明（必填）\n发布成功';
+  const withOut = classifyPublishText(text);
+  const withEmpty = classifyPublishText(text, { baselineText: '' });
+  ok(withOut.state === 'rejected' && withOut.matched === '必填',
+    '不传 baseline 时旧行为不变（静态必填照旧判 rejected）', withOut);
+  ok(withEmpty.state === withOut.state && withEmpty.matched === withOut.matched,
+    'baselineText 传空字符串等价于不传', withEmpty);
+  // 兼容旧调用方式：第二参数传 undefined / 非对象都不该抛错
+  let threw = false;
+  try {
+    classifyPublishText(text, undefined);
+    classifyPublishText(text, null);
+  } catch (e) {
+    threw = true;
+  }
+  ok(!threw, 'baseline 参数缺省/为 null 时不抛错');
+}
+
 /* ---------------- 3) 导出与语法 ---------------- */
 
 console.log('\n[3] lib/publish.js 导出与语法');

@@ -59,6 +59,9 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
     './declaration': { fillDeclaration: async () => { if (declarationHook) await declarationHook(); return { found: false, ok: true, detail: 'fixture' }; } },
     './article-images': { findArticleBody, insertArticleImages, verifyArticleImages, prepareArticleBlocks, fillArticleBlocks },
     './publish': { waitPublishSettled: async () => ({ state: 'success', matched: '已发布', text: '已发布' }) },
+    './publish-common': require('../lib/publish-common'),
+    './page-risk': require('../lib/page-risk'), './platform-risk': require('../lib/platform-risk'),
+    './dom-marks': { clearMarks: async () => 0, clearMarksInFrame: async () => 0 },
   };
   const sandbox = { module: { exports: {} }, require(id) { assert.ok(id in dependencies, id); return dependencies[id]; } };
   vm.runInNewContext(fs.readFileSync(path.join(root, 'lib/publish-article.js'), 'utf8'), sandbox, { filename: 'lib/publish-article.js' });
@@ -135,6 +138,35 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
     assert.equal(prepareArticleBlocks(articleBlocks.slice(0, 3), files, originalDesc, adaptedDesc).ok, false, 'layout must contain every image exactly once');
     console.log('PASS: imported text-image-text-image-text layout and appended topics survive rich editors/iframe; image-index mapping honored; late relocation, truncation and stale/incomplete layout rejected');
 
+    const richBlocks = [{ type: 'text', text: '加粗下划线斜体删除线',
+      html: '<p><strong>加粗</strong><u>下划线</u><em>斜体</em><s>删除线</s></p>' }];
+    for (const kind of ['quill', 'iframe']) {
+      const page = await open(kind), body = await findArticleBody(page, ['[data-body]']);
+      const richPlan = prepareArticleBlocks(richBlocks, [], richBlocks[0].text, richBlocks[0].text);
+      const result = await fillArticleBlocks(page, body, richPlan, []);
+      assert.equal(result.ok, true, kind + ': ' + result.detail);
+      assert.equal((await verifyArticleImages(body, [], result.layout)).ok, true);
+      assert.equal(await body.locator('strong,b').count() > 0, true);
+      assert.equal(await body.locator('u').count(), 1);
+      await body.evaluate(el => { const underlined = el.querySelector('u'); underlined.replaceWith(...underlined.childNodes); });
+      assert.equal((await verifyArticleImages(body, [], result.layout)).ok, false, 'stripped underline must fail format verification');
+      await page.close();
+    }
+    console.log('PASS: formatted text-only articles retain bold/underline/italic/strike in rich editors and iframe; stripped formatting fails verification');
+    {
+      const page = await open('prosemirror'), body = await findArticleBody(page, ['[data-body]']);
+      const blocks = [richBlocks[0], { type: 'image', imageIndex: 0 },
+        { type: 'text', text: '末段', html: '<p style="text-align:center"><span style="text-decoration:underline;font-weight:700">末段</span></p>' }];
+      const text = richBlocks[0].text + '末段';
+      const plan = prepareArticleBlocks(blocks, [files[0]], text, text + '\n#话题');
+      const result = await fillArticleBlocks(page, body, plan, [files[0]], { timeoutMs: 3000 });
+      assert.equal(result.ok, true, result.detail);
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, true);
+      assert.equal(await body.locator('img').count(), 1);
+      await page.close();
+    }
+    console.log('PASS: rich format spans and centered paragraphs retain marks around an uploaded inline image and appended topic');
+
     for (const test of [
       { kind: 'prosemirror', images: files, mode: 'submit', status: 'success', submits: 1 },
       { kind: 'iframe', images: files, mode: 'fill', status: 'need_confirm', submits: 0 },
@@ -155,6 +187,13 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
         test.kind === 'withdrawn' ? () => realPage.waitForTimeout(850) : null);
       await f.run();
       assert.equal(f.item.status, test.status, JSON.stringify(f.item));
+      /* 预览模式引擎会主动关掉本次标签页（产品行为：不留死页），关掉之后就读不到页面状态了。
+         这不是失败，所以页面已关闭时只校验「没提交」；只有 preview 允许在断言前关页。 */
+      if (realPage.isClosed()) {
+        assert.equal(test.mode, 'preview', 'only preview may close the page before assertions');
+        assert.equal(test.submits, 0, 'preview never submits');
+        continue;
+      }
       assert.equal(await realPage.evaluate(() => window.submits), test.submits);
       assert.equal(await realPage.evaluate(() => window.coverUploads), 0);
       if (test.kind === 'withdrawn') {

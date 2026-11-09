@@ -120,7 +120,7 @@ const state = (page) => page.evaluate(() => ({
     {
       const page = await browser.newPage();
       await page.goto(fixture('ok', PAGE));
-      const r = await fillCopyright(page, yiche, { timeoutMs: 2000 });
+      const r = await fillCopyright(page, yiche, { option: '原创', timeoutMs: 2000 });
       ok(r.ok === true && r.found === true, '返回 ok：' + r.detail);
       ok(r.picked === '原创', '勾的是「原创」（picked=' + r.picked + '）');
       const st = await state(page);
@@ -130,10 +130,23 @@ const state = (page) => page.evaluate(() => ({
       ok(st.picked.indexOf('内容无需标注') < 0, '版权模块不越界去点内容声明');
 
       const before = (await state(page)).clicks;
-      const r2 = await fillCopyright(page, yiche, { timeoutMs: 2000 });
+      const r2 = await fillCopyright(page, yiche, { option: '原创', timeoutMs: 2000 });
       const after = (await state(page)).clicks;
       ok(r2.ok === true && /已是/.test(r2.detail), '幂等：' + r2.detail);
       ok(after === before, '已选中时不重复点击（' + before + ' → ' + after + '）');
+      await page.close();
+    }
+
+    section('[1b] 内容没设置版权类型 → 不勾任何一项，返回 needsChoice');
+    {
+      const page = await browser.newPage();
+      await page.goto(fixture('okb', PAGE));
+      const r = await fillCopyright(page, yiche, { timeoutMs: 800 });
+      ok(r.ok === false && r.needsChoice === true, '返回 needsChoice：' + r.detail);
+      const st = await state(page);
+      ok(st.picked.indexOf('原创') < 0, '没有替用户勾「原创」');
+      const r2 = await fillCopyright(page, yiche, { option: '不存在的值', timeoutMs: 800 });
+      ok(r2.needsChoice === true, '非法值同样不勾：' + r2.detail);
       await page.close();
     }
 
@@ -141,8 +154,8 @@ const state = (page) => page.evaluate(() => ({
     {
       const page = await browser.newPage();
       await page.goto(fixture('ok2', PAGE));
-      const r = await fillDeclaration(page, yiche, { timeoutMs: 2000 });
-      ok(r.ok === true && r.found === true, '默认项填写成功：' + r.detail);
+      const r = await fillDeclaration(page, yiche, { option: '无需声明', timeoutMs: 2000 });
+      ok(r.ok === true && r.found === true, 'optionMap 映射后填写成功：' + r.detail);
       ok(r.picked === '内容无需标注', '勾的是「内容无需标注」（picked=' + r.picked + '）');
       let st = await state(page);
       ok(st.picked.indexOf('内容无需标注') >= 0, 'checked 已回写');
@@ -160,9 +173,9 @@ const state = (page) => page.evaluate(() => ({
     {
       const page = await browser.newPage();
       await page.goto(fixture('ok4', PAGE));
-      const r = await fillRequired(page, yiche, {});
+      const r = await fillRequired(page, yiche, { copyright: '原创' });
       ok(r.ok === true, 'fillRequired 返回 ok：' + r.detail);
-      const r2 = await fillDeclaration(page, yiche, { timeoutMs: 2000 });
+      const r2 = await fillDeclaration(page, yiche, { option: '无需声明', timeoutMs: 2000 });
       ok(r2.ok === true, '随后声明也填上：' + r2.detail);
       const st = await state(page);
       ok(st.picked.indexOf('原创') >= 0 && st.picked.indexOf('内容无需标注') >= 0,
@@ -174,7 +187,7 @@ const state = (page) => page.evaluate(() => ({
     {
       const page = await browser.newPage();
       await page.goto(fixture('nocopy', PAGE_NO_COPY));
-      const r = await fillCopyright(page, yiche, { timeoutMs: 800 });
+      const r = await fillCopyright(page, yiche, { option: '原创', timeoutMs: 800 });
       ok(r.found === false && r.ok === false, '判定为"没有这一项"：' + r.detail);
       ok(/未找到/.test(r.detail), '说明了原因');
       await page.close();
@@ -195,7 +208,7 @@ const state = (page) => page.evaluate(() => ({
     {
       const cfg = yiche.publish || {};
       ok(!!(cfg.required && cfg.required.copyright), 'publish.required.copyright 已配置');
-      ok(cfg.required.copyright.option === '原创', '默认版权是「原创」');
+      ok(cfg.required.copyright.option === undefined, '版权不再带默认值（不再替用户默认「原创」）');
       ok(!!cfg.declaration, 'publish.declaration 已配置');
       ok(cfg.declaration.container === '.content-statement-radio-group', '声明容器是 .content-statement-radio-group');
       ok(cfg.declaration.optionMap && cfg.declaration.optionMap['含有AI生成内容'] === '含AI生成内容',
@@ -214,7 +227,7 @@ const state = (page) => page.evaluate(() => ({
       });
       ok(blocked === true, '夹具：提交按钮一开始确实被遮罩挡住');
 
-      const r = await fillRequired(page, yiche, {});
+      const r = await fillRequired(page, yiche, { copyright: '原创' });
       ok(r.ok === true, 'fillRequired 成功：' + r.detail);
       ok(/已关闭页面提示/.test(r.detail), '详情里说明关掉了提示');
       const after = await page.evaluate(() => {

@@ -8,7 +8,7 @@ const tests = [
   'test-store-reliability.js', 'test-inbox-hidden-draft.js', 'test-share-tab-preservation.js',
   'test-auto-share.js', 'test-preview-ui.js', 'test-upload-safety-preview-http.js',
   'test-upload-cleanup.js', 'test-upload-lifecycle.js', 'test-upload-cleanup-http.js',
-  'test-manual-publishing.js', 'test-schedule-routing.js', 'test-media-spec.js',
+  'test-schedule-routing.js', 'test-media-spec.js',
   'test-content-date-filter.js', 'test-material-video-groups.js', 'test-inbox-name-first.js',
   'test-platform-window.js',
   'test-article.js', 'test-article-images-http.js', 'test-article-images-ui.js', 'test-article-images.js',

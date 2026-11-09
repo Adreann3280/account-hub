@@ -7,6 +7,8 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
 <link rel="stylesheet" href="styles.css" />
 <link rel="stylesheet" href="inbox.css" />
+<link rel="stylesheet" href="phone.css" />
+<link rel="stylesheet" href="updates.css" />
 </head>
 <body>
 <aside class="sidebar">
@@ -24,13 +26,20 @@
     <button class="nav-item" data-view="content"><span class="ni">≡</span>内容与流量</button>
     <button class="nav-item" data-view="distribute"><span class="ni">↗</span>一键分发</button>
     <button class="nav-item" data-view="inbox"><span class="ni">✉</span>待发布收件箱<span class="nav-badge hidden" id="inboxBadge">0</span></button>
+    <button class="nav-item" data-view="phone"><span class="ni">▯</span>手机发布</button>
     <button class="nav-item" data-view="history"><span class="ni">◷</span>任务历史</button>
     <button class="nav-item" data-view="tools"><span class="ni">⚒</span>工具箱</button>
-    <button class="nav-item hidden" data-view="settings" aria-hidden="true"><span class="ni">⚙</span>环境与设置</button>
+    <!-- 专有平台是独立页面（/proprietary.html）：星车场这类走 HTTP 接口的自家后台，
+         默认不占分发主流程，必须在那页显式勾选才会进目标账号 -->
+    <a class="nav-item nav-link" href="/proprietary.html"><span class="ni">◇</span>专有平台</a>
+    <button class="nav-item" data-view="settings"><span class="ni">⚙</span>环境与设置</button>
   </nav>
 
   <div class="side-foot">
+    <button class="btn btn-ghost btn-sm btn-block" id="btnRestartService" title="关闭所有账号浏览器并重启本地服务（不是双击 重启.bat，它能跟上 AH_PORT 起的实例；输出见 logs/service.log）">⟳ 重启服务</button>
+    <div class="service-line" id="serviceLine">PID — · 未连接</div>
     <div class="engine" id="engineInfo">正在检测内核…</div>
+    <div class="side-version" id="sidebarVersion">版本 —</div>
     <div class="side-note">本地运行 · 数据不出机</div>
   </div>
 </aside>
@@ -108,6 +117,20 @@
         <button class="btn btn-sm btn-ghost" id="btnWatchToggle">暂停巡检</button>
       </div>
     </div>
+    <!-- 平台同步关系：只在用户手动点这里时才查，发布链路直接用这份缓存 -->
+    <div class="watch-panel" id="syncPanel">
+      <div class="watch-panel-main">
+        <span class="watch-panel-title">平台同步关系</span>
+        <span class="muted-sm" id="syncSummary">正在读取同步关系…</span>
+      </div>
+      <div class="watch-panel-actions">
+        <label class="muted-sm"><input type="checkbox" id="syncTypeVideo" checked> 视频</label>
+        <label class="muted-sm"><input type="checkbox" id="syncTypeImageText" checked> 图文</label>
+        <label class="muted-sm"><input type="checkbox" id="syncTypeArticle" checked> 文章</label>
+        <span class="watch-panel-run hidden" id="syncRunState"></span>
+        <button class="btn btn-sm btn-ghost" id="btnSyncRefresh">刷新同步关系</button>
+      </div>
+    </div>
     <div class="toolbar">
       <div class="acc-filters">
         <div class="filter-row">
@@ -159,7 +182,7 @@
         </div>
       </details>
       <div class="content-date-filter" id="contentDateFilter">
-        <select id="filterRange" aria-label="按发布时间筛选">
+        <select id="filterRange" aria-label="按发布时间或上传时间筛选">
           <option value="0" selected>全部时间</option>
           <option value="today">今天</option>
           <option value="yesterday">昨天</option>
@@ -180,7 +203,11 @@
         <span class="content-date-hint" id="contentDateHint" role="status" aria-live="polite"></span>
       </div>
       <input id="contentSearch" aria-label="搜索内容" type="search" />
-      <button class="btn btn-sm btn-soft" id="btnContentRefreshAll" title="不同平台最多 3 个账号并行；同平台错峰采集，遇到验证或限流自动暂停">一键刷新</button>
+      <select id="contentRefreshScope" aria-label="刷新作品范围">
+        <option value="recent" selected>刷新最近 7 天</option>
+        <option value="all">刷新所有项目</option>
+      </select>
+      <button class="btn btn-sm btn-soft" id="btnContentRefreshAll" title="刷新所选范围内的数据，并清理已确认无对应已发布作品的记录；不同平台最多 3 个账号并行，同平台错峰采集">一键刷新</button>
       <button class="btn btn-sm btn-ghost" id="btnPlatformSearch" title="在所选账号与平台范围内，逐个按关键词搜索作品">到平台搜索</button>
       <button class="btn btn-sm btn-primary" id="btnContentExport" disabled title="选择导出范围和字段，可勾选截图并导出 Excel">导出表格</button>
       <button class="btn btn-sm btn-soft" id="btnContentExportSelected" disabled>导出勾选</button>
@@ -191,6 +218,45 @@
     <p class="muted-sm content-refresh-status" id="contentRefreshStatus" role="status" aria-live="polite"></p>
     <div class="card">
       <div class="table-wrap" id="contentTable"></div>
+    </div>
+  </section>
+
+  <!-- ============ 手机发布 ============ -->
+  <section class="view hidden" id="view-phone">
+    <div class="phone-intro">
+      <div><span class="phone-eyebrow">ANDROID · USB · SCRCPY</span><h2>连接手机，接着发布</h2><p>识别手机当前登录的账号，匹配为该账号准备的内容，再通过投屏完成发布。</p></div>
+      <button type="button" class="btn btn-ghost" id="phoneRefresh">刷新设备</button>
+    </div>
+    <div class="phone-flow" aria-label="手机发布流程"><span><i>1</i>连接设备</span><span><i>2</i>识别本人账号</span><span><i>3</i>匹配内容并传入手机</span><span><i>4</i>投屏发布并记录</span></div>
+    <p id="phoneNotice" class="phone-notice hidden" role="status" aria-live="polite"></p>
+    <details class="card phone-setup" id="phoneSetup">
+      <summary><span>USB 连接与工具设置</span><span id="phoneToolsSummary">正在检测 scrcpy 和 ADB…</span></summary>
+      <div class="phone-setup-body">
+        <ol class="phone-setup-steps"><li>用 USB 数据线连接安卓手机，在手机开发者选项中开启 USB 调试。</li><li>解锁手机，在手机上确认允许这台电脑进行 USB 调试。</li><li>打开投屏，在平台 App 的「我」页面识别本人账号。</li></ol>
+        <form id="phoneToolsForm" class="phone-tools-form">
+          <label>ADB 程序路径<input id="phoneAdbPath" autocomplete="off" placeholder="自动查找，或填入 adb.exe 的完整路径" /></label>
+          <label>scrcpy 程序路径<input id="phoneScrcpyPath" autocomplete="off" placeholder="自动查找，或填入 scrcpy.exe 的完整路径" /></label>
+          <button type="submit" class="btn btn-sm btn-ghost">保存工具路径</button>
+        </form>
+        <p class="phone-help" id="phoneToolsDetail"></p>
+      </div>
+    </details>
+    <div class="phone-layout">
+      <div class="phone-device-column">
+        <div class="card"><div class="card-head"><div><h2>接入的手机</h2><p class="card-sub">选择设备后，匹配该手机的账号与内容</p></div><span class="phone-count" id="phoneDeviceCount">0 台</span></div><div id="phoneDevices"><p class="phone-empty">正在读取设备…</p></div></div>
+        <div class="card"><div class="card-head"><div><h2>这台手机的账号记录</h2><p class="card-sub">再次接入时按平台和已识别身份匹配</p></div></div><div id="phoneBindings"><p class="phone-empty">连接手机后显示账号记录</p></div></div>
+      </div>
+      <div class="phone-work-column">
+        <div class="card phone-workspace">
+          <div class="card-head"><div><h2 id="phoneSelectedName">先选择一台手机</h2><p class="card-sub" id="phoneSelectedHint">设备就绪后可打开投屏与平台 App</p></div><div class="phone-actions"><button type="button" class="btn btn-sm btn-ghost" id="phoneMirrorStop" disabled>关闭投屏</button><button type="button" class="btn btn-sm btn-primary" id="phoneMirror" disabled>打开 scrcpy 投屏</button></div></div>
+          <div class="phone-apps" id="phoneApps"></div>
+          <div id="phoneIdentity" class="phone-identity"><p class="phone-empty">请在手机平台 App 打开「我」页面后识别账号</p></div>
+          <button type="button" class="btn btn-soft" id="phoneInspect" disabled>识别当前平台账号</button>
+        </div>
+        <div class="card"><div class="card-head"><div><h2>匹配的待发布内容</h2><p class="card-sub" id="phoneMatchesHint">识别并关联账号后，读取该账号的待发布内容</p></div></div><div id="phoneMatches"><p class="phone-empty">先识别手机当前登录的账号</p></div></div>
+        <div class="card hidden" id="phonePreparedPanel"><div class="card-head"><div><h2>手机发布文案</h2><p class="card-sub">复制后，在 scrcpy 窗口中粘贴到平台编辑器</p></div><button type="button" class="btn btn-sm btn-ghost" id="phoneCopyPrepared">复制文案</button></div><textarea id="phonePreparedText" readonly aria-label="手机发布文案"></textarea><p class="phone-help" id="phonePreparedHint"></p></div>
+        <div class="card"><div class="card-head"><div><h2>手机发布记录</h2><p class="card-sub">素材传入手机后，在投屏窗口完成发布，再记录完成</p></div></div><div id="phonePreparations"><p class="phone-empty">暂无手机发布记录</p></div></div>
+      </div>
     </div>
   </section>
 
@@ -243,7 +309,8 @@
         <option value="discarded">已丢弃</option>
         <option value="">全部</option>
       </select>
-      <button class="btn btn-ghost" id="btnInboxRefresh">刷新列表</button></div>
+      <button class="btn btn-ghost" id="btnInboxRefresh">刷新列表</button>
+      <button class="btn btn-ghost" id="btnInboxPurge" title="先统计再确认：清理已提交/已丢弃、过期待确认、重复的条目，以及没有任何记录引用的素材文件">清理冗余素材</button></div>
     </div>
     <div class="inbox-stage-bar" id="inboxStageBar">
       <span class="inbox-stage-count" id="inboxPicked" role="status" aria-live="polite">已选 0 条</span>
@@ -263,6 +330,12 @@
         <span class="pill pill-gray" id="distQueueBadge">定时队列 -</span>
       </div>
       <div class="toolbar-right">
+        <!-- 专有平台总开关：与 /proprietary.html 第一张卡是同一条配置（data/proprietary.json#enabled） -->
+        <label class="dist-prop-switch" title="关闭后，星车场这类专有平台账号会从目标账号列表整体隐藏；已建任务不受影响">
+          <input type="checkbox" id="distProprietary" />
+          <span>调用专有外部链接</span>
+          <a href="/proprietary.html" class="dist-prop-link">设置</a>
+        </label>
         <button class="btn btn-ghost" id="btnDistRefresh">刷新</button>
       </div>
     </div>
@@ -448,12 +521,53 @@
               </div>
               <textarea id="distDesc" rows="4"></textarea>
               <span class="muted-sm" id="distDescHint"></span>
-              <details id="distArticlePreviewWrap" class="article-import-preview hidden" open><summary>图文顺序预览</summary><div id="distArticlePreview"></div></details>
+              <div id="distArticlePreviewWrap" class="article-editor hidden">
+                <div id="distArticleFormatTools" class="article-format-tools" role="toolbar" aria-label="文章格式">
+                  <select id="distArticleBlock" aria-label="段落样式"><option value="p">正文</option><option value="h2">二级标题</option><option value="h3">三级标题</option><option value="blockquote">引用</option></select>
+                  <span class="article-tool-group">
+                    <button type="button" data-article-command="bold" title="加粗 (Ctrl+B)" aria-label="加粗" aria-pressed="false"><b>B</b></button>
+                    <button type="button" data-article-command="italic" title="斜体 (Ctrl+I)" aria-label="斜体" aria-pressed="false"><i>I</i></button>
+                    <button type="button" data-article-command="underline" title="下划线 (Ctrl+U)" aria-label="下划线" aria-pressed="false"><u>U</u></button>
+                  </span>
+                  <span class="article-tool-group">
+                    <button type="button" data-article-command="insertUnorderedList" title="项目列表" aria-label="项目列表">• 列表</button>
+                    <button type="button" data-article-command="insertOrderedList" title="编号列表" aria-label="编号列表">1. 列表</button>
+                  </span>
+                  <span class="article-tool-group">
+                    <button type="button" data-article-command="justifyLeft" title="左对齐" aria-label="左对齐">左</button>
+                    <button type="button" data-article-command="justifyCenter" title="居中" aria-label="居中">中</button>
+                    <button type="button" data-article-command="justifyRight" title="右对齐" aria-label="右对齐">右</button>
+                  </span>
+                  <span class="article-tool-group">
+                    <button type="button" data-article-command="removeFormat" title="清除所选文字格式" aria-label="清除格式">清格式</button>
+                    <button type="button" data-article-command="undo" title="撤销 (Ctrl+Z)" aria-label="撤销">↶</button>
+                    <button type="button" data-article-command="redo" title="重做 (Ctrl+Shift+Z)" aria-label="重做">↷</button>
+                  </span>
+                </div>
+                <div id="distArticlePreview" contenteditable="true" role="textbox" aria-multiline="true" aria-labelledby="distDescLabel" aria-describedby="distDescHint" data-placeholder="在这里编辑正文，也可粘贴图文或导入 Word…" spellcheck="false"></div>
+                <div class="article-editor-footer"><span>图文正文 · 直接编辑，即时预览</span><span id="distArticleWordCount" role="status" aria-live="polite">0 / 20000 字</span></div>
+              </div>
             </div>
 
             <div class="dist-field span-all">
               <label class="field-label" for="distTopics">话题 <span class="muted-sm">用英文或中文逗号分隔，可带 #</span></label>
               <input id="distTopics" />
+            </div>
+
+            <div class="dist-field span-all">
+              <label class="field-label" for="distDeclaration">创作声明
+                <span class="muted-sm">搜狐号 / 易车的必选项。留空则不自动勾选，任务会停在人工确认，避免替你做虚假声明</span>
+              </label>
+              <select id="distDeclaration">
+                <option value="">未设置（不自动勾选）</option>
+                <option value="无需声明">无需声明</option>
+                <option value="含有虚构演绎内容">含有虚构演绎内容</option>
+                <option value="含有AI生成内容">含有AI生成内容</option>
+                <option value="含有营销信息">含有营销信息</option>
+                <option value="内容为转载">内容为转载</option>
+                <option value="内容为个人观点">内容为个人观点</option>
+              </select>
+              <span class="muted-sm" id="distDeclarationHint"></span>
             </div>
 
             <div class="dist-field span-all">
@@ -503,12 +617,11 @@
           <div class="card-head">
             <div>
               <h2>3 · 执行</h2>
-              <p class="card-sub" id="distRunSub">选择执行方式后开始，进度每 2 秒自动刷新</p>
+              <p class="card-sub" id="distRunSub">不同平台并行发布、同一平台依次执行；进度每 2 秒自动刷新</p>
             </div>
             <span class="pill pill-gray" id="distRunState">空闲</span>
           </div>
 
-          <p class="manual-publishing-note" id="distManualPublishing" role="status" hidden></p>
           <div class="dist-modes" id="distModes">
             <label class="mode-card active" data-mode="preview">
               <input type="radio" name="distMode" value="preview" checked />
@@ -534,6 +647,12 @@
           </div>
 
           <div class="dist-run">
+            <label class="dist-break" for="distBreakAt">
+              <span>停在哪一步</span>
+              <select id="distBreakAt" title="选中的环节执行完就停下等人确认：浏览器窗口保留，页面停在那一步不再往下走">
+                <option value="">不自动停（一直跑到结束）</option>
+              </select>
+            </label>
             <button class="btn btn-primary dist-run-btn" id="btnDistRun" disabled>开始分发</button>
             <span class="muted-sm" id="distGuard">请选择视频、填写标题并勾选至少一个账号</span>
           </div>
@@ -610,7 +729,8 @@
       <div class="tool-note" id="xcNotes">
         <p><b>凭据</b>：后台邮箱/密码存在 <code>data/xccqc.json</code>（含 token 缓存），有凭据即可用，不需要扫码或开窗口。</p>
         <p><b>发布规则</b>：视频标题 6~30 汉字、简介 ≤100 字、封面必填、单文件 ≤2GB；资讯标题 6~30 字、分类必填、封面 1 或 3 张。</p>
-        <p><b>分发方式</b>：在一键分发里选中星车场账号即可，引擎走 <code>lib/publish-xccqc.js</code>（preview 只校验 / fill 发草稿 / submit 正式发布）。</p>
+        <p><b>分发方式</b>：先在「专有平台」界面（左侧导航 ◇ 专有平台 / 工具箱第一张卡）勾选星车场，账号会自动创建；
+          之后它就和大众平台一样出现在「一键分发」的目标账号里。引擎走 <code>lib/publish-xccqc.js</code>（preview 只校验 / fill 发草稿 / submit 正式发布）。</p>
         <p><b>已知限制</b>：资讯封面上传在草稿态读回为空（平台侧行为，待发布态验证）；视频超 5GB 无法直传。</p>
       </div>
     </div>
@@ -627,6 +747,7 @@
         </div>
         <div class="dist-acc-tools">
           <button class="btn btn-ghost btn-sm" id="btnDistHistoryClear" title="清掉所有已结束的任务记录，保留执行中与定时队列中的任务">清理已结束</button>
+          <button class="btn btn-ghost btn-sm" id="btnDistPurgeVoid" title="删除所有「一条发布成功都没有」的作废任务及其独占素材（先统计再确认，执行中的任务会保留）">清理作废任务</button>
           <button class="btn btn-ghost btn-sm" id="btnDistHistory">重新加载</button>
         </div>
       </div>
@@ -651,9 +772,48 @@
 
   <!-- ============ 设置 ============ -->
   <section class="view hidden" id="view-settings">
+    <div class="card update-panel" id="updatePanel" aria-labelledby="updatePanelTitle">
+      <div class="card-head">
+        <div><h2 id="updatePanelTitle">版本与更新</h2><p class="card-sub">手动检查 GitHub 正式版本，按需更新本机程序</p></div>
+        <button type="button" class="btn btn-ghost" id="btnCheckUpdates">检查更新</button>
+      </div>
+      <dl class="update-versions">
+        <div><dt>当前版本</dt><dd id="updateCurrentVersion">正在读取…</dd></div>
+        <div><dt>最新正式版</dt><dd id="updateLatestVersion">尚未检查</dd></div>
+        <div><dt>上次成功检查</dt><dd id="updateCheckedAt">—</dd></div>
+      </dl>
+      <p class="update-status" id="updateStatus" role="status" aria-live="polite">正在读取本机版本…</p>
+      <a class="update-release hidden" id="updateReleaseLink" target="_blank" rel="noopener noreferrer">查看版本说明 ↗</a>
+      <details class="update-guide">
+        <summary>如何更新</summary>
+        <p>先等待发布任务结束并停止 AccountHub 服务，再在项目目录的终端依次执行：</p>
+        <ol>
+          <li><code>npm run update:check</code><span>检查最新正式版本</span></li>
+          <li><code>npm run update</code><span>更新程序与依赖</span></li>
+          <li><code>npm start</code><span>启动服务，再刷新本页</span></li>
+        </ol>
+        <p>更新保留账号数据、浏览器登录态和素材。存在未提交的代码修改时会停止更新，请先保存修改。私有仓库需要本机 Git 已登录有权限的 GitHub 账号。</p>
+      </details>
+    </div>
+    <div class="card bitbrowser-settings">
+      <div class="card-head"><div><h2>比特指纹浏览器</h2><p class="card-sub">连接本机 Local API，为账号绑定独立的浏览器环境和代理出口</p></div><span class="pill pill-gray" id="bitbrowserConnection">尚未检测</span></div>
+      <div class="form-row">
+        <div class="field"><label class="field-label" for="bitbrowserApiUrl">Local API 地址</label><input id="bitbrowserApiUrl" type="url" placeholder="http://127.0.0.1:54345" autocomplete="off" /></div>
+        <div class="field"><label class="field-label" for="bitbrowserToken">Local API Token（按需填写）</label><input id="bitbrowserToken" type="password" autocomplete="new-password" placeholder="留空保留已保存的 Token" /><p class="muted-sm" id="bitbrowserTokenState"></p></div>
+      </div>
+      <div class="bitbrowser-actions"><button class="btn btn-primary" id="btnBitbrowserSave">保存连接配置</button><button class="btn btn-ghost" id="btnBitbrowserHealth">检测连接</button></div>
+      <p class="bitbrowser-status" id="bitbrowserSettingsStatus" role="status" aria-live="polite"></p>
+      <ol class="bitbrowser-steps">
+        <li>打开并登录比特浏览器，在系统设置启用 Local API，填入上方地址和 Token。</li>
+        <li>为每个账号准备独立环境，配置具有不同公网出口的固定 HTTP、HTTPS 或 SOCKS5 代理，将 WebRTC 设置为替换或禁止，并关闭系统设置中的代理 bypass（静态资源直连）。</li>
+        <li>进入账号详情绑定环境并检测出口。启动账号时会校验代理和真实出口，检测失败或出口重复时会阻止启动。</li>
+      </ol>
+      <p class="muted-sm">代理服务需自行提供。绑定后使用比特环境已有的登录态，首次使用可在该环境重新登录。</p>
+      <p class="muted-sm">静态资源直连需在比特客户端手动关闭。当前 Local API 文档未提供该系统选项的读取接口，工作台出口检测仅核验本次请求的公网 IP。</p>
+    </div>
     <div class="grid-2">
       <div class="card">
-        <div class="card-head"><div><h2>环境隔离机制</h2><p class="card-sub">每个账号一台"独立电脑"</p></div></div>
+        <div class="card-head"><div><h2>环境隔离机制</h2><p class="card-sub">账号环境与网络出口分别校验</p></div></div>
         <div class="iso-list" id="isoList"></div>
       </div>
       <div class="card">
@@ -723,7 +883,15 @@
         <input id="fNote" />
       </div>
 
-      <label class="field-label">独立代理（可选，推荐填写以保证出口 IP 隔离）</label>
+      <label class="field-label" for="fBrowserProvider">浏览器环境</label>
+      <select id="fBrowserProvider"><option value="local">本地独立浏览器</option><option value="bitbrowser">比特指纹浏览器 · 验证独立出口</option></select>
+      <div class="hidden bitbrowser-new" id="newBitbrowserFields">
+        <p class="muted-sm">先在环境与设置连接比特浏览器，再选择已配置固定独立代理的环境。</p>
+        <div id="newBitbrowserPicker"></div>
+      </div>
+
+      <div id="newLocalBrowserFields">
+      <label class="field-label">独立代理（选填，实际公网出口需探测确认）</label>
       <div class="form-row three">
         <div class="field"><input id="fProxyServer" /></div>
         <div class="field"><input id="fProxyUser" /></div>
@@ -735,6 +903,7 @@
         <p class="muted-sm">同一 seed 永远生成同一套指纹，便于换机迁移时复现环境。留空则随机生成。</p>
         <input id="fSeed" />
       </details>
+      </div>
     </div>
     <div class="modal-foot">
       <span class="muted-sm">创建后打开平台窗口，请完成登录；支持身份同步的平台会读取昵称和头像，登录态保存在独立目录</span>
@@ -766,14 +935,14 @@
         <label class="csv-scope-option"><input type="radio" name="csvExportScope" value="selected"/><span>仅导出勾选的作品</span><small id="csvScopeSelectedCount"></small></label>
         <label class="csv-scope-option"><input type="radio" name="csvExportScope" value="all"/><span>导出当前表格全部作品</span><small id="csvScopeAllCount"></small></label>
       </div>
-      <label class="csv-refresh-option"><input type="checkbox" id="csvRefreshFirst" checked/>导出前刷新账号数据（默认开启）</label>
+      <label class="csv-refresh-option"><input type="checkbox" id="csvRefreshFirst"/>导出前刷新账号数据（默认关闭：导出最近一次采集的数据，勾选才回源重新采集）</label>
       <label class="csv-refresh-option csv-capture-option"><input type="checkbox" id="csvCaptureScreenshots" aria-describedby="csvCaptureHint"/>截图作品后台数据，导出含图片的 Excel</label>
-      <p class="csv-capture-hint" id="csvCaptureHint">按导出范围逐个打开账号后台，确认作品后截图列表中的数据行，图片放入对应作品行；需要登录或未找到作品时，在表格中保留原因。未勾选时导出 CSV。</p>
+      <p class="csv-capture-hint" id="csvCaptureHint">先勾选作品，并选择「仅导出勾选的作品」；点击导出后才逐个保存后台数据截图，嵌入对应的 Excel 作品行。需要登录或未找到作品时，在表格中保留原因。控制台服务每次重启会清空上次截图，已导出的 Excel 保留图片。未勾选截图时导出 CSV。</p>
       <div class="csv-fields-toolbar"><button class="btn btn-sm btn-ghost" id="csvFieldsAll">全选字段</button><button class="btn btn-sm btn-ghost" id="csvFieldsNone">清空字段</button><span class="muted-sm" id="csvFieldsCount"></span></div>
       <div class="csv-fields-grid" id="csvExportFields"></div>
       <p class="csv-export-status" id="csvExportStatus" role="status" aria-live="polite"></p>
     </div>
-    <div class="modal-foot"><span class="muted-sm">仅导出勾选的字段，记住本次字段选择</span><div><button class="btn btn-ghost" id="csvExportCancel">取消</button><button class="btn btn-primary" id="csvExportConfirm">刷新并导出 CSV</button></div></div>
+    <div class="modal-foot"><span class="muted-sm">仅导出勾选的字段，记住本次字段选择</span><div><button class="btn btn-ghost" id="csvExportCancel">取消</button><button class="btn btn-primary" id="csvExportConfirm">导出 CSV</button></div></div>
   </div>
 </div>
 <dialog class="dist-cover-dialog" id="distCoverDialog" aria-labelledby="distCoverDialogTitle">
@@ -823,8 +992,10 @@
 <script src="platform-sync.js"></script>
 <script src="app.js"></script>
 <script src="inbox.js"></script>
+<script src="phone.js"></script>
 <script src="materials.js"></script>
 <script src="platform-window.js"></script>
 <script src="storage.js"></script>
+<script src="updates.js"></script>
 </body>
 </html>

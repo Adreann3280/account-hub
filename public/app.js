@@ -54,11 +54,14 @@ const S = {
   contentAccountGroupIds: {}, // 当前渲染出的分组 → 组内账号 id，供整组勾选用
   contentSelected: new Set(),
   contentsLoading: false,
+  contentsLinksPending: null, // 后台补分享链接的 Promise（不参与加载状态，测试用它等链接补完）
   contentRefreshing: false,
   contentRefreshSummary: '',
   analytics: null,
   logs: [],
   drawerId: null,
+  drawerSeq: 0, // 抽屉请求序号：快速切换账号时作废迟到响应
+  contentDetailSeq: 0, // 内容详情弹层请求序号，同上
   newPlatform: 'douyin',
   busy: new Set(),
   identitySyncTasks: {},
@@ -70,10 +73,17 @@ const S = {
   // 一键分发
   distMode: 'preview',
   distType: 'video', // video | imageText | article
+  /* 分步断点：空串 = 不自动停（默认，行为与加断点功能之前完全一致）。
+   * 只有用户在下拉里显式选了一段，运行时才会把 breakAt 传给后端。 */
+  distBreakAt: '',
+  distStages: null, // 服务端 /api/distribute/preview 返回的阶段定义（唯一数据源，前端不复制顺序）
   distOverrides: {}, // { [platform]: {title, desc, topics} } 分平台微调
   distOverridesOpen: {}, // { [platform]: true } 微调面板展开状态，重渲染后保持
   distAccountIds: [],
   distAccountsReady: false,
+  // 专有平台（星车场这类 HTTP 接口后台）：全局开关 + 每个平台是否勾选。
+  // 服务端 /api/proprietary 是唯一数据源，前端只读；关掉后这些平台的账号从目标列表消失。
+  proprietary: { enabled: true, platforms: {} },
   distAccountMode: 'name',
   distAccountQuery: '',
   distAccountPlatform: '',
@@ -151,11 +161,31 @@ function notifyStorageWarning(response) {
   }
   lastStorageWarning = encoded;
 }
+// inbox.js / materials.js 走各自的 fetch 封装：从这里取同一个告警函数，
+// 否则那几处写操作会把「数据没落盘」静默吞掉（用户以为存了其实没存）
+window.notifyStorageWarning = notifyStorageWarning;
+
+/* 读 JSON：服务端还在跑旧代码时，未知接口会返回 Express 的 HTML 404，
+ * 直接 res.json() 只会得到一句「响应解析失败」—— 用户完全不知道该去重启服务。
+ * 这里把状态码和处置建议翻译出来。 */
+async function readJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    const hint = res.status === 404
+      ? '接口不存在：服务端可能还在跑旧代码，改过 server.js / lib 后，点左下角「⟳ 重启服务」'
+      : res.status === 413
+        ? '请求体超过服务端大小限制'
+        : '服务端返回的不是 JSON（可能是启动失败或代理错误页）';
+    return { ok: false, error: 'HTTP ' + res.status + ' · ' + hint };
+  }
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, Object.assign({ headers: { 'content-type': 'application/json' } }, opts));
   notifyStorageWarning(res);
-  const json = await res.json().catch(() => ({ ok: false, error: '响应解析失败' }));
+  const json = await readJson(res);
   if (!res.ok || json.ok === false) throw failWith(json, res.status);
   return json;
 }
@@ -164,7 +194,7 @@ async function api(path, opts = {}) {
 async function apiForm(path, formData) {
   const res = await fetch(path, { method: 'POST', body: formData });
   notifyStorageWarning(res);
-  const json = await res.json().catch(() => ({ ok: false, error: '响应解析失败' }));
+  const json = await readJson(res);
   if (!res.ok || json.ok === false) throw failWith(json, res.status);
   return json;
 }
@@ -202,6 +232,12 @@ function platIcon(p, size) {
 function platformOf(id) {
   return (S.meta && S.meta.platforms.find((p) => p.id === id)) || { name: id, color: '#888', metricLabels: {} };
 }
+// 跨文件取平台中文名的唯一出口：inbox.js 之类独立脚本不用再各存一份平台名表。
+// 还没拿到 /api/meta（或该平台不在 meta 里）时返回 undefined，由调用方回落到本文件的兜底表。
+window.platformNameOf = (id) => {
+  const p = S.meta && S.meta.platforms.find((x) => x.id === id);
+  return p && p.name ? p.name : undefined;
+};
 
 /* ---- 内容形态能力：某个平台能不能发视频 / 图文 / 文章 ----
    服务端 /api/meta 已把 platform.contentTypes 带出来，这里直接用；
@@ -231,12 +267,19 @@ function platformSupportsType(platformId, type) {
  */
 const XC_LINKS = [
   {
+    title: '专有平台设置',
+    badge: { text: '分发开关', cls: 'warn' },
+    desc: '总开关 + 平台勾选 + 账号接入 + 后台链接。星车场默认不参与一键分发，要在这里勾选后才会出现在目标账号里。',
+    href: '/proprietary.html',
+    btn: '打开专有平台',
+    primary: true,
+  },
+  {
     title: '直播管理',
     badge: { text: 'API 直连', cls: 'ok' },
     desc: '直播列表与筛选、详情、互动数据、转直播中、下播、删除回放。全部走后端接口，不启动浏览器。',
     href: '/xccqc-live.html',
     btn: '打开直播管理',
-    primary: true,
   },
   {
     title: '视频列表',
@@ -322,17 +365,20 @@ async function loadTools() {
 const VIEW_META = {
   overview: ['数据总览', '跨平台账号的流量与内容表现，一屏看完'],
   accounts: ['账号管理', '每个账号一套独立浏览器环境，登录态互不干扰'],
-  content: ['内容与流量', '按账号检索已发布内容，查看播放与互动数据'],
+  content: ['内容与流量', '按账号检索上传与发布记录，查看播放与互动数据'],
   distribute: ['一键分发', '一份内容，按各平台规则自动适配后分发到多个账号'],
   inbox: ['待发布收件箱', '手动上传的素材先落这里，确认后再分发'],
+  phone: ['手机发布', 'USB 连接安卓手机，识别账号并匹配待发布内容'],
   history: ['任务历史', '查看历史发布任务、执行步骤和分享链接'],
   tools: ['工具箱', '非主力平台的专用工具：星车场后台直连、直播管理与数据入口'],
   settings: ['环境与设置', '隔离机制、内核信息与操作日志'],
 };
 
 function setView(name) {
-  // 「环境与设置」已从导航隐藏：即使有旧链接/脚本切过去，也回落到总览
-  if (name === 'settings') name = 'overview';
+  // 导航里还混着指向独立页的 <a>（如「专有平台」）：没有 data-view 的直接忽略，
+  // 否则会带着 undefined 走完下面所有分支，把页面切成空白再靠浏览器跳转救回来
+  if (!VIEW_META[name]) return;
+  if (name !== 'phone' && window.PhoneHub) window.PhoneHub.leave();
   if (!['distribute', 'history'].includes(name)) stopDistPoll();
   if (name !== 'distribute') pauseDistVideoPreview();
   S.view = name;
@@ -341,7 +387,7 @@ function setView(name) {
   $('#pageTitle').textContent = VIEW_META[name][0];
   $('#pageDesc').textContent = VIEW_META[name][1];
   if (name === 'overview') loadOverview();
-  if (name === 'accounts') renderAccounts();
+  if (name === 'accounts') { renderAccounts(); loadSyncStatus({ silent: true }); }
   if (name === 'content') {
     // 失效账号要在搜索结果里点名到「平台 · 昵称」，所以先同步一次账号登录态，
     // 别用页面打开时那份可能隔了几十分钟的缓存；拉取失败就退回缓存继续加载内容。
@@ -349,6 +395,7 @@ function setView(name) {
   }
   if (name === 'distribute') loadDistributeView();
   if (name === 'inbox' && window.InboxView) window.InboxView.load();
+  if (name === 'phone' && window.PhoneHub) window.PhoneHub.load();
   if (name === 'tools') loadTools();
   if (name === 'history') {
     loadDistHistory();
@@ -509,48 +556,84 @@ function renderTop(rows) {
 /* ================= 爆款内容详情 ================= */
 
 async function openContentDetail(id) {
+  // 弹层同样有竞态：连点两条作品时，先发出的请求可能后回来，把后点的那条顶掉
+  const seq = ++S.contentDetailSeq;
+  const current = () => seq === S.contentDetailSeq;
   const mask = $('#detailMask');
   $('#detailBody').innerHTML = '<div class="empty">正在加载详情…</div>';
   mask.classList.remove('hidden');
   try {
     const r = await api('/api/contents/' + id);
+    if (!current()) return;
     const c = r.content;
     const p = platformOf(c.platform);
     const st = c.stats || {};
     const rate = st.views ? (((st.likes || 0) + (st.comments || 0)) / st.views * 100).toFixed(1) + '%' : '—';
     const cells = [
-      ['播放量', st.views],
-      ['点赞', st.likes],
-      ['评论', st.comments],
-      ['分享', st.shares],
-      ['收藏', st.favs],
+      ['播放量', contentMetricValue(c, 'views')],
+      ['点赞', contentMetricValue(c, 'likes')],
+      ['评论', contentMetricValue(c, 'comments')],
+      ['分享', contentMetricValue(c, 'shares')],
+      ['收藏', contentMetricValue(c, 'favs')],
     ];
     $('#detailBody').innerHTML = `
       <div class="detail-top">
         <span class="plat-badge">${platIcon(p, 16)}${esc(p.name)}</span>
         <span class="link-cell" data-open-account="${esc(c.accountId)}">${esc(c.accountName)}</span>
-        <span class="muted-sm">发布于 ${fmtDate(c.publishedAt, true)}</span>
+        <span class="muted-sm">${c.publishedAt ? '发布于 ' + fmtDate(c.publishedAt, true) : c.uploadedAt ? '上传于 ' + fmtDate(c.uploadedAt, true) : ''}</span>
       </div>
       <h3 class="detail-title">${esc(c.title || '（无标题）')}</h3>
       <div class="detail-stats">${cells
-        .map(([k, v]) => `<div class="detail-stat"><b>${fmtNum(v)}</b><span>${k}</span></div>`)
+        .map(([k, v]) => `<div class="detail-stat"><b>${v === '' ? '—' : fmtNum(v)}</b><span>${k}</span></div>`)
         .join('')}</div>
       <div class="detail-line">互动率（赞+评 / 播放） <b>${rate}</b></div>
-      <div class="detail-line">数据来源 ${c.source === 'demo' ? '示例数据' : c.source === 'live' ? '真实采集' : '按需搜索'}</div>
-      <div class="detail-line">采集时间 ${fmtDate(c.collectedAt, true)}</div>
+      <div class="detail-line">发布状态 ${contentPublicationLabel(c)}</div>
+      <div class="detail-line">数据来源 ${contentSourceLabel(c)}</div>
+      <div class="detail-line">采集时间 ${c.collectedAt ? fmtDate(c.collectedAt, true) : '尚未采集'}</div>
       <div class="detail-line muted-sm">作品 ID <code>${esc(c.extId || '-')}</code></div>
       <div class="detail-actions">
         ${(c.shareUrl || c.url) ? `<a class="btn btn-sm btn-primary" href="${esc(c.shareUrl || c.url)}" target="_blank" rel="noopener">在平台打开</a>` : ''}
-        ${c.shareUrl ? '<span class="muted-sm">分享链接已保存到本地</span>' : c.platform === 'channels' ? `<button class="btn btn-sm btn-soft" data-share="${esc(c.id)}">取分享链接</button>` : ''}
+        ${c.shareUrl ? '<span class="muted-sm">分享链接已保存到本地</span>' : c.platform === 'channels' && (c.source !== 'distribution' || c.extId) ? `<button class="btn btn-sm btn-soft" data-share="${esc(c.id)}">取分享链接</button>` : ''}
         <button class="btn btn-sm btn-ghost" data-copy-title="${esc(c.title || '')}">复制标题</button>
       </div>`;
   } catch (e) {
+    if (!current()) return;
     $('#detailBody').innerHTML = `<div class="empty"><b>加载失败</b>${esc(e.message)}</div>`;
   }
 }
 
 function closeDetail() {
+  // 关闭即作废进行中的请求：否则关掉之后的迟到响应还会往已隐藏的 #detailBody 里写
+  S.contentDetailSeq++;
   $('#detailMask').classList.add('hidden');
+}
+
+/**
+ * 取视频号分享链接：内容表行尾按钮与内容详情弹层共用这一份逻辑
+ * （原来两处各写一遍，并且都用 if (r.ok) {...} else {...} —— 而 api() 在 ok:false 时直接抛异常，
+ *  else 永远进不去，用户看不到「需重新登录」之类的真实原因）。
+ * 失败原因只能从 err.payload 读：failWith() 已把响应体挂在上面。
+ */
+async function refreshShareLink(contentId, btn, opts = {}) {
+  if (!contentId) return;
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+  try {
+    const r = await api('/api/contents/' + encodeURIComponent(contentId) + '/share-link', { method: 'POST', body: '{}' });
+    const copied = await copyText(r.shortUrl);
+    toast(copied ? '已复制分享链接：' + r.shortUrl : '已获取：' + r.shortUrl, 'ok');
+    if (opts.reload !== false) await loadContents();
+  } catch (err) {
+    const p = err.payload || {};
+    const reason = p.reason || p.error || err.message || '获取失败';
+    if (p.needLogin) {
+      toast(reason, 'warn'); // 登录态失效：服务端的 reason 已经写明要重新扫码，别再说成「获取失败」
+    } else {
+      toast('获取失败：' + reason, 'err');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old; }
+  }
 }
 
 /* ================= 重复账号合并提醒 ================= */
@@ -565,10 +648,17 @@ function rememberAccountMerge(eventId) {
 function applyAccountMerge(event) {
   if (!event || !event.accountId) return;
   const mergedIds = Array.isArray(event.mergedAccountIds) ? event.mergedAccountIds : [];
+  let remappedDrawer = false;
   for (const oldId of mergedIds) {
     delete S.identitySyncTasks[oldId];
     S.busy.delete(oldId);
-    if (S.drawerId === oldId) S.drawerId = event.accountId;
+    if (S.drawerId === oldId) { S.drawerId = event.accountId; remappedDrawer = true; }
+  }
+  /* 抽屉指向的账号被合并掉了：序号必须自增作废旧请求，再按新 id 重开一次，
+   * 否则在 openDrawer 的第二个 await 期间合并，序号校验失败会直接 return，抽屉永远停在「加载中…」。 */
+  if (remappedDrawer) {
+    S.drawerSeq++;
+    openDrawer(event.accountId);
   }
   if (mergedIds.length) {
     const remap = id => mergedIds.includes(id) ? event.accountId : id;
@@ -714,6 +804,95 @@ async function runWatchNow() {
   }
 }
 
+/* ================= 平台同步关系（只在账号管理界面手动刷新） ================= */
+/*
+ * 同步关系查询一次要为一个账号开一次无头浏览器，几十个账号 × 三个内容形态
+ * 要跑几十分钟，所以发布链路不再查。发布时直接用这里的缓存，证据缺失按无同步发。
+ * 服务端 POST /api/platform-sync/refresh-all 异步点火，进度靠轮询 GET /api/platform-sync。
+ */
+const SYNC_POLL_MS = 3000;
+const SYNC_POLL_MAX = 1800; // 最多轮询 1800 次 = 90 分钟（51 个账号 × 3 种形态可能更久）
+
+async function loadSyncStatus(opts = {}) {
+  try {
+    const r = await api('/api/platform-sync', { signal: AbortSignal.timeout(8000) });
+    S.sync = r;
+    renderSyncStatus();
+    return r;
+  } catch (e) {
+    if (!opts.silent) S.sync = null;
+    return null;
+  }
+}
+
+function renderSyncStatus() {
+  const r = S.sync;
+  if (!r || !Array.isArray(r.accounts)) return;
+  const accounts = r.accounts;
+  const p = r.progress || {};
+  const parts = [];
+  if (p.total) {
+    // 当轮统计：只按本次真正读到的结果算，失败沿用旧证据的不能算「已核对」
+    parts.push(`本轮核对成功 ${p.verified || 0} · 未读到 ${p.failed || 0}（沿用上次证据）`);
+  } else {
+    // 没有刷新记录时退回按账号当前证据计数，并标明这是历史证据
+    const historical = accounts.filter((a) => a.status === 'verified' || a.status === 'unsupported').length;
+    parts.push(`历史证据已核对 ${historical}/${accounts.length} 个账号`);
+  }
+  if (p.finishedAt) parts.push(`上次刷新 ${ago(p.finishedAt)}`);
+  else if (p.active) parts.push('本轮刷新进行中');
+  else parts.push('还没有手动刷新过');
+  if (p.total) parts.push(`进度 ${p.done}/${p.total}`);
+  if (p.error) parts.push(`上次刷新出错：${p.error}`);
+  if (p.active && p.current) parts.push(`正在查 ${p.current}`);
+  const summary = $('#syncSummary');
+  if (summary) summary.textContent = parts.join(' · ');
+  const runState = $('#syncRunState');
+  if (runState) {
+    runState.classList.toggle('hidden', !p.active);
+    runState.textContent = p.active ? `刷新中 ${p.done}/${p.total}` : '';
+  }
+  const btn = $('#btnSyncRefresh');
+  if (btn) btn.disabled = !!p.active;
+}
+
+async function runSyncRefreshNow() {
+  const btn = $('#btnSyncRefresh');
+  if (btn) btn.disabled = true;
+  const contentTypes = [];
+  if ($('#syncTypeVideo')?.checked) contentTypes.push('video');
+  if ($('#syncTypeImageText')?.checked) contentTypes.push('imageText');
+  if ($('#syncTypeArticle')?.checked) contentTypes.push('article');
+  if (!contentTypes.length) {
+    toast('请至少勾选一个内容形态', 'warn');
+    if (btn) btn.disabled = false;
+    return;
+  }
+  try {
+    await api('/api/platform-sync/refresh-all', { method: 'POST', body: JSON.stringify({ contentTypes }) });
+    toast('已开始刷新同步关系：逐个账号开页面查询，请保持这个页面开着', 'ok');
+    for (let i = 0; i < SYNC_POLL_MAX; i++) {
+      await new Promise((r) => setTimeout(r, SYNC_POLL_MS));
+      const r = await loadSyncStatus({ silent: true });
+      if (!r) break;
+      if (!r.progress?.active) {
+        const p = r.progress || {};
+        // 只报本轮真正读到的结果；失败的沿用上次证据，不能笼统说「已核对」
+        toast(`本轮核对 ${p.verified || 0} 个成功` + (p.failed ? `、${p.failed} 个没读到（沿用上次证据）` : ''),
+          p.failed ? 'warn' : 'ok', p.failed ? 6000 : 3000);
+        return;
+      }
+    }
+    toast('同步关系仍在后台刷新，可稍后回到这个页面查看进度', 'warn', 6000);
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    const b = $('#btnSyncRefresh');
+    if (b) b.disabled = false;
+    renderSyncStatus();
+  }
+}
+
 async function toggleWatch() {
   const w = S.watch;
   if (!w) return;
@@ -741,6 +920,12 @@ async function loadAccounts() {
 
 function statePills(acc) {
   const parts = [];
+  if (acc.browserBinding?.provider === 'bitbrowser') {
+    const isolation = acc.networkIsolation || {};
+    const verified = isolation.status === 'verified';
+    const failed = isolation.status === 'failed';
+    parts.push(`<span class="pill ${verified ? 'pill-ok' : failed ? 'pill-warn' : 'pill-gray'}" title="${esc(verified ? '最近验证出口 ' + isolation.ip + ' · ' + fmtDate(isolation.verifiedAt, true) : isolation.error || '打开账号时校验实际公网出口')}">比特环境 · ${verified ? '出口已验证' : failed ? '出口校验失败' : '待出口验证'}</span>`);
+  }
   if (acc.running) {
     parts.push('<span class="pill pill-run"><span class="state-dot" style="background:#2c62f6"></span>运行中</span>');
   }
@@ -782,7 +967,8 @@ function identityAvatar(a, size) {
 
 function collectText(a) {  if (!a.lastCollectAt) return '尚未采集';
   const r = a.lastCollectResult || {};
-  if (r.ok) return `${ago(a.lastCollectAt)} 成功 ${r.count || ''} 条`;
+  // partial：翻页到上限或中途失败，只拿到一部分，必须让用户看见「不完整」，不能当成功糊过去
+  if (r.ok) return `${ago(a.lastCollectAt)} 成功 ${r.count || ''} 条${r.partial ? ' · 不完整' : ''}`;
   const reason = String(r.reason || '');
   if (/登录/.test(reason)) return `${ago(a.lastCollectAt)} 失败 · 需重新登录`;
   return `${ago(a.lastCollectAt)} 失败 · 接口未取到数据`;
@@ -1110,16 +1296,20 @@ async function probeAccountHomeLink(accId) {
   try {
     toast('正在进浏览器读取主页链接，约 10 秒…', 'warn');
     const r = await api('/api/accounts/' + accId + '/home-link/probe', { method: 'POST', body: '{}' });
-    if (r.ok && r.row && r.row.url) {
+    // api() 在 ok:false 时抛错，所以这里只需要处理「拿到响应但没读到链接」
+    if (r.row && r.row.url) {
       toast('已读取主页链接：' + r.row.url, 'ok');
     } else {
-      toast((r.reason || '没读到主页链接') + (r.needLogin ? '（登录态可能已失效，先点「打开浏览器」重新登录）' : ''), 'warn');
+      toast('没读到主页链接' + (r.reason ? '：' + r.reason : ''), 'warn');
     }
     await loadAccounts();
     renderAccounts();
     openDrawer(accId);
   } catch (e) {
-    toast(e.message, 'err');
+    // 登录态失效的原因在 err.payload 里，不能只看 e.message
+    const p = e.payload || {};
+    if (p.needLogin) toast(p.reason || '登录态可能已失效，先点「打开浏览器」重新登录', 'warn');
+    else toast(p.reason || e.message, 'err');
   }
 }
 
@@ -1298,7 +1488,8 @@ async function runGroupAction(key, action) {
         const path = a.id ? '/api/accounts/' + a.id + '/probe-ip' : '/api/accounts/probe-ip';
         await api(path, { method: 'POST', body: '{}' });
       } else if (action === 'collect') {
-        await api('/api/accounts/' + a.id + '/collect', { method: 'POST', body: '{}' });
+        // 用户点「采集」就是要求回源平台，别被 60 秒采集缓存糊弄成「成功但 0 更新」
+        await api('/api/accounts/' + a.id + '/collect', { method: 'POST', body: JSON.stringify({ cache: false }) });
       } else if (action === 'open') {
         queueIdentitySync(a.id);
         await api('/api/accounts/' + a.id + '/open', { method: 'POST', body: '{}' });
@@ -1508,6 +1699,18 @@ function accountFailLabel(a) {
   return `${plat} · ${name}`;
 }
 
+/* 平台展示名：账号上没带 platformName 时退回 meta.platforms 的配置名 */
+function platformLabel(a) {
+  const direct = String((a && a.platformName) || '').trim();
+  if (direct) return direct;
+  const id = a && a.platform;
+  if (S.meta && Array.isArray(S.meta.platforms)) {
+    const p = S.meta.platforms.find((x) => x.id === id);
+    if (p && p.name) return p.name;
+  }
+  return id || '未知平台';
+}
+
 /** 当前内容筛选范围内、登录态已被巡检判定失效的账号 */
 function contentLostAccounts() {
   return contentTargetAccounts().filter(a => a.loginState === 'logged_out');
@@ -1519,9 +1722,17 @@ function lostAccountsText(list, max = 4) {
   return list.length > max ? `${shown} 等 ${list.length} 个` : shown;
 }
 
+/** 查询失败分片的清单文案：只点名前几个，避免 hint 一行几百字 */
+function failedScopeText(failed, max = 3) {
+  const names = failed.map(f => contentScopeLabel(f.scope));
+  const shown = names.slice(0, max).join('、');
+  return names.length > max ? `${shown} 等 ${names.length} 个` : shown;
+}
+
 function invalidateContentQuery() {
+  // 只作废旧查询并先按住两个导出按钮；不碰 S.contentsLoading ——
+  // 这里不拥有任何一次请求的收尾，置 true 会让按钮永远灰着（加载状态只由 loadContents() 的 settle() 负责）
   S.contentsSeq++;
-  S.contentsLoading = true;
   $('#btnContentExport').disabled = true;
   $('#btnContentExportSelected').disabled = true;
 }
@@ -1547,47 +1758,95 @@ async function refreshAllContents() {
   if (!targets.length) { toast('当前筛选范围内没有账号', 'warn'); return false; }
   if (!requireCurrentCollector(targets)) return false;
   if (!S.meta.collectPolicy) { toast('并行采集服务尚未加载，请重启 AccountHub 后刷新页面', 'warn'); return false; }
+  // 平台没接采集适配器（例如星车场这类只读平台）时请求必然失败，先挑出来，别让它拖垮整轮
+  const adapterPlatforms = new Set(((S.meta && S.meta.adapters) || []).map(x => x.platform));
+  const unsupported = adapterPlatforms.size ? targets.filter(a => !adapterPlatforms.has(a.platform)) : [];
+  const runnable = adapterPlatforms.size ? targets.filter(a => adapterPlatforms.has(a.platform)) : targets;
+  if (!runnable.length) {
+    const msg = `所选账号所属平台均未接入采集（${[...new Set(unsupported.map(platformLabel))].join('、')}）`;
+    S.contentRefreshSummary = msg;
+    toast(msg, 'warn');
+    return false;
+  }
 
   const old = btn.textContent;
+  const scopeSelect = $('#contentRefreshScope');
+  const refreshScope = scopeSelect?.value === 'all' ? 'all' : 'recent';
+  const scopeLabel = refreshScope === 'all' ? '所有项目' : '最近 7 天';
   S.contentRefreshing = true;
   S.contentRefreshSummary = '';
   btn.disabled = true;
+  if (scopeSelect) scopeSelect.disabled = true;
   updateContentSelection();
-  const pending = [...targets], active = new Map(), paused = new Map(), failures = [], lostAccounts = [];
+  const pending = [...runnable], active = new Map(), paused = new Map(), failures = [], lostAccounts = [], retries = new Map();
   const limit = Math.min(3, S.meta.collectPolicy.concurrency || 3);
-  let ok = 0, needLogin = 0, fail = 0, changed = 0, done = 0, cached = 0;
+  let ok = 0, needLogin = 0, fail = 0, changed = 0, removed = 0, unchecked = 0, done = 0, cached = 0;
+  let settled = false, finishRound = null;
+  const roundDone = new Promise(resolve => { finishRound = resolve; });
+  const finish = () => { if (settled) return; settled = true; finishRound(); };
   const showProgress = () => {
-    const detail = [...active.values()].map(x => `${accountFailLabel(x.account)}（${Math.floor((Date.now() - x.started) / 1000)}秒）`).join('、');
-    btn.textContent = `已刷新 ${done}/${targets.length} · 处理中 ${active.size}`;
-    const text = `${btn.textContent}${detail ? '：' + detail : ''}${pending.length ? ` · 等待 ${pending.length}` : ''}`;
-    $('#contentRefreshStatus').textContent = text;
-    if (csvExportState && csvExportState.busy) $('#csvExportStatus').textContent = text;
+    if (settled) return; // 整轮已收尾：迟到的调度不能再覆盖摘要和按钮文案
+    try {
+      const detail = [...active.values()].map(x => `${accountFailLabel(x.account)}（${Math.floor((Date.now() - x.started) / 1000)}秒）`).join('、');
+      btn.textContent = `已刷新 ${done}/${runnable.length} · 处理中 ${active.size}`;
+      const text = `${scopeLabel} · ${btn.textContent}${detail ? '：' + detail : ''}${pending.length ? ` · 等待 ${pending.length}` : ''}`;
+      $('#contentRefreshStatus').textContent = text;
+      if (csvExportState && csvExportState.busy) $('#csvExportStatus').textContent = text;
+    } catch (e) { /* DOM 节点丢失时不能让整轮刷新停摆 */ }
   };
   // viaPause=true 表示这个账号是被同平台风控连带暂停的，原因属于那个平台而不是它自己
   const record = (a, r, viaPause) => {
+    if (settled) return; // 整轮已收尾（例如硬超时），迟到的结果不再计入
+    // kind==='busy' = 队列排队超时，一次平台请求都没发出：属于可自愈的拥塞，先自动重排，别判成失败
+    const busyTries = r && r.kind === 'busy' ? (retries.get(a.id) || 0) : 0;
+    if (r && r.kind === 'busy' && busyTries < 2) {
+      retries.set(a.id, busyTries + 1);
+      pending.push(a);
+      return;
+    }
     done++;
-    if (r.ok) { ok++; cached += r.cached ? 1 : 0; changed += (r.added || 0) + (r.updated || 0); }
-    else {
-      if (r.needLogin) { needLogin++; lostAccounts.push(accountFailLabel(a)); } else fail++;
-      const reason = viaPause ? '同平台触发风控 / 限流，本轮已暂停本平台采集' : (r.reason || r.error || '采集失败');
-      failures.push(`${accountFailLabel(a)}${r.needLogin ? '（登录失效）' : ''}：${reason}`);
-      if (r.riskLimited) paused.set(a.platform, r);
+    try {
+      if (r.ok) {
+        ok++; cached += r.cached ? 1 : 0; changed += (r.added || 0) + (r.updated || 0); removed += r.removed || 0;
+        if (r.reconciliationComplete === false) unchecked++;
+      }
+      else {
+        if (r.needLogin) { needLogin++; lostAccounts.push(accountFailLabel(a)); } else fail++;
+        const base = viaPause ? '同平台触发风控 / 限流，本轮已暂停本平台采集' : (r.reason || r.error || '采集失败');
+        const reason = busyTries ? `${base}（排队超时，已重试 ${busyTries} 次）` : base;
+        failures.push(`${accountFailLabel(a)}${r.needLogin ? '（登录失效）' : ''}：${reason}`);
+        if (r.riskLimited) paused.set(a.platform, r);
+      }
+    } catch (e) {
+      failures.push(`${accountFailLabel(a)}：内部错误：${e.message}`);
     }
   };
   const collect = async a => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 135000);
     try {
-      return await api('/api/accounts/' + encodeURIComponent(a.id) + '/collect', { method: 'POST', body: '{}', signal: controller.signal });
+      // cache:false —— 用户点「刷新」就要真正回源平台，不能吃服务端 60 秒采集缓存
+      return await api('/api/accounts/' + encodeURIComponent(a.id) + '/collect', { method: 'POST', body: JSON.stringify({ cache: false, refreshScope }), signal: controller.signal });
     } catch (e) {
       return e.payload || { ok: false, reason: e.name === 'AbortError' ? '请求超时，请稍后重试' : e.message };
     } finally { clearTimeout(timeout); }
   };
   const ticker = setInterval(showProgress, 1000);
-  toast(`开始刷新 ${targets.length} 个账号，不同平台最多 ${limit} 个并行，同平台错峰采集…`, 'ok');
+  // 兜底硬超时：单个账号最坏 135 秒，整轮再留余量；到点必须 resolve，否则 contentRefreshing 永久为 true
+  const hardTimer = setTimeout(() => {
+    const stuck = [...active.values()];
+    const queued = [...pending];
+    active.clear();
+    pending.length = 0;
+    stuck.forEach(x => record(x.account, { ok: false, reason: '本轮刷新超时未完成' }));
+    // 还没轮到发的也要记账：否则摘要里的成功/失败数对不上用户选中的账号数
+    queued.forEach(a => record(a, { ok: false, reason: '本轮刷新超时，尚未开始' }));
+    finish();
+  }, runnable.length * 150000);
+  toast(`开始刷新${scopeLabel}，${runnable.length} 个账号，不同平台最多 ${limit} 个并行，同平台错峰采集…`, 'ok');
   try {
-    await new Promise(resolve => {
-      function pump() {
+    const pump = () => {
+      try {
         for (let i = 0; i < pending.length;) {
           if (paused.has(pending[i].platform)) {
             const a = pending.splice(i, 1)[0];
@@ -1600,13 +1859,20 @@ async function refreshAllContents() {
           if (i < 0) break;
           const a = pending.splice(i, 1)[0];
           active.set(a.platform, { account: a, started: Date.now() });
-          collect(a).then(r => record(a, r)).finally(() => { active.delete(a.platform); pump(); });
+          collect(a)
+            .then(r => record(a, r))
+            .catch(e => { try { record(a, { ok: false, reason: '内部错误：' + ((e && e.message) || e) }); } catch (_) {} })
+            .finally(() => { active.delete(a.platform); try { pump(); } catch (e) { console.warn('刷新调度异常', e); } });
         }
         showProgress();
-        if (!pending.length && !active.size) resolve();
+        if (!pending.length && !active.size) finish();
+      } catch (e) {
+        console.warn('刷新调度异常', e);
+        finish(); // 调度自身炸了也要收尾，外层 Promise 不能永远挂着
       }
-      pump();
-    });
+    };
+    pump();
+    await roundDone;
     await loadAccounts();
     const loaded = await loadContents();
     const bits = [`成功 ${ok} 个`];
@@ -1614,12 +1880,17 @@ async function refreshAllContents() {
     if (needLogin) bits.push(`需登录 ${needLogin} 个`);
     if (fail) bits.push(`失败 / 暂停 ${fail} 个`);
     if (changed) bits.push(`更新 ${changed} 条作品`);
+    if (removed) bits.push(`清理 ${removed} 条无对应已发布作品的记录`);
     // 状态行常驻展示明细：toast 只活 2.6 秒，掉的账号多了根本看不清
-    const lines = [`刷新完成：${bits.join(' · ')}`];
+    const lines = [`${scopeLabel}刷新完成，${bits.join(' · ')}`];
+    if (unchecked) lines.push(`${unchecked} 个账号未完成存在性校验，保留未确认记录`);
+    if (unsupported.length) lines.push(`未接入采集（${unsupported.length} 个）：${lostAccountsText(unsupported)}`);
     if (lostAccounts.length) lines.push(`登录失效（${lostAccounts.length} 个，需打开对应平台窗口重新扫码）：${lostAccounts.join('、')}`);
     if (failures.length) lines.push(`未完成明细：${failures.join('；')}`);
     S.contentRefreshSummary = lines.join('\n');
     $('#contentRefreshStatus').textContent = S.contentRefreshSummary;
+    // 导出前的自动刷新要把明细留在弹窗里：否则「未接入采集 / 失败账号」只有关掉弹窗才看得到
+    if (csvExportState && csvExportState.busy && $('#csvExportStatus')) $('#csvExportStatus').textContent = S.contentRefreshSummary;
     toast(
       '刷新完成：' + bits.join(' · ') + (lostAccounts.length
         ? `｜登录失效：${lostAccounts.slice(0, 2).join('、')}${lostAccounts.length > 2 ? ` 等 ${lostAccounts.length} 个` : ''}`
@@ -1630,13 +1901,16 @@ async function refreshAllContents() {
     return !fail && !needLogin && loaded === true;
   } catch (e) {
     S.contentRefreshSummary = '刷新失败：' + e.message;
-    $('#contentRefreshStatus').textContent = S.contentRefreshSummary;
+    const host = $('#contentRefreshStatus');
+    if (host) host.textContent = S.contentRefreshSummary;
     toast(S.contentRefreshSummary, 'err');
     return false;
   } finally {
     clearInterval(ticker);
+    clearTimeout(hardTimer);
     S.contentRefreshing = false;
     btn.disabled = false;
+    if (scopeSelect) scopeSelect.disabled = false;
     btn.textContent = old;
     updateContentSelection();
   }
@@ -1760,31 +2034,100 @@ function contentRecordIdentity(content, accountMap) {
   return account ? { ...content, accountName: account.nickname || content.accountName, platform: account.platform } : content;
 }
 
+/** 分片查询的展示名：优先「平台 · 昵称」，平台分片退回平台名 */
+function contentScopeLabel(scope) {
+  if (!scope) return '全部范围';
+  if (scope.accountId) {
+    const a = S.accounts.find(x => x.id === scope.accountId);
+    return a ? accountFailLabel(a) : scope.accountId;
+  }
+  if (scope.platform) {
+    const p = (S.meta && Array.isArray(S.meta.platforms) || []).find(x => x.id === scope.platform);
+    return p && p.name ? p.name : scope.platform;
+  }
+  return '全部范围';
+}
+
 async function fetchContentMatches(query) {
   // Fan out using existing single-account/platform APIs, including on older services.
   const base = new URLSearchParams(query);
   const accountIds = base.has('accountIds') ? JSON.parse(base.get('accountIds')) : null;
   const platformIds = base.has('platformIds') ? JSON.parse(base.get('platformIds')) : null;
   base.delete('accountIds'); base.delete('platformIds');
-  if ((accountIds && !accountIds.length) || (platformIds && !platformIds.length)) return { total: 0, contents: [] };
+  if ((accountIds && !accountIds.length) || (platformIds && !platformIds.length)) return { total: 0, contents: [], failed: [] };
   const scopes = accountIds !== null
     ? accountIds.filter(id => S.accounts.some(a => a.id === id && (platformIds === null || platformIds.includes(a.platform)))).map(id => ({ accountId: id }))
     : platformIds !== null ? platformIds.map(platform => ({ platform })) : [{}];
-  const responses = await Promise.all(scopes.map(scope => {
+  // 一个账号查询失败不该让整张表「加载失败」：分片跑 allSettled，成功多少显示多少
+  const results = await Promise.allSettled(scopes.map(scope => {
     const params = new URLSearchParams(base);
     Object.entries(scope).forEach(([k, v]) => params.set(k, v));
     return api('/api/contents?' + params.toString(), { signal: AbortSignal.timeout(15000) });
   }));
   const accountMap = new Map(S.accounts.map(a => [a.id, a]));
   const rows = new Map();
-  responses.forEach(r => (r.contents || []).forEach(c => {
-    // Display the latest identity for the owning account, including with older services.
-    const record = contentRecordIdentity(c, accountMap);
-    if (accountIds !== null && !accountIds.includes(record.accountId)) return;
-    if (platformIds !== null && !platformIds.includes(record.platform)) return;
-    rows.set(record.id || [record.accountId, record.platform, record.extId].join(':'), record);
-  }));
-  return { total: responses.reduce((n, r) => n + Number(r.total || 0), 0), contents: [...rows.values()].sort((a, b) => String(b.publishedAt || '').localeCompare(String(a.publishedAt || '')) || String(a.id).localeCompare(String(b.id))) };
+  const failed = [];
+  let total = 0;
+  results.forEach((settled, i) => {
+    if (settled.status !== 'fulfilled') {
+      const reason = settled.reason || {};
+      failed.push({ scope: scopes[i], message: reason.message || '请求失败' });
+      return;
+    }
+    const r = settled.value || {};
+    total += Number(r.total || 0);
+    (r.contents || []).forEach(c => {
+      // Display the latest identity for the owning account, including with older services.
+      const record = contentRecordIdentity(c, accountMap);
+      if (accountIds !== null && !accountIds.includes(record.accountId)) return;
+      if (platformIds !== null && !platformIds.includes(record.platform)) return;
+      rows.set(record.id || [record.accountId, record.platform, record.extId].join(':'), record);
+    });
+  });
+  // 全部失败 = 一条都没取到，仍按「加载失败」处理，避免空表被当成「没有内容」
+  if (scopes.length && failed.length === scopes.length) {
+    throw new Error(failed.map(f => `${contentScopeLabel(f.scope)}：${f.message}`).join('；'));
+  }
+  return { total, contents: [...rows.values()].sort((a, b) => String(b.publishedAt || b.uploadedAt || '').localeCompare(String(a.publishedAt || a.uploadedAt || '')) || String(a.id).localeCompare(String(b.id))), failed };
+}
+
+function contentSourceLabel(c) {
+  return c.source === 'distribution' ? '分发自动记录' : c.source === 'demo' ? '示例数据' : '真实采集';
+}
+
+function contentPublicationLabel(c) {
+  return { uploaded: '已上传待发布', published: '已发布', reviewing: '审核中', failed: '上传后处理失败' }[c.publicationStatus]
+    || (c.source === 'distribution' ? '待核验' : '已采集');
+}
+
+function contentMetricValue(c, key) {
+  if (c.source === 'distribution' && c.stats?.[key] == null) return '';
+  return Number(c.stats?.[key]) || 0;
+}
+
+function contentMissingLinkLabel(c) {
+  if (c.source === 'distribution' && !c.extId) {
+    return c.publicationStatus === 'uploaded' || c.publicationStatus === 'failed' ? '发布后获取作品链接' : '等待核验作品链接';
+  }
+  return '平台暂未提供作品链接';
+}
+
+// Poll the local records while this view is open. Platform refresh stays on the
+// explicit refresh button, including its selected seven-day/all-items scope.
+async function refreshRecordedContents() {
+  if (S.view !== 'content' || S.contentsLoading || S.contentRefreshing || S.contentsAutoRefreshing || csvExportState?.busy) return;
+  S.contentsAutoRefreshing = true;
+  const seq = S.contentsSeq;
+  const query = contentQueryParams();
+  const signature = rows => JSON.stringify(rows.map(c => [c.id, c.title, c.source, c.publicationStatus,
+    c.uploadedAt, c.publishedAt, c.collectedAt, c.url, c.shareUrl, c.stats,
+    c.dataScreenshot, c.screenshotError, c.screenshotAttemptedAt]));
+  try {
+    const result = await fetchContentMatches(query);
+    if (S.view === 'content' && seq === S.contentsSeq && !S.contentRefreshing && !csvExportState?.busy &&
+        signature(result.contents || []) !== signature(S.contents)) await loadContents();
+  } catch (e) { /* The next local poll can recover without interrupting the table. */ }
+  finally { S.contentsAutoRefreshing = false; }
 }
 
 function contentUrl(value) {
@@ -1800,8 +2143,8 @@ function contentLinksCell(c) {
   if (work) links.push(link('作品链接', work));
   if (share && share !== work) links.push(link('分享链接', share));
   if (c.linkError) links.push(`<span class="muted-sm">${esc(c.linkError)}</span>`);
-  else if (!share && c.platform === 'channels') links.push('<span class="muted-sm">正在自动获取分享链接…</span>');
-  if (!links.length) links.push('<span class="muted-sm">平台暂未提供作品链接</span>');
+  else if (!share && c.platform === 'channels' && (c.source !== 'distribution' || c.extId)) links.push('<span class="muted-sm">正在自动获取分享链接…</span>');
+  if (!links.length) links.push(`<span class="muted-sm">${contentMissingLinkLabel(c)}</span>`);
   return `<div class="content-links">${links.join('')}</div>`;
 }
 
@@ -1814,16 +2157,16 @@ function contentScreenshotCell(c) {
   if (c.screenshotError) return `<div class="content-screenshot-cell"><span class="content-screenshot-error">截图未完成：${esc(c.screenshotError)}</span><small>${esc(fmtDate(c.screenshotAttemptedAt, true))}</small></div>`;
   const shot = c.dataScreenshot;
   const url = shot && contentScreenshotUrl(shot.url);
-  if (!url) return '<span class="muted-sm">未截图</span>';
+  if (!url) return '<span class="muted-sm">勾选导出后生成</span>';
   return `<div class="content-screenshot-cell"><a href="${esc(url)}" target="_blank" rel="noopener" title="查看${esc(c.title)}的后台数据截图"><img src="${esc(url)}" loading="lazy" alt="${esc(c.title)}的后台数据截图"/></a><small>${esc(fmtDate(shot.capturedAt, true))} · ${shot.kind === 'list-row' ? '后台作品行' : '作品数据页'}</small></div>`;
 }
 
 function renderContentTable(rows) {
   $('#contentTable').innerHTML = `<table class="content-data-table">
-    <thead><tr><th><input id="selectAllContents" type="checkbox" aria-label="勾选当前表格全部作品"/></th><th>标题</th><th>后台数据截图</th><th>作品 / 分享链接</th><th>账号</th><th>平台</th><th class="num">播放</th><th class="num">点赞</th><th class="num">评论</th><th class="num">分享</th><th class="num">收藏</th><th>发布</th><th>来源</th></tr></thead>
+    <thead><tr><th><input id="selectAllContents" type="checkbox" aria-label="勾选当前表格全部作品"/></th><th>标题</th><th>后台数据截图</th><th>作品 / 分享链接</th><th>账号</th><th>平台</th><th class="num">播放</th><th class="num">点赞</th><th class="num">评论</th><th class="num">分享</th><th class="num">收藏</th><th>发布时间 / 上传时间</th><th>发布状态</th><th>来源</th></tr></thead>
     <tbody>${rows.map(c => {
       const p = platformOf(c.platform);
-      const st = c.stats || {};
+      const metric = key => contentMetricValue(c, key) === '' ? '—' : fmtNum(contentMetricValue(c, key));
       return `<tr>
         <td><input type="checkbox" data-content-select="${esc(c.id)}" aria-label="勾选作品：${esc(c.title)}" ${S.contentSelected.has(c.id) ? 'checked' : ''}/></td>
         <td class="cell-title" title="${esc(c.title)}">${esc(c.title)}</td>
@@ -1831,16 +2174,17 @@ function renderContentTable(rows) {
         <td data-content-links="${esc(c.id)}">${contentLinksCell(c)}</td>
         <td><span class="link-cell" data-open-account="${esc(c.accountId)}">${esc(c.accountName)}</span></td>
         <td><span class="plat-badge">${platIcon(p, 14)}${esc(p.name)}</span></td>
-        <td class="num"><b>${fmtNum(st.views)}</b></td><td class="num">${fmtNum(st.likes)}</td>
-        <td class="num">${fmtNum(st.comments)}</td><td class="num">${fmtNum(st.shares)}</td><td class="num">${fmtNum(st.favs)}</td>
-        <td>${fmtDate(c.publishedAt)}</td>
-        <td>${c.source === 'demo' ? '<span class="pill pill-gray">示例</span>' : '<span class="pill pill-ok">采集</span>'}</td>
+        <td class="num"><b>${metric('views')}</b></td><td class="num">${metric('likes')}</td>
+        <td class="num">${metric('comments')}</td><td class="num">${metric('shares')}</td><td class="num">${metric('favs')}</td>
+        <td>${c.publishedAt ? fmtDate(c.publishedAt) : c.uploadedAt ? '上传 ' + fmtDate(c.uploadedAt) : '—'}</td>
+        <td><span class="pill ${['uploaded', 'reviewing', 'failed'].includes(c.publicationStatus) ? 'pill-warn' : 'pill-gray'}">${contentPublicationLabel(c)}</span></td>
+        <td><span class="pill ${c.source === 'distribution' ? 'pill-gray' : 'pill-ok'}">${contentSourceLabel(c)}</span></td>
       </tr>`;
     }).join('')}</tbody></table>`;
 }
 
 async function fillContentLinks(rows, seq) {
-  const pending = rows.filter(c => c.platform === 'channels' && !contentUrl(c.shareUrl));
+  const pending = rows.filter(c => c.platform === 'channels' && !contentUrl(c.shareUrl) && (c.source !== 'distribution' || c.extId));
   let index = 0, done = 0, failed = 0;
   const hint = $('#contentLinkHint');
   if (!pending.length) { hint.textContent = ''; return; }
@@ -1867,20 +2211,34 @@ async function fillContentLinks(rows, seq) {
 
 async function loadContents() {
   const seq = ++S.contentsSeq;
-  const query = contentQueryParams();
-  const box = $('#contentTable');
-  const exportButton = $('#btnContentExport');
-  S.contents = [];
-  S.contentsLoading = true;
-  // 刷新时保留已勾选的作品：导出勾选、刷新后再导出都依赖这份勾选，加载完成后按新结果过滤
-  $('#contentSelectionHint').textContent = `已勾选 ${S.contentSelected.size} 条`;
-  exportButton.disabled = true;
-  $('#btnContentExportSelected').disabled = true;
-  $('#contentLinkHint').textContent = '';
-  box.innerHTML = '<div class="empty">加载中…</div>';
+  // 新一轮查询开始就复位后台补链接的 Promise：否则「无结果 / 异常」分支里旧 pending 不会被 finally 清掉，
+  // 导出会一直等一个早已死掉的 Promise（测试里也会白等到超时）
+  S.contentsLinksPending = null;
+  let box = null;
+  let settled = false;
+  // 「加载中」只覆盖表格数据本身：成功、失败、无结果、被新查询取代，都必须由最后一次请求收尾，
+  // 否则 refreshAllContents() 之类依赖 finally 的路径一旦漏掉，导出按钮会永久灰着点不动。
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    if (seq !== S.contentsSeq) return; // 已有更新的查询接管，交由它收尾
+    S.contentsLoading = false;
+    updateContentSelection();
+  };
   try {
+    const query = contentQueryParams();
+    box = $('#contentTable');
+    S.contents = [];
+    S.contentsLoading = true;
+    // 刷新时保留已勾选的作品：导出勾选、刷新后再导出都依赖这份勾选，加载完成后按新结果过滤
+    $('#contentSelectionHint').textContent = `已勾选 ${S.contentSelected.size} 条`;
+    $('#btnContentExport').disabled = true;
+    $('#btnContentExportSelected').disabled = true;
+    $('#contentLinkHint').textContent = '';
+    box.innerHTML = '<div class="empty">加载中…</div>';
     const r = await fetchContentMatches(query);
-    if (seq !== S.contentsSeq) return;
+    if (seq !== S.contentsSeq) return false;
+    const failed = Array.isArray(r.failed) ? r.failed : [];
     S.contents = r.contents || [];
     S.contentsQuery = query;
     const totalViews = S.contents.reduce((sum, c) => sum + (Number((c.stats || {}).views) || 0), 0);
@@ -1889,23 +2247,50 @@ async function loadContents() {
     const lostNote = lost.length
       ? ` · ${lost.length} 个账号登录失效（${lostAccountsText(lost)}），结果可能不全`
       : '';
-    $('#contentHint').textContent = `命中 ${r.total} 条${r.total > S.contents.length ? ` · 当前表格显示 ${S.contents.length} 条，导出同此表格` : ''} · 合计播放 ${fmtNum(totalViews)}${lostNote}`;
+    // 只有部分账号查不到时照样渲染已取回的内容，但必须点明缺了谁
+    // 分片既可能是单账号也可能是单平台：按实际分片说人话，别把平台说成账号
+    const failedUnit = failed.length && failed.every(f => f.scope && f.scope.accountId) ? '个账号' : '个范围';
+    const failedNote = failed.length
+      ? ` · ${failed.length} ${failedUnit}查询失败（${failedScopeText(failed)}）`
+      : '';
+    $('#contentHint').textContent = `命中 ${r.total} 条${r.total > S.contents.length ? ` · 当前表格显示 ${S.contents.length} 条，导出同此表格` : ''} · 合计播放 ${fmtNum(totalViews)}${lostNote}${failedNote}`;
+    const statusHost = $('#contentRefreshStatus');
+    // 只在没在刷新时写这段文案：refreshAllContents() 结束后要在这里留「刷新完成：…」摘要，不能被覆盖
+    if (statusHost && !S.contentRefreshing) {
+      if (failed.length) {
+        statusHost.textContent = '部分内容未取回：' + failed.map(f => `${contentScopeLabel(f.scope)}：${f.message}`).join('；');
+      } else if (String(statusHost.textContent || '').startsWith('部分内容未取回：')) {
+        // 本轮全部成功：清掉上一轮留下的失败文案，否则用户会一直以为数据不全
+        statusHost.textContent = '';
+      }
+    }
     if (!S.contents.length) {
       box.innerHTML = `<div class="empty"><b>没有匹配的内容</b>换个关键词，或先给账号采集数据${
         lost.length
           ? `<br><span class="muted-sm">当前范围有 ${lost.length} 个账号登录失效，不在结果里：${esc(lostAccountsText(lost, 6))}</span>`
           : ''
       }</div>`;
+      settle();
       return true;
     }
     renderContentTable(S.contents);
-    await fillContentLinks(S.contents, seq);
-    return seq === S.contentsSeq;
+    // 表格已经可导出，立刻放行按钮；补分享链接要逐个拉起浏览器，绝不能挂在加载状态里
+    settle();
+    // 后台补链接：不 await，异常吞掉，函数内部自带 seq 守卫
+    S.contentsLinksPending = fillContentLinks(S.contents, seq)
+      .catch(() => {})
+      .finally(() => { if (seq === S.contentsSeq) S.contentsLinksPending = null; });
+    return true;
   } catch (e) {
-    if (seq === S.contentsSeq) box.innerHTML = `<div class="empty"><b>加载失败</b>${esc(e.message)}</div>`;
+    if (seq === S.contentsSeq) {
+      if (box) box.innerHTML = `<div class="empty"><b>加载失败</b>${esc(e.message)}</div>`;
+      // 表格清空了，提示行不能还挂着上一次成功的「命中 N 条」
+      const hint = $('#contentHint');
+      if (hint) hint.textContent = `加载失败：${e.message}`;
+    }
     return false;
   } finally {
-    if (seq === S.contentsSeq) { S.contentsLoading = false; updateContentSelection(); }
+    settle();
   }
 }
 
@@ -1987,7 +2372,7 @@ let csvExportState = null;
 function contentLinkText(c) {
   return [contentUrl(c.url), contentUrl(c.shareUrl)].filter((url, i, list) => url && list.indexOf(url) === i).join(' ');
 }
-function contentCsv(rows, fieldKeys = CONTENT_CSV_FIELDS.map(f => f.key)) {
+function contentCsv(rows, fieldKeys = CONTENT_CSV_FIELDS.map(f => f.key), linksPending = false) {
   const selected = CONTENT_CSV_FIELDS.filter(f => fieldKeys.includes(f.key));
   if (!selected.length) throw new Error('请至少选择一个导出字段');
   const escapeCsv = value => {
@@ -1997,10 +2382,15 @@ function contentCsv(rows, fieldKeys = CONTENT_CSV_FIELDS.map(f => f.key)) {
   };
   const data = rows.map(c => {
     const st = c.stats || {};
-    const values = [c.title, c.accountName, platformOf(c.platform).name, fmtDate(c.publishedAt, true),
-      Number(st.views) || 0, Number(st.likes) || 0, Number(st.comments) || 0, Number(st.shares) || 0, Number(st.favs) || 0,
-      contentLinkText(c), c.linkError || (contentUrl(c.shareUrl) || contentUrl(c.url) ? '已获取' : '平台暂未提供链接'),
-      c.source === 'demo' ? '示例数据' : '真实采集', fmtDate(c.collectedAt, true), c.extId ? "'" + c.extId : ''];
+    // 后台补分享链接还没跑完时，视频号「没链接」是「还没取到」而不是「平台没提供」
+    const linkPending = linksPending && c.platform === 'channels' && !contentUrl(c.shareUrl);
+    const linkStatus = c.linkError
+      || (contentUrl(c.shareUrl) || contentUrl(c.url) ? '已获取' : c.source === 'distribution' && !c.extId ? contentMissingLinkLabel(c) : linkPending ? '分享链接获取中' : '平台暂未提供链接');
+    const values = [c.title, c.accountName, platformOf(c.platform).name, c.publishedAt ? fmtDate(c.publishedAt, true) : '',
+      contentMetricValue(c, 'views'), contentMetricValue(c, 'likes'), contentMetricValue(c, 'comments'), contentMetricValue(c, 'shares'), contentMetricValue(c, 'favs'),
+      contentLinkText(c), linkStatus,
+      contentSourceLabel(c) + (c.source === 'distribution' ? '（' + contentPublicationLabel(c) + '）' : ''),
+      c.collectedAt ? fmtDate(c.collectedAt, true) : '', c.extId ? "'" + c.extId : ''];
     return selected.map(field => values[field.index]);
   });
   return '\ufeff' + [selected.map(field => field.label), ...data].map(row => row.map(escapeCsv).join(',')).join('\r\n') + '\r\n';
@@ -2008,12 +2398,20 @@ function contentCsv(rows, fieldKeys = CONTENT_CSV_FIELDS.map(f => f.key)) {
 
 function updateCsvFields() {
   const busy = !!(csvExportState && csvExportState.busy);
+  const captureInput = $('#csvCaptureScreenshots');
+  const canCapture = csvExportState?.scope === 'selected' && csvExportRows().length > 0;
+  if (!canCapture) captureInput.checked = false;
   const count = $$('#csvExportFields input:checked').length;
   $('#csvFieldsCount').textContent = `已选 ${count} / ${CONTENT_CSV_FIELDS.length} 个字段`;
   $('#csvExportConfirm').disabled = busy || !count;
   const capture = $('#csvCaptureScreenshots').checked;
-  $('#csvExportConfirm').textContent = busy ? (capture ? '正在截图并导出…' : '正在刷新并导出…') : capture ? '导出 Excel（含截图）' : $('#csvRefreshFirst').checked ? '刷新并导出 CSV' : '导出 CSV';
+  const refresh = $('#csvRefreshFirst').checked;
+  // 按钮文案跟着勾选状态走，避免「写着刷新、其实直接导出」的误导；两个都勾时两个信息都要留在文案里
+  $('#csvExportConfirm').textContent = busy
+    ? (capture && refresh ? '正在刷新并截图导出…' : capture ? '正在截图并导出…' : refresh ? '正在刷新并导出…' : '正在导出…')
+    : capture && refresh ? '刷新并导出 Excel' : capture ? '导出 Excel' : refresh ? '刷新并导出' : '导出 CSV';
   $$('#csvExportMask input, #csvExportMask button').forEach(el => { if (el.id !== 'csvExportConfirm') el.disabled = busy; });
+  captureInput.disabled = busy || !canCapture;
   updateCsvScope();
 }
 /** 导出范围：勾选作品 / 当前表格；选中条数取自打开弹窗时的勾选快照 */
@@ -2063,9 +2461,9 @@ async function exportContents(preferSelected = false) {
     }
   } catch (e) {}
   csvExportState = { scope, ids, query: contentQueryParams(), returnFocus: document.activeElement, busy: false };
-  $('#csvRefreshFirst').checked = true;
+  $('#csvRefreshFirst').checked = false;
   $('#csvCaptureScreenshots').checked = false;
-  $('#csvExportStatus').textContent = '不同平台最多 3 个账号并行，同平台间隔至少 5 秒；最近 60 秒已成功采集的账号直接复用。遇到验证 / 限流暂停该平台至少 10 分钟；刷新失败时不会自动导出旧数据。';
+  $('#csvExportStatus').textContent = '默认导出表格里最近一次采集的数据；勾选「导出前刷新账号数据」才会回源重新采集。刷新时不同平台最多 3 个账号并行，同平台间隔至少 5 秒；刷新一律回源平台，不复用最近 60 秒的采集结果。遇到验证 / 限流暂停该平台至少 10 分钟；刷新失败时不会自动导出旧数据。';
   $('#csvExportFields').innerHTML = CONTENT_CSV_FIELDS.map(f => `<label class="csv-field-option"><input type="checkbox" value="${f.key}" ${keys.includes(f.key) ? 'checked' : ''}/><span>${f.label}</span></label>`).join('');
   updateCsvFields();
   $('#csvExportMask').classList.remove('hidden');
@@ -2080,6 +2478,10 @@ async function confirmCsvExport() {
   if (state.query !== contentQueryParams()) { $('#csvExportStatus').textContent = '筛选条件已变化，请关闭后重新选择导出。'; return; }
   const refresh = $('#csvRefreshFirst').checked;
   const capture = $('#csvCaptureScreenshots').checked;
+  if (capture && (state.scope !== 'selected' || !state.ids.size)) {
+    $('#csvExportStatus').textContent = '请先勾选作品，并选择「仅导出勾选的作品」后截图导出。';
+    return;
+  }
   state.busy = true;
   updateCsvFields();
   updateContentSelection();
@@ -2093,49 +2495,31 @@ async function confirmCsvExport() {
     const rows = csvExportRows(state);
     if (!rows.length) throw new Error(state.scope === 'selected' ? '勾选的作品已不在当前结果中，请重新勾选后导出。' : '刷新后没有可导出的作品。');
     if (state.scope === 'selected' && rows.length !== state.ids.size) throw new Error('部分勾选作品已不在当前结果中，请重新勾选后导出。');
+    // 后台补分享链接可能还在跑：最多等 3 秒，等不到就照常导出，但链接状态要写「获取中」而不是「平台暂未提供」
+    if (S.contentsLinksPending) {
+      $('#csvExportStatus').textContent = '正在补齐视频号分享链接…';
+      await Promise.race([S.contentsLinksPending, new Promise(r => setTimeout(r, 3000))]);
+    }
+    const linksPending = !!S.contentsLinksPending;
     const screenshotLimit = Math.min(500, Math.max(1, Number(S.meta.contentScreenshots?.maxRows) || 500));
     if (capture && rows.length > screenshotLimit) throw new Error(`含截图的 Excel 每次最多导出 ${screenshotLimit} 条作品，当前 ${rows.length} 条；请减少勾选作品后重试。`);
     let screenshotFailures = 0;
     let blob;
     if (capture) {
       state.capturing = true;
-      const screenshotResults = Object.create(null);
-      for (let i = 0; i < rows.length; i++) {
-        if (state.query !== contentQueryParams() || S.contentsQuery !== state.query) throw new Error('截图期间筛选范围发生变化，请重新选择导出。已完成的截图仍保留在对应作品行。');
-        const c = rows[i];
-        $('#csvExportStatus').textContent = `正在截图 ${i + 1}/${rows.length}：${c.title || '未命名作品'}${screenshotFailures ? ` · ${screenshotFailures} 条未完成` : ''}`;
-        const attemptedAt = new Date().toISOString();
-        try {
-          const r = await api('/api/contents/' + encodeURIComponent(c.id) + '/screenshot', { method: 'POST', body: '{}', signal: AbortSignal.timeout(135000) });
-          if (!r.screenshot || !contentScreenshotUrl(r.screenshot.url)) throw new Error('后台未返回有效的截图');
-          c.dataScreenshot = r.screenshot;
-          c.screenshotError = '';
-          c.screenshotAttemptedAt = r.screenshot.capturedAt || attemptedAt;
-          screenshotResults[c.id] = { ok: true };
-        } catch (e) {
-          c.screenshotError = e.name === 'TimeoutError' || e.name === 'AbortError' ? '截图请求超时，请稍后重试' : e.message;
-          c.screenshotAttemptedAt = attemptedAt;
-          screenshotResults[c.id] = { ok: false, error: c.screenshotError };
-          screenshotFailures++;
-        }
-        const current = S.contents.find(row => row.id === c.id);
-        if (current && current !== c) Object.assign(current, { dataScreenshot: c.dataScreenshot, screenshotError: c.screenshotError, screenshotAttemptedAt: c.screenshotAttemptedAt });
-        const cell = $$('[data-content-screenshot]', $('#contentTable')).find(el => el.dataset.contentScreenshot === c.id);
-        if (cell) cell.innerHTML = contentScreenshotCell(c);
-      }
-      if (state.query !== contentQueryParams() || S.contentsQuery !== state.query) throw new Error('截图期间筛选范围发生变化，请重新选择导出。已完成的截图仍保留在对应作品行。');
-      $('#csvExportStatus').textContent = `正在生成 Excel：${rows.length - screenshotFailures} 条截图成功${screenshotFailures ? `，${screenshotFailures} 条将在表格中注明原因` : ''}…`;
+      $('#csvExportStatus').textContent = `正在为勾选的 ${rows.length} 条作品截图并生成 Excel，请稍候；未完成的截图将在表格中注明原因。`;
       const response = await fetch('/api/contents/export-xlsx', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ids: rows.map(c => c.id), fieldKeys: keys, screenshotResults }),
-        signal: AbortSignal.timeout(135000),
+        body: JSON.stringify({ ids: rows.map(c => c.id), fieldKeys: keys }),
+        signal: AbortSignal.timeout(rows.length * 135000 + 15000),
       });
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
         throw new Error(result.error || result.reason || 'Excel 生成失败，请重试');
       }
       blob = await response.blob();
-    } else blob = new Blob([contentCsv(rows, keys)], { type: 'text/csv;charset=utf-8' });
+      screenshotFailures = Math.min(rows.length, Math.max(0, Number(response.headers.get('X-Content-Screenshot-Failed')) || 0));
+    } else blob = new Blob([contentCsv(rows, keys, linksPending)], { type: 'text/csv;charset=utf-8' });
     url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -2144,7 +2528,10 @@ async function confirmCsvExport() {
     try { localStorage.setItem(CSV_FIELDS_KEY, JSON.stringify(keys)); } catch (e) {}
     state.busy = false;
     closeCsvExport();
-    toast(`已导出 ${rows.length} 条作品、${keys.length} 个字段${capture ? `，截图 ${rows.length - screenshotFailures} 条${screenshotFailures ? `，${screenshotFailures} 条未完成（原因见表格）` : ''}` : ''}${refresh ? '（已刷新）' : ''}`, screenshotFailures ? 'warn' : 'ok');
+    if (capture) await loadContents();
+    // 3 秒没补完就照常导出，但要告诉用户还有多少条视频号分享链接在后台继续补
+    const stillPending = rows.filter(c => c.platform === 'channels' && !contentUrl(c.shareUrl)).length;
+    toast(`已导出 ${rows.length} 条作品、${keys.length} 个字段${capture ? `，截图 ${rows.length - screenshotFailures} 条${screenshotFailures ? `，${screenshotFailures} 条未完成（原因见表格）` : ''}` : ''}${refresh ? '（已刷新）' : ''}${stillPending ? `；另有 ${stillPending} 条视频号分享链接仍在后台补齐` : ''}`, screenshotFailures || stillPending ? 'warn' : 'ok');
   } catch (e) {
     state.busy = false;
     $('#csvExportStatus').textContent = e.message;
@@ -2189,24 +2576,13 @@ const DIST_MODES = {
   submit: '自动提交',
 };
 
-const MANUAL_PUBLISHING_NOTICE = '小红书已切换为人工发布：请在官方客户端或创作者中心手动上传、填写并发布；工作台仅保留本地素材整理与预览。';
-function platformRequiresManualPublishing(platformId) {
-  const platform = platformOf(platformId) || {};
-  // Keep the publishing guard in place while an older server is being restarted.
-  return platformId === 'xiaohongshu' || platform.publishingMode === 'manual';
-}
-function manualPublishingNotice(platformId) {
-  return (platformOf(platformId) || {}).publishingNotice || MANUAL_PUBLISHING_NOTICE;
-}
-function distManualPublishingAccounts() {
-  return activeAccounts().filter(a => S.distAccountIds.includes(a.id) && platformRequiresManualPublishing(a.platform));
-}
-
 const DIST_STATUS = {
   pending: ['待处理', 'pill-gray'],
   running: ['执行中', 'pill-run'],
   success: ['成功', 'pill-ok'],
   need_confirm: ['待确认', 'pill-warn'],
+  // 停在分步断点上等人确认：不是失败，也不是完成
+  paused: ['已暂停', 'pill-warn'],
   failed: ['失败', 'pill-bad'],
   skipped: ['已跳过', 'pill-gray'],
 };
@@ -2223,6 +2599,8 @@ const JOB_STATUS = {
   pending: ['排队中', 'pill-gray'],
   queued: ['排队中', 'pill-gray'],
   running: ['进行中', 'pill-run'],
+  // 有条目停在分步断点上：任务没结束，等人点「继续」
+  paused: ['已暂停', 'pill-warn'],
   finished: ['已完成', 'pill-ok'],
   done: ['已完成', 'pill-ok'],
   failed: ['失败', 'pill-bad'],
@@ -2236,6 +2614,15 @@ function jobStatusOf(s) {
   return JOB_STATUS[s] || [s || '未知', 'pill-gray'];
 }
 
+// 旧版本会在任务开始前把「正在核对已缓存的平台同步关系」预写进所有待处理条目，
+// 而现在发布链路根本不查询平台，排队中的账号会一直挂着一句并不存在的进度。
+// 渲染时把它归一成真实状态，旧数据和新任务都不会再误导。
+function displayItemMessage(item) {
+  const message = String(item?.message || '');
+  if (item?.status === 'pending' && message.includes('正在核对已缓存的平台同步关系')) return '排队中，等待前一个账号完成';
+  return message || '—';
+}
+
 function fmtSize(bytes) {
   const v = Number(bytes) || 0;
   if (!v) return '';
@@ -2247,8 +2634,87 @@ function activeAccounts() {
 }
 
 /* ---- 按当前内容类型筛账号：不能发的平台不进目标账号列表 ---- */
+/**
+ * 专有平台（platforms.js 里标了 proprietary 的，目前只有星车场）是否允许进分发列表。
+ * 两道闸都在服务端 /api/proprietary：全局开关 + 平台勾选；前端只做镜像，
+ * 真正的拦截在 /api/distribute/run（手改请求也绕不过去）。
+ */
+const DIST_PROP_TITLE = '关闭后，星车场这类专有平台账号会从目标账号列表整体隐藏；已建任务不受影响';
+function distProprietaryAllows(platformId) {
+  const platform = platformOf(platformId);
+  if (!platform || !platform.proprietary) return true;
+  const cfg = S.proprietary || {};
+  const row = (cfg.platforms || {})[platformId];
+  return !!(cfg.enabled && row && row.enabled);
+}
+
 function distPublishableAccounts() {
-  return activeAccounts().filter((a) => platformSupportsType(a.platform, S.distType));
+  return activeAccounts().filter((a) =>
+    platformSupportsType(a.platform, S.distType) && distProprietaryAllows(a.platform));
+}
+
+/** 加载专有平台配置并把分发页开关同步成服务端的真实状态 */
+async function loadProprietaryConfig() {
+  const box = $('#distProprietary');
+  try {
+    const r = await api('/api/proprietary');
+    const platforms = {};
+    for (const row of r.platforms || []) {
+      platforms[row.id] = { enabled: !!row.proprietaryEnabled, accountId: (row.account && row.account.id) || '', accountName: (row.account && row.account.name) || '' };
+    }
+    S.proprietary = { enabled: r.enabled !== false, platforms };
+    if (box) {
+      box.checked = !!S.proprietary.enabled;
+      box.disabled = false;
+      box.parentElement.title = DIST_PROP_TITLE;
+    }
+  } catch (error) {
+    // 读不到配置就**不能假装开关是开的**：宁可把开关标成不可用，也不要让用户以为
+    // 星车场已经参与分发（实际被服务端拦下）。保持 S.proprietary 上一次已知值，只禁用控件。
+    if (box) {
+      box.disabled = true;
+      box.parentElement.title = '专有平台配置读取失败，请刷新页面后重试';
+    }
+    console.warn('[proprietary] 配置读取失败：', error.message);
+  }
+  return S.proprietary;
+}
+
+/** 分发页顶部开关：写回服务端后重新筛账号，并把已被隐藏的账号从「已选」里清掉 */
+async function setProprietaryEnabled(next) {
+  const box = $('#distProprietary');
+  if (box) box.disabled = true;
+  try {
+    await api('/api/proprietary/settings', { method: 'POST', body: JSON.stringify({ enabled: !!next }) });
+    await loadProprietaryConfig();
+    const removed = pruneDistAccountsForProprietary();
+    renderDistAccounts();
+    syncDistGuard();
+    if (removed.length) {
+      toast(`已隐藏 ${removed.length} 个专有平台账号：${[...new Set(removed.map((a) => distAccountPlatformName(a)))].join('、')}`, 'warn', 4200);
+    } else {
+      toast(next ? '已开启：专有平台可参与分发' : '已关闭：专有平台已从目标账号隐藏', 'ok', 2600);
+    }
+  } catch (error) {
+    if (box) box.checked = !next;
+    toast('切换失败：' + error.message, 'err', 4000);
+  } finally {
+    if (box) box.disabled = false;
+  }
+}
+
+/** 切开关后把当前已选里、按新配置已不可见的账号剔除，返回被剔除的账号 */
+function pruneDistAccountsForProprietary() {
+  if (!S.accounts.length) return [];
+  const byId = new Map(activeAccounts().map((a) => [a.id, a]));
+  const removed = [];
+  S.distAccountIds = S.distAccountIds.filter((id) => {
+    const account = byId.get(id);
+    if (!account || distProprietaryAllows(account.platform)) return true;
+    removed.push(account);
+    return false;
+  });
+  return removed;
 }
 
 /** 被当前内容类型挡掉的平台名（用于提示"已隐藏哪些平台"） */
@@ -2257,6 +2723,8 @@ function distBlockedPlatforms() {
   const names = new Map();
   for (const a of activeAccounts()) {
     if (allowed.has(a.platform) || names.has(a.platform)) continue;
+    // 专有平台被隐藏是"开关没开"，不是"不支持该内容类型"，混在这里会给出错误指引
+    if (platformOf(a.platform).proprietary) continue;
     names.set(a.platform, distAccountPlatformName(a));
   }
   return [...names.values()];
@@ -2325,7 +2793,7 @@ function updateDistSyncPlan() {
   if (!manager || !$('#distSyncPlan')) return;
   if (!distSyncController) {
     distSyncController = manager.createController(paintDistSyncPlan);
-    distSyncPanel = PlatformSync.createPanel($('#distSyncPlan'), manager, distSyncController);
+    distSyncPanel = PlatformSync.createPanel($('#distSyncPlan'), manager, distSyncController, { gotoAccounts: () => setView('accounts') });
   }
   distSyncController.update(S.distAccountIds, S.distType);
   paintDistSyncPlan();
@@ -2479,7 +2947,7 @@ function renderDistAccounts() {
         return `<div class="dist-acc-row"><label class="dist-acc-item" title="${esc(identity + ' · ' + (a.group || UNGROUPED_NAME) + ' · ID: ' + a.id)}">
           <input type="checkbox" data-acc="${esc(a.id)}" aria-label="${esc(identity)}" />
           ${byName ? platIcon(platformOf(a.platform), 14) : ''}
-          <span class="dist-acc-copy"><span class="dist-acc-name">${esc((byName ? platform : name) + suffix)}</span><small>${esc(a.group || UNGROUPED_NAME)}${platformRequiresManualPublishing(a.platform) ? ' · 人工发布' : ''}${login && a.loginState !== 'logged_out' ? ' · ' + esc(login) : ''}</small></span>
+          <span class="dist-acc-copy"><span class="dist-acc-name">${esc((byName ? platform : name) + suffix)}</span><small>${esc(a.group || UNGROUPED_NAME)}${login && a.loginState !== 'logged_out' ? ' · ' + esc(login) : ''}</small></span>
           ${a.loginState === 'logged_out' ? '<span class="dist-acc-login-warn">未登录</span>' : ''}
         </label>${byName ? `<button type="button" class="dist-acc-preview" data-platform-window="${esc(a.platform)}" data-preview-account="${esc(a.id)}" title="预览：${esc(identity)}" aria-label="预览：${esc(identity)}">↗</button>` : ''}</div>`;
       }).join('')}</div>
@@ -3158,7 +3626,6 @@ function distGuardReasons(forPublishing = false) {
     if (distSyncController?.state.plan?.conflicts?.length) reasons.push('在平台调整冲突的同步路径后重新查询');
     const scheduleError = SchedulePicker.getError();
     if (scheduleError) reasons.push(scheduleError);
-    if (distManualPublishingAccounts().length) reasons.push('小红书需人工发布；请取消勾选小红书后分发其他平台，或点小红书「预览」复制文案、下载素材');
   }
   return reasons;
 }
@@ -3169,16 +3636,8 @@ function syncDistGuard() {
   const total = distPublishableAccounts().length;
   const jobRunning = isDistJobRunning();
   const btn = $('#btnDistRun');
-  const manualAccounts = distManualPublishingAccounts();
-  const manualNotice = $('#distManualPublishing');
-  if (manualNotice) {
-    manualNotice.hidden = !manualAccounts.length;
-    manualNotice.textContent = manualAccounts.length ? manualPublishingNotice(manualAccounts[0].platform) + ' 点击小红书「预览」可复制文案、下载素材；如需分发其他平台，请取消勾选小红书。' : '';
-  }
-  $$('#distModes input').forEach(input => { input.disabled = manualAccounts.length > 0; });
-  $('#distModes').classList.toggle('manual-publishing', manualAccounts.length > 0);
   btn.disabled = reasons.length > 0 || S.distBusy || jobRunning;
-  btn.textContent = S.distBusy ? '提交中…' : manualAccounts.length ? '小红书需人工发布' : '开始分发';
+  btn.textContent = S.distBusy ? '提交中…' : '开始分发';
   $('#distGuard').textContent = jobRunning
     ? '当前任务正在执行，结束后可再次分发'
     : reasons.length
@@ -3223,11 +3682,19 @@ function buildDistForm(withMode, accountIds = S.distAccountIds, mode = S.distMod
   fd.append('desc', article ? article.text : $('#distDesc').value);
   if (S.distType === 'article' && article) fd.append('articleBlocks', JSON.stringify(article.blocks));
   fd.append('topics', $('#distTopics').value.trim());
+  // 创作声明：留空就如实上报空值。服务端不会补默认值，发布链会把「未填」当阻断条件，
+  // 这样不会出现工具替用户勾「无需声明 / 原创」的虚假声明。
+  const declEl = $('#distDeclaration');
+  if (declEl) fd.append('declaration', declEl.value || '');
   fd.append('accountIds', JSON.stringify(accountIds));
   fd.append('overrides', JSON.stringify(S.distOverrides || {}));
   const when = $('#distSchedule').value;
   if (when) fd.append('scheduledAt', SchedulePicker.toISO(when));
   if (withMode) fd.append('mode', mode);
+  /* 断点只在"真的开始分发"这一个入口上报，且只对 fill/submit 有意义：
+   * 预览只会走到"探测表单"就返回，在那里停一下没有任何意义，反而会把一次巡检变成 paused。
+   * 默认空串 → 连这个字段都不出现，后端走的完全是改动前那条路径。 */
+  if (withMode && mode !== 'preview' && S.distBreakAt) fd.append('breakAt', S.distBreakAt);
   return fd;
 }
 
@@ -3327,9 +3794,8 @@ function renderDistPreview() {
       return `<div class="dist-card ${it.blocked ? 'blocked' : ''}">
         <div class="dist-card-head">
           ${platIcon(p, 12)}
-          <button type="button" class="btn btn-sm btn-ghost" data-platform-window="${esc(it.platform)}" data-preview-account="${esc(it.accountId)}">${esc(name)} · ${platformRequiresManualPublishing(it.platform) ? '人工发布预览' : '预览 / 发送'} ↗</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-platform-window="${esc(it.platform)}" data-preview-account="${esc(it.accountId)}">${esc(name)} · 预览 / 发送 ↗</button>
           <span class="dist-acc">${esc(it.accountName || '')}</span>
-          ${platformRequiresManualPublishing(it.platform) ? '<span class="pill pill-warn">人工发布</span>' : ''}
           ${it.blocked ? '<span class="pill pill-bad">该平台将跳过</span>' : ''}
           ${it.hasOverride ? '<span class="pill pill-warn">已微调</span>' : ''}
           <button class="btn btn-sm btn-ghost" data-ov-toggle="${esc(it.platform)}">微调</button>
@@ -3345,7 +3811,6 @@ function renderDistPreview() {
           </div>
         </div>
 
-        ${platformRequiresManualPublishing(it.platform) ? `<div class="manual-publishing-note">${esc(it.publishingNotice || manualPublishingNotice(it.platform))}</div>` : ''}
         ${syncCovered ? `<div class="platform-sync-card">由 ${esc(PlatformSync.accountLabel(distSyncManager?.getAccounts() || S.accounts, syncCovered.viaAccountId))} 平台同步，本次不直接发送；同步结果仍需核验。</div>` : ''}
         <div class="dist-line">
           <div class="dist-line-label">适配后标题
@@ -3464,6 +3929,12 @@ async function previewDistribute(silent) {
     }
     if (!current()) return;
     S.distPreview = r;
+    /* 阶段定义由服务端给出（lib/publish-stages.js 是唯一数据源），前端只负责渲染下拉，
+     * 不复制一份顺序 —— 两边错位就会出现"选了第 7 步、实际停在第 5 步"。 */
+    if (Array.isArray(r.stages) && r.stages.length) {
+      S.distStages = r.stages;
+      renderDistBreakStages();
+    }
     if (r.syncPlan) acceptDistSyncPlan(r.syncPlan, JSON.parse(body.accountIds || '[]'), body.contentType || S.distType);
     /* 服务端探针是权威口径：浏览器解不出元数据时（webm / HEVC / 加密 mp4）用它补全，
      * 否则面板会一直停在「待校验」，封面建议还会跟视频真实方向打架。 */
@@ -3550,7 +4021,9 @@ async function runDistribute() {
       await loadSchedulerBadge();
       return;
     }
-    toast(S.distType === 'video' ? '任务已创建，正在并行处理视频上传…' : '任务已创建，正在逐账号执行…', 'ok');
+    toast(S.distType === 'video'
+      ? '任务已创建，不同平台并行处理，同平台排队执行…'
+      : '任务已创建，不同平台并行发布，同平台依次执行…', 'ok');
     startDistPoll(r.jobId);
   } catch (e) {
     // 422 = 服务端规格校验拒收：把逐条错误摆到操作台上，而不是只弹一句 toast
@@ -3671,8 +4144,11 @@ function renderDistJob(job, prefix = 'dist') {
   }
 
   const js = jobStatusOf(job.status);
-  stateBox.className = 'pill ' + (job.syncChecking ? 'pill-run' : js[1]);
-  stateBox.textContent = job.syncChecking ? '正在查询同步关系' : js[0];
+  // 改造后发布不再查询平台，服务端也不会再写 syncChecking；但历史任务里可能残留
+  // true（进程中断时 finally 没跑到），只认"确实在跑"的任务，否则旧任务永远显示正在核对。
+  const syncChecking = job.syncChecking === true && job.status === 'running';
+  stateBox.className = 'pill ' + (syncChecking ? 'pill-run' : js[1]);
+  stateBox.textContent = syncChecking ? '正在核对同步关系' : js[0];
 
   const items = job.items || [];
   const c = job.counts || {};
@@ -3684,6 +4160,7 @@ function renderDistJob(job, prefix = 'dist') {
   const failed = hasItems ? countOf('failed') : c.failed || 0;
   const confirmN = hasItems ? countOf('need_confirm') : c.need_confirm || 0;
   const skippedN = hasItems ? countOf('skipped') : 0;
+  const pausedN = hasItems ? countOf('paused') : 0;
   const runningN = countOf('running') + countOf('pending');
   const autoN = hasItems ? autoPendingItems(job).filter(item => !item.syncFromAccountId).length : 0;
   const syncPendingN = items.filter(item => item.syncFromAccountId && item.status === 'need_confirm').length;
@@ -3699,22 +4176,23 @@ function renderDistJob(job, prefix = 'dist') {
     syncPendingN ? `<span class="pill pill-warn">等待平台同步核验 ${fmtNum(syncPendingN)}</span>` : '',
     autoN ? `<span class="pill pill-run" title="后台正在核对平台作品列表，命中后自动记为成功，无需手动点击">自动核验中 ${fmtNum(autoN)}</span>` : '',
     skippedN ? `<span class="pill pill-gray">跳过 ${fmtNum(skippedN)}</span>` : '',
+    pausedN ? `<span class="pill pill-warn" title="停在分步断点上等人确认：窗口已保留，点「继续」会跑完剩下的步骤">已暂停 ${fmtNum(pausedN)}</span>` : '',
     runningN ? `<span class="pill pill-run">进行中 ${fmtNum(runningN)}</span>` : '',
   ].join('');
 
   // 进度条：已处理 / 总数 + 当前正在跑的账号
-  const done = success + failed + confirmN + skippedN;
+  const done = success + failed + confirmN + skippedN + pausedN;
   const pct = total ? Math.round((done / total) * 100) : 0;
   const runningItems = items.filter((i) => i.status === 'running');
   $('#' + prefix + 'Progress').classList.remove('hidden');
   $('#' + prefix + 'ProgressFill').style.width = pct + '%';
   $('#' + prefix + 'ProgressText').textContent =
-    (job.syncChecking ? '正在查询同步关系，核对首发账号与平台同步目标后开始上传 · ' : '') + `${done}/${total} 已处理（${pct}%）` +
+    (syncChecking ? '正在核对同步关系，核对首发账号与平台同步目标后开始上传 · ' : '') + `${done}/${total} 已处理（${pct}%）` +
     (runningItems.length ? ` · ${runningItems.length > 1 ? '并行处理中 ' + runningItems.length + ' 个账号：' : '正在执行 '}${runningItems.map(i => i.accountName || i.accountId).join('、')}` : '') +
     (job.status === 'finished' ? ' · 任务结束' : '');
 
   if (!items.length) {
-    box.innerHTML = `<div class="empty"><b>${job.syncChecking ? '正在查询同步关系' : '任务已创建，等待执行'}</b>${job.error ? esc(job.error) : job.syncChecking ? '正在核对首发账号与平台同步目标，完成后开始处理素材。' : '每个账号的执行结果会逐个出现在这里'}</div>`;
+    box.innerHTML = `<div class="empty"><b>${syncChecking ? '正在核对同步关系' : '任务已创建，等待执行'}</b>${job.error ? esc(job.error) : syncChecking ? '正在核对首发账号与平台同步目标，完成后开始处理素材。' : '每个账号的执行结果会逐个出现在这里'}</div>`;
     return;
   }
 
@@ -3730,6 +4208,8 @@ function renderDistJob(job, prefix = 'dist') {
       const st = syncPending ? ['等待平台同步核验', 'pill-warn'] : distStatusOf(it.status);
       const steps = it.steps || [];
       const bad = it.status === 'failed';
+      const paused = it.status === 'paused';
+      const trace = Array.isArray(it.stageTrace) ? it.stageTrace : [];
       const syncCoveredItem = !!it.syncFromAccountId;
       const rowId = prefix + '-steps-' + i;
       const shot = shotUrl(it.screenshot);
@@ -3746,14 +4226,17 @@ function renderDistJob(job, prefix = 'dist') {
         <td><span class="pill ${st[1]}">${esc(st[0])}</span></td>
         <td>${ps ? `<span class="pill ${ps[1]}">${esc(ps[0])}</span>` : '<span class="muted-sm">—</span>'}</td>
         <td>
-          <div class="job-msg ${bad ? 'fail' : ''}">${esc(syncPending ? '等待平台同步核验；源账号：' + (S.accounts.find(account => account.id === it.syncFromAccountId)?.nickname || it.syncFromAccountId) : it.message || '—')}</div>
+          <div class="job-msg ${bad ? 'fail' : ''}">${esc(syncPending ? '等待平台同步核验；源账号：' + (S.accounts.find(account => account.id === it.syncFromAccountId)?.nickname || it.syncFromAccountId) : displayItemMessage(it))}</div>
           ${it.shareUrl ? `<a class="link-cell" href="${esc(it.shareUrl)}" target="_blank" rel="noopener">分享链接已保存 · 打开</a>`
             : it.shareLink ? `<div class="muted-sm">${it.shareLink.status === 'manual' ? '已停止自动获取分享链接，请在平台手动复制并保存' : it.shareLink.status === 'failed' ? '分享链接获取失败：' + esc(it.shareLink.error) : '正在后台自动获取分享链接' + (it.shareLink.error ? '：' + esc(it.shareLink.error) : '')}</div>` : ''}
+          ${trace.length
+            ? `<div class="stage-trace">${trace.map((t) => `<span class="pill ${t.ok ? 'pill-ok' : 'pill-bad'}" title="${esc(t.detail || '')}">${esc(stageLabelOf(t.id))}${t.ok ? ' ✓' : ' ✕'}</span>`).join('<span class="stage-sep">·</span>')}</div>`
+            : ''}
           ${autoOn ? `<div class="muted-sm auto-hint" title="${esc(ac.error || '后台正在核对平台作品列表，命中会自动记为成功')}">自动核验中${ac.attempts ? ' · 第 ' + fmtNum(ac.attempts) + ' 次' : ''}${ac.error ? '：' + esc(ac.error) : ''}</div>` : ''}
-          ${!syncCoveredItem && (bad || it.status === 'need_confirm')
-            ? `<div class="job-cell-actions">${bad
-              ? `<button class="btn btn-sm btn-ghost" data-retry="${esc(it.accountId)}">重试该账号</button>`
-              : ''}<button class="btn btn-sm ${bad || autoOn || autoDead ? 'btn-ghost' : 'btn-primary'}" data-confirm="${esc(it.accountId)}" title="${autoOn ? '自动核验会自动完成，通常无需点击；确认确实没发出去要急用时再点' : '在保留的平台窗口里已经手动传完视频 / 点完发布？点这里把状态收口为成功'}">${autoOn || autoDead ? '手动确认' : '确认已完成'}</button></div>`
+          ${!syncCoveredItem && (bad || paused || it.status === 'need_confirm')
+            ? `<div class="job-cell-actions">${bad || paused
+              ? `<button class="btn btn-sm btn-ghost" data-retry="${esc(it.accountId)}" title="${paused ? '重新派发这条，跑到结束（不会在同一个断点上再停一次）' : '重新派发这条账号'}">${paused ? '继续' : '重试该账号'}</button>`
+              : ''}<button class="btn btn-sm ${bad || paused || autoOn || autoDead ? 'btn-ghost' : 'btn-primary'}" data-confirm="${esc(it.accountId)}" title="${autoOn ? '自动核验会自动完成，通常无需点击；确认确实没发出去要急用时再点' : paused ? '在保留的窗口里已经点过发布了？点这里把状态收口为成功' : '在保留的平台窗口里已经手动传完视频 / 点完发布？点这里把状态收口为成功'}">${autoOn || autoDead ? '手动确认' : '确认已完成'}</button></div>`
             : ''}
         </td>
         <td>${steps.length
@@ -3966,11 +4449,55 @@ async function clearFinishedDistJobs() {
   }
 }
 
-async function loadDistributeView() {
+/**
+ * 清理「作废」任务（一条发布成功都没有的任务）及其独占素材。
+ * 服务端默认 dryRun:true —— 必须先拿计划给人看数量与释放空间，再显式传 dryRun:false 才真删；
+ * 有任务还在跑时服务端直接 409 BUSY，这里只提示、不重试（重试也是白等）。
+ */
+async function purgeVoidJobs(btn) {
+  if (!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在统计…';
   try {
-    const r = await api('/api/accounts');
-    S.accounts = (r.accounts || []).map(normalizeAccountIdentity);
-  } catch (e) {}
+    const plan = await api('/api/jobs/purge', { method: 'POST', body: JSON.stringify({ scope: 'void', dryRun: true }) });
+    if (!plan.jobs) {
+      toast('没有可清理的作废任务', 'warn');
+      return;
+    }
+    const sample = (plan.sample || []).slice(0, 5).join('、');
+    const extra = sample ? `\n\n例如：${sample}${(plan.sample || []).length > 5 ? ' 等' : ''}` : '';
+    if (!confirm(`将删除 ${plan.jobs} 个作废任务（无任何发布成功条目）及其独占素材，释放 ${plan.freedHuman}。执行中的任务会保留。${extra}`)) return;
+    btn.textContent = '正在清理…';
+    const r = await api('/api/jobs/purge', { method: 'POST', body: JSON.stringify({ scope: 'void', dryRun: false }) });
+    // 正在看详情的任务可能刚被删掉：先把详情区清回初始态，再刷新列表
+    if (S.distJobId && (r.jobIds || []).includes(S.distJobId)) clearDistJobView(S.distJobId);
+    await loadDistHistory();
+    toast(`已清理 ${r.jobs} 个作废任务、${r.files} 个独占素材文件，释放 ${r.freedHuman}`, 'ok');
+    const first = (r.errors || [])[0];
+    if (first) {
+      // errors 里既有 {path,error} 也有字符串：只挑一句给人看，明细留给服务端日志
+      const detail = typeof first === 'string' ? first : (first.error || first.path || '');
+      toast(`${r.errors.length} 项跳过或失败${detail ? '：' + String(detail).slice(0, 80) : ''}`, 'warn');
+    }
+  } catch (e) {
+    if (e.status === 409) toast('有任务正在执行，结束后再清理', 'warn', 6000);
+    else toast('清理失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function loadDistributeView() {
+  // 专有平台开关必须和账号列表一起回来：否则列表会先按旧状态渲染一遍再收敛，
+  // 用户会看到星车场"忽隐忽现"。两个请求互不依赖，并发即可。
+  await Promise.all([
+    loadProprietaryConfig(),
+    api('/api/accounts')
+      .then((r) => { S.accounts = (r.accounts || []).map(normalizeAccountIdentity); })
+      .catch(() => {}),
+  ]);
   renderDistAccounts();
   applyDistType(S.distType);
   renderCoverPanel(); // 两个封面槽 + 平台分发清单的初始态
@@ -3988,15 +4515,24 @@ let distImageFiles = [];
 let distImagePreviewUrls = [];
 let distArticleEditor = null;
 let distArticleImportBusy = false;
+let distArticleModeDraft = null;
 function ensureDistArticleEditor() {
   if (!distArticleEditor && window.ArticleImport) distArticleEditor = ArticleImport.createEditor({
-    textarea: $('#distDesc'), preview: $('#distArticlePreview'),
+    textarea: $('#distDesc'), preview: $('#distArticlePreview'), toolbar: $('#distArticleFormatTools'),
     getFiles: () => Array.from($('#distImages').files || []),
     setFiles: files => setInputFiles('#distImages', files),
     enabled: () => S.distType === 'article',
-    onChange: () => { syncDistGuard(); },
+    onChange: () => {
+      syncDistGuard();
+      try { $('#distArticleWordCount').textContent = distArticleEditor.snapshot().text.length + ' / 20000 字'; } catch (_) {}
+    },
   });
   return distArticleEditor;
+}
+function captureDistArticleSelection() {
+  if (S.distType === 'article') return ensureDistArticleEditor()?.captureSelection();
+  const field = $('#distDesc');
+  return { value: field.value, start: field.selectionStart, end: field.selectionEnd };
 }
 function articleImportNotice(message, error = false) {
   const element = $('#distArticleImportStatus');
@@ -4024,7 +4560,7 @@ async function importArticleWord(file) {
   if (!file || distArticleImportBusy) return;
   distArticleImportBusy = true; syncDistGuard();
   articleImportNotice('正在识别 Word 正文与图片…');
-  const field = $('#distDesc'), selection = { value: field.value, start: field.selectionStart, end: field.selectionEnd };
+  const selection = captureDistArticleSelection();
   try {
     const result = await ArticleImport.importWord(file);
     applyDistType('article');
@@ -4050,8 +4586,9 @@ function refreshDistImagesPreview() {
 /** 切换内容类型：视频 / 图文 / 文章 */
 function applyDistType(type, opts = {}) {
   const next = ['video', 'imageText', 'article'].includes(type) ? type : 'video';
+  const wasArticle = S.distType === 'article';
   if (S.distType === 'article' && next !== 'article' && distArticleEditor) {
-    try { $('#distDesc').value = distArticleEditor.snapshot().text; }
+    try { distArticleModeDraft = distArticleEditor.snapshot(); $('#distDesc').value = distArticleModeDraft.text; }
     catch (error) { toast(error.message, 'err'); return; }
   }
   S.distType = ['video', 'imageText', 'article'].includes(type) ? type : 'video';
@@ -4066,6 +4603,14 @@ function applyDistType(type, opts = {}) {
   if (cb) cb.classList.toggle('hidden', isImg || isArt);
   $('#distArticleTools')?.classList.toggle('hidden', !isImg && !isArt);
   $('#distArticlePreviewWrap')?.classList.toggle('hidden', !isArt);
+  $('#distDesc')?.classList.toggle('hidden', isArt);
+  $('#distDescLabel')?.setAttribute('for', isArt ? 'distArticlePreview' : 'distDesc');
+  if (isArt && !wasArticle) {
+    const files = Array.from($('#distImages').files || []);
+    const cached = distArticleModeDraft;
+    const same = cached && cached.text === $('#distDesc').value && cached.images.length === files.length && cached.images.every((file, i) => file === files[i]);
+    ensureDistArticleEditor()?.reset({ text: $('#distDesc').value, blocks: same ? cached.blocks : undefined, files });
+  }
   if (isImg || isArt) pauseDistVideoPreview();
   $$('#distTypes .mode-card').forEach((el) => {
     const input = el.querySelector('input');
@@ -4080,12 +4625,12 @@ function applyDistType(type, opts = {}) {
   const desc = $('#distDesc');
   if (label) label.textContent = isArt ? '文章正文' : '文案';
   const imageLabel = $('#distImagesLabel');
-  if (imageLabel) imageLabel.textContent = isArt ? '文章配图（按选择顺序插入正文末尾）' : '图片（至少 1 张，最多 20 张）';
+  if (imageLabel) imageLabel.textContent = isArt ? '文章配图（可在正文中调整位置）' : '图片（至少 1 张，最多 20 张）';
   const imageHint = $('#distImagesHint');
   if (imageHint) imageHint.textContent = isArt ? '配图可不选，最多 20 张；再次选择可追加，点击下方「移除」可删除单张。' : '按当前顺序上传，点击下方「移除」可删除单张。';
   if (hint) {
     hint.textContent = isArt
-      ? '可粘贴图文或拖入 Word；【图片 N】保留插图位置，可连同文字一起移动。删除图片请点击配图的「移除」。'
+      ? '在上方直接编辑图文，选中文字后设置加粗、下划线等格式；支持 Ctrl+V 和 Word 导入，配图保留在对应段落间。删除图片请点击配图的「移除」。'
       : '';
   }
   if (desc) {
@@ -4157,6 +4702,7 @@ function clearDistMedia() {
     try { el.value = ''; } catch (e) {}
   });
   distImageFiles = [];
+  distArticleModeDraft = null;
   distArticleEditor?.clear();
   refreshDistImagesPreview();
   $('#distVideoName').textContent = '';
@@ -4171,6 +4717,32 @@ function clearDistMedia() {
   S.mediaRejected = null;
   renderCoverPanel();
   renderMediaReport();
+}
+
+/**
+ * 「停在哪一步」下拉：选项来自服务端下发的 STAGE_DEFS。
+ * 第一项固定是"不自动停"（value=""）—— 默认选中它，此时 buildDistForm 不会带 breakAt，
+ * 后端走的就是改动前那条路径。
+ */
+function renderDistBreakStages() {
+  const sel = $('#distBreakAt');
+  if (!sel) return;
+  const defs = Array.isArray(S.distStages) ? S.distStages : [];
+  if (!defs.length) return; // 还没拿到阶段定义：保持只有"不自动停"这一项
+  const options = ['<option value="">不自动停（一直跑到结束）</option>']
+    .concat(defs.map((d, i) => `<option value="${esc(d.id)}">第 ${i + 1} 步 · ${esc(d.label)}（${esc(d.desc || '')}）</option>`));
+  sel.innerHTML = options.join('');
+  // 选中的阶段如果已经不在列表里（服务端改了阶段），退回默认值，避免传一个后端会忽略的脏值
+  sel.value = defs.some((d) => d.id === S.distBreakAt) ? S.distBreakAt : '';
+  S.distBreakAt = sel.value;
+  sel.title = '选中的环节执行完就停下等人确认：浏览器窗口会保留，页面停在那一步不再往下走';
+}
+
+/** 阶段 id → 中文名（服务端下发过 STAGE_DEFS 就用它，没下发就退回 id 本身） */
+function stageLabelOf(id) {
+  const defs = Array.isArray(S.distStages) ? S.distStages : [];
+  const hit = defs.find((d) => d.id === id);
+  return hit ? hit.label : String(id || '');
 }
 
 /** 执行模式：收件箱同步进来的一律先停在「填好待确认」，要不要自动提交由人自己改 */
@@ -4402,7 +4974,7 @@ async function toggleDistMaterialBox(open) {
 
 /** 填进去的那块闪一下，别让人找不着东西放哪了 */
 function flashDistField(sel) {
-  const el = $(sel);
+  const el = $(sel === '#distDesc' && S.distType === 'article' ? '#distArticlePreviewWrap' : sel);
   if (!el) return;
   el.classList.remove('is-material-filled');
   void el.offsetWidth;
@@ -4560,11 +5132,13 @@ async function markBasketSubmitted(r) {
   const row = distBasketItem();
   if (!row || !row.inboxId) return null;
   const jobId = (r && (r.jobId || (r.job && r.job.id))) || null;
+  const article = S.distType === 'article' && distArticleEditor ? distArticleEditor.snapshot() : null;
   const payload = {
     status: 'submitted',
     jobId,
     title: $('#distTitle').value.trim(),
-    desc: $('#distDesc').value,
+    desc: article ? article.text : $('#distDesc').value,
+    ...(article ? { articleBlocks: article.blocks } : {}),
     topics: $('#distTopics').value.trim(),
     accountIds: S.distAccountIds.slice(),
   };
@@ -4600,6 +5174,9 @@ window.DistPrefill = {
   stage: stageInboxItems,
   clear: clearDistBasket,
   count: () => (S.distBasket || []).length,
+  /* 已同步到分发页、还没提交的收件箱条目 id：收件箱清理冗余素材时必须保护它们，
+   * 否则把文件删了，篮子里的这条一点「开始分发」就会报素材不存在。 */
+  pendingIds: () => (S.distBasket || []).filter((row) => row && !row.submitted && row.inboxId).map((row) => row.inboxId),
 };
 
 /* ---- 拖拽上传 ---- */
@@ -4934,13 +5511,17 @@ const DRAFT_KEY = 'ah_dist_draft_v1';
 
 function saveDraft() {
   try {
+    const article = S.distType === 'article' && distArticleEditor ? distArticleEditor.snapshot() : null;
     localStorage.setItem(
       DRAFT_KEY,
       JSON.stringify({
         type: S.distType,
         title: $('#distTitle').value,
-        desc: S.distType === 'article' && distArticleEditor ? distArticleEditor.snapshot().text : $('#distDesc').value,
+        desc: article ? article.text : $('#distDesc').value,
+        articleBlocks: article ? article.blocks.filter(block => block.type === 'text') : undefined,
+        articleImageCount: article ? article.images.length : 0,
         topics: $('#distTopics').value,
+        declaration: ($('#distDeclaration') || {}).value || '',
         overrides: S.distOverrides || {},
         mode: S.distMode,
         scheduledAt: $('#distSchedule').value,
@@ -4959,11 +5540,13 @@ function restoreDraft() {
     if (d.title) $('#distTitle').value = d.title;
     if (d.desc) $('#distDesc').value = d.desc;
     if (d.topics) $('#distTopics').value = d.topics;
+    if (d.declaration && $('#distDeclaration')) $('#distDeclaration').value = d.declaration;
     if (d.overrides && typeof d.overrides === 'object') S.distOverrides = d.overrides;
     SchedulePicker.setValue(d.scheduledAt || '');
     applyDistType(d.type || 'video');
+    if (d.type === 'article' && Array.isArray(d.articleBlocks)) ensureDistArticleEditor()?.reset({ text: d.desc || '', blocks: d.articleBlocks, files: [] });
     syncDistGuard();
-    toast('已恢复上次未发布的内容草稿', 'ok');
+    toast('已恢复上次未发布的内容草稿' + (d.articleImageCount ? '，请重新选择本地配图' : ''), 'ok');
     return true;
   } catch (e) {
     return false;
@@ -5097,11 +5680,10 @@ function refreshDistribute() {
 async function loadSettings() {
   const m = S.meta;
   const iso = [
-    ['独立配置目录', '每个账号一个独立的 Chromium userDataDir，Cookie、localStorage、IndexedDB、Cache、ServiceWorker 全部物理分离，互不可见。'],
-    ['独立进程与端口', '每开一个账号就拉起一个独立浏览器进程，内存、GPU 缓存、会话互不共享；关掉即释放。'],
-    ['指纹一致化', '按种子生成 UA / UA-CH / 屏幕 / 核心数 / 内存 / WebGL / Canvas / Audio / 时区，并在文档创建前注入，避免"同一台电脑多个账号"的关联。'],
-    ['独立出口 IP', '可为每个账号单独配置 HTTP / SOCKS5 代理，登录、采集、发布都走同一条出口链路。'],
-    ['行为可复现', '指纹种子固定则环境固定，换机迁移时填同一个 seed 即可还原，不用重新培养账号。'],
+    ['独立账号环境', '本地模式使用账号专属目录。比特模式绑定账号专属的比特环境，Cookie 与本地存储由对应环境保存。'],
+    ['浏览器指纹', '本地模式按账号种子生成声明参数。比特模式使用比特浏览器管理的指纹配置。'],
+    ['固定代理校验', '比特模式启动前读取环境的实际代理配置，要求固定 HTTP、HTTPS 或 SOCKS5 代理，以及 WebRTC 替换或禁止。'],
+    ['真实出口验证', '比特模式启动时探测公网 IP，阻止与本机直连出口、其他已验证账号出口相同，或偏离首次绑定出口的环境。'],
   ];
   $('#isoList').innerHTML = iso
     .map(([t, d], i) => `<div class="iso-item"><div class="iso-idx">${i + 1}</div><div><b>${t}</b><p>${d}</p></div></div>`)
@@ -5115,6 +5697,7 @@ async function loadSettings() {
     <div class="kv"><span>采集适配器</span><b>${m.adapters.map((a) => esc(a.platform) + '(' + a.probes + ')').join(' · ')}</b></div>
     <div class="kv"><span>服务端口</span><b>127.0.0.1:5178</b></div>`;
   loadLogs();
+  loadBitbrowserSettings();
 }
 
 async function loadLogs() {
@@ -5136,14 +5719,184 @@ async function loadLogs() {
   } catch (e) {}
 }
 
+/* ================= 比特浏览器连接与环境绑定 ================= */
+async function loadBitbrowserSettings() {
+  const status = $('#bitbrowserSettingsStatus');
+  status.textContent = '正在读取连接配置…';
+  try {
+    const settings = await api('/api/bitbrowser/settings');
+    $('#bitbrowserApiUrl').value = settings.apiUrl || 'http://127.0.0.1:54345';
+    $('#bitbrowserToken').value = '';
+    $('#bitbrowserTokenState').textContent = settings.tokenConfigured ? '已保存 Token，留空即可保留' : '尚未保存 Token';
+    status.textContent = '';
+  } catch (e) {
+    status.textContent = e.message;
+    status.dataset.kind = 'error';
+  }
+}
+
+async function saveBitbrowserSettings() {
+  const button = $('#btnBitbrowserSave');
+  const status = $('#bitbrowserSettingsStatus');
+  if (button.disabled) return;
+  button.disabled = true;
+  status.dataset.kind = '';
+  status.textContent = '正在保存…';
+  try {
+    const body = { apiUrl: $('#bitbrowserApiUrl').value.trim() };
+    const token = $('#bitbrowserToken').value.trim();
+    if (token) body.token = token;
+    await api('/api/bitbrowser/settings', { method: 'POST', body: JSON.stringify(body) });
+    await loadBitbrowserSettings();
+    $('#bitbrowserConnection').className = 'pill pill-gray';
+    $('#bitbrowserConnection').textContent = '配置已保存 · 待检测';
+    status.textContent = '连接配置已保存，可检测连接后在账号详情绑定环境。';
+  } catch (e) {
+    status.textContent = '保存失败 · ' + e.message;
+    status.dataset.kind = 'error';
+  } finally { button.disabled = false; }
+}
+
+async function checkBitbrowserConnection() {
+  const button = $('#btnBitbrowserHealth');
+  const badge = $('#bitbrowserConnection');
+  const status = $('#bitbrowserSettingsStatus');
+  if (button.disabled) return;
+  button.disabled = true;
+  status.dataset.kind = '';
+  status.textContent = '正在检测已保存的 Local API 连接…';
+  try {
+    await api('/api/bitbrowser/health', { method: 'POST', body: '{}' });
+    badge.className = 'pill pill-ok';
+    badge.textContent = 'Local API 已连接';
+    status.textContent = '连接成功，请在账号详情选择并绑定比特环境。';
+  } catch (e) {
+    badge.className = 'pill pill-warn';
+    badge.textContent = '连接失败';
+    status.textContent = e.message;
+    status.dataset.kind = 'error';
+  } finally { button.disabled = false; }
+}
+
+function bitbrowserPicker(profileId = '', accountId = '') {
+  return `<div class="bitbrowser-picker" data-account-id="${esc(accountId)}">
+    <label class="field-label">比特环境 ID<input class="bb-profile-id" aria-label="比特环境 ID" value="${esc(profileId)}" placeholder="粘贴环境 ID，或从下方列表选择" autocomplete="off" /></label>
+    <div class="bitbrowser-actions"><input class="bb-query" aria-label="按名称搜索比特环境" placeholder="按环境名称搜索" /><button type="button" class="btn btn-sm btn-ghost" data-bb-action="load">读取环境</button></div>
+    <select class="bb-profiles" aria-label="选择比特环境"><option value="">读取后选择环境</option></select>
+    <div class="bitbrowser-pagination"><button type="button" class="btn btn-sm btn-ghost" data-bb-action="prev" disabled>上一页</button><span class="bb-page muted-sm">每页 100 个环境</span><button type="button" class="btn btn-sm btn-ghost" data-bb-action="next" disabled>下一页</button></div>
+    <p class="bitbrowser-status bb-status" role="status" aria-live="polite"></p>
+  </div>`;
+}
+
+const bitbrowserPickerRequests = new WeakMap();
+async function loadBitbrowserProfiles(picker, page = 0) {
+  const request = (bitbrowserPickerRequests.get(picker) || 0) + 1;
+  bitbrowserPickerRequests.set(picker, request);
+  const status = $('.bb-status', picker);
+  const current = () => picker.isConnected && bitbrowserPickerRequests.get(picker) === request;
+  const controls = $$('[data-bb-action], .bb-profiles', picker);
+  controls.forEach(control => { control.disabled = true; });
+  status.dataset.kind = '';
+  status.textContent = '正在读取比特环境…';
+  const name = $('.bb-query', picker).value.trim();
+  try {
+    const result = await api('/api/bitbrowser/profiles?' + new URLSearchParams({ page, pageSize: 100, name }));
+    if (!current()) return;
+    const profiles = result.list || [];
+    const selected = $('.bb-profile-id', picker).value.trim();
+    $('.bb-profiles', picker).innerHTML = '<option value="">选择环境后填入 ID</option>' + profiles.map(profile => {
+      const owner = S.accounts.find(account => account.id !== picker.dataset.accountId && account.browserBinding?.provider === 'bitbrowser' && account.browserBinding.profileId === profile.id);
+      const label = [profile.seq ? '#' + profile.seq : '', profile.name || profile.id, profile.proxyType || '代理未配置', owner ? '已绑定其他账号' : ''].filter(Boolean).join(' · ');
+      return `<option value="${esc(profile.id)}" ${owner ? 'disabled' : ''} ${profile.id === selected ? 'selected' : ''}>${esc(label)}</option>`;
+    }).join('');
+    picker.dataset.page = String(page);
+    const total = Number(result.total);
+    picker.dataset.hasNext = String(Number.isFinite(total) ? (page + 1) * 100 < total : profiles.length === 100);
+    $('.bb-page', picker).textContent = `第 ${page + 1} 页${Number.isFinite(total) ? ' · 共 ' + total + ' 个环境' : ''}`;
+    status.textContent = profiles.length ? '选择已配置独立代理的环境，绑定时将校验配置。' : '没有找到环境，可修改名称搜索或粘贴环境 ID。';
+  } catch (e) {
+    if (!current()) return;
+    status.dataset.kind = 'error';
+    status.textContent = e.message;
+  } finally {
+    if (current()) {
+      controls.forEach(control => { control.disabled = false; });
+      $('[data-bb-action="prev"]', picker).disabled = !Number(picker.dataset.page);
+      $('[data-bb-action="next"]', picker).disabled = picker.dataset.hasNext !== 'true';
+    }
+  }
+}
+
+function bitbrowserAccountPanel(account) {
+  const binding = account.browserBinding?.provider === 'bitbrowser' ? account.browserBinding : null;
+  const isolation = account.networkIsolation || {};
+  return `<div class="section-title">比特浏览器与 IP 隔离</div>
+    <div class="bitbrowser-account" data-account-id="${esc(account.id)}">
+      ${binding ? `<div class="kv"><span>绑定环境</span><b>${esc(binding.profileName || binding.profileId)}</b></div>
+        <div class="kv"><span>环境 ID</span><b>${esc(binding.profileId)}</b></div>
+        <div class="kv"><span>环境代理</span><b>${esc([binding.proxyType, binding.proxyHost, binding.proxyPort].filter(Boolean).join(' · '))}</b></div>
+        <div class="kv"><span>最近出口</span><b>${esc(isolation.ip || '等待验证')}${isolation.verifiedAt ? ' · ' + esc(fmtDate(isolation.verifiedAt, true)) : ''}</b></div>
+        ${isolation.status === 'failed' ? `<p class="bitbrowser-status" data-kind="error">${esc(isolation.error || '最近一次出口校验失败')}</p>` : ''}` : '<p class="muted-sm">当前使用本地浏览器，可绑定已配置固定独立代理的比特环境。</p>'}
+      <fieldset class="bitbrowser-binding-fields" ${account.running ? 'disabled' : ''}>
+        ${bitbrowserPicker(binding?.profileId || '', account.id)}
+        <div class="bitbrowser-actions"><button type="button" class="btn btn-sm btn-primary" data-bb-account="bind">${binding ? '更新环境绑定' : '绑定比特环境'}</button>${binding ? '<button type="button" class="btn btn-sm btn-ghost" data-bb-account="unbind">解除绑定</button>' : ''}</div>
+      </fieldset>
+      ${account.running ? '<p class="muted-sm">请先关闭该账号窗口，再修改环境绑定。</p>' : ''}
+      ${binding ? '<div class="bitbrowser-actions"><button type="button" class="btn btn-sm btn-soft" data-bb-account="check">检测真实出口 IP</button></div>' : ''}
+      <p class="bitbrowser-status bb-account-status" role="status" aria-live="polite"></p>
+      <p class="muted-sm">每个账号绑定一个环境。独立公网 IP 需由代理提供；启动时会校验实际出口，检测失败、重复或发生变化时会阻止启动。</p>
+      <button type="button" class="btn btn-sm btn-ghost" data-bb-settings>连接比特浏览器</button>
+    </div>`;
+}
+
+async function changeBitbrowserBinding(panel, action) {
+  if (panel.dataset.busy === 'true') return;
+  const accountId = panel.dataset.accountId;
+  const profileId = $('.bb-profile-id', panel).value.trim();
+  const status = $('.bb-account-status', panel);
+  if (action === 'bind' && !profileId) {
+    status.textContent = '请填写或选择一个比特环境 ID。';
+    status.dataset.kind = 'error';
+    return;
+  }
+  panel.dataset.busy = 'true';
+  $$('[data-bb-account]', panel).forEach(button => { button.disabled = true; });
+  status.dataset.kind = '';
+  status.textContent = action === 'check' ? '正在通过该环境检测真实公网出口…' : '正在保存环境绑定…';
+  try {
+    const result = await api('/api/accounts/' + encodeURIComponent(accountId) + '/bitbrowser' + (action === 'check' ? '/check' : ''), {
+      method: action === 'unbind' ? 'DELETE' : 'POST',
+      body: JSON.stringify(action === 'bind' ? { profileId } : {}),
+    });
+    toast(action === 'check' ? '真实出口已验证 · ' + (result.ip || result.networkIsolation?.ip || '') : action === 'unbind' ? '已解除比特环境绑定' : '已绑定比特环境，下次启动会验证真实出口', 'ok');
+    await refreshSilently();
+    if (S.drawerId === accountId) await openDrawer(accountId);
+  } catch (e) {
+    if (panel.isConnected) {
+      status.textContent = e.message;
+      status.dataset.kind = 'error';
+    }
+    await refreshSilently();
+  } finally {
+    panel.dataset.busy = 'false';
+    $$('[data-bb-account]', panel).forEach(button => { button.disabled = false; });
+  }
+}
+
 /* ================= 抽屉：账号详情 ================= */
 async function openDrawer(accId) {
   S.drawerId = accId;
+  // 抽屉是「先切 id 再取数据」：序号 + id 双校验，迟到的旧响应一律丢弃。
+  // 否则快速点 A→B 时 A 的响应会覆盖 B 的界面，而 #drawer 的委托读的是 S.drawerId(=B)：
+  // 界面显示 A 的昵称指纹，点「删除账号」删的却是 B。
+  const seq = ++S.drawerSeq;
+  const current = () => seq === S.drawerSeq && S.drawerId === accId;
   $('#drawerMask').classList.remove('hidden');
   $('#drawer').classList.remove('hidden');
   $('#drawerBody').innerHTML = '<div class="empty">加载中…</div>';
   try {
     const r = await api('/api/accounts/' + accId);
+    if (!current()) return;
     const a = normalizeAccountIdentity(r.account);
     const p = platformOf(a.platform);
     const fp = a.fingerprint;
@@ -5152,7 +5905,8 @@ async function openDrawer(accId) {
     const fpRows = [
       ['指纹种子', fp.seed],
       ['屏幕', fp.screen.label + ` / DPR ${fp.screen.dpr}`],
-      ['CPU / 内存', `${fp.hardwareConcurrency} 核 / ${fp.deviceMemory} GB`],
+      ['CPU', `${fp.hardwareConcurrency} 核`],
+      ['内存', fp.deviceMemory ? `声明 ${fp.deviceMemory} GB（遗留字段，已不再注入）` : '由浏览器自报（不注入）'],
       ['User-Agent', fp.ua],
       ['平台标识', fp.platform + ' · ' + fp.osLabel],
       ['语言', fp.languages.join(', ')],
@@ -5173,6 +5927,7 @@ async function openDrawer(accId) {
       homeInfo = (hr.rows || [])[0] || null;
     } catch (e) {}
     const homeManual = homeInfo && homeInfo.source === 'manual' ? homeInfo.url : (a.homePage || '');
+    if (!current()) return; // 取主页链接期间用户又点了别的账号：这份渲染作废
 
     $('#drawerBody').innerHTML = `
       <div class="section-title">登录身份</div>
@@ -5215,6 +5970,7 @@ async function openDrawer(accId) {
         ${((a.environment || {}).checks || []).map(c => `<p class="${c.level === 'warn' ? 'environment-warn' : ''}">${esc(c.text)}</p>`).join('')}
         <small>${esc((a.environment || {}).note || '本地检查不代表平台无法关联账号')}</small>
       </div>
+      ${bitbrowserAccountPanel(a)}
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${a.running
           ? '<button class="btn btn-sm btn-ghost" data-drawer="close">关闭浏览器</button>'
@@ -5226,9 +5982,11 @@ async function openDrawer(accId) {
       </div>
       <div id="probeResult" style="margin-top:12px"></div>
 
-      <div class="section-title">指纹配置（声明值）</div>
-      ${a.versionAligned ? `<p class="muted-sm">当前运行版本：${esc(a.effectiveFingerprint.uaFullVersion)}；已按本机浏览器内核匹配，种子保持不变。</p>` : '<p class="muted-sm">内核版本尚未确认；下次启动会读取本机浏览器版本，实际是否匹配以自检结果为准。</p>'}
-      <table class="fp-table">${fpRows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>
+      <div class="section-title">${a.browserBinding?.provider === 'bitbrowser' ? '比特环境指纹' : '指纹配置（声明值）'}</div>
+      ${a.browserBinding?.provider === 'bitbrowser'
+        ? '<p class="muted-sm">指纹配置由绑定的比特环境管理，可通过「指纹自检」读取正在运行的浏览器参数。</p>'
+        : `${a.versionAligned ? `<p class="muted-sm">当前运行版本：${esc(a.effectiveFingerprint.uaFullVersion)}；已按本机浏览器内核匹配，种子保持不变。</p>` : '<p class="muted-sm">内核版本尚未确认；下次启动会读取本机浏览器版本，实际是否匹配以自检结果为准。</p>'}
+          <table class="fp-table">${fpRows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}</table>`}
 
       <div class="section-title">近 14 天流量</div>
       <div class="chart" style="height:150px">${miniChart(metrics.slice(-14))}</div>
@@ -5247,6 +6005,7 @@ async function openDrawer(accId) {
         : '<div class="empty"><b>暂无内容</b>采集或载入示例数据后展示</div>'}
     `;
   } catch (e) {
+    if (!current()) return; // 失败也要校验：旧账号的错误不能顶掉当前账号的界面
     $('#drawerBody').innerHTML = `<div class="empty"><b>加载失败</b>${esc(e.message)}</div>`;
   }
 }
@@ -5343,14 +6102,15 @@ async function actCollect(accId) {
   if (!requireCurrentCollector(S.accounts.filter(a => a.id === accId))) return;
   toast('正在通过该账号的浏览器环境采集…');
   try {
-    const r = await api('/api/accounts/' + accId + '/collect', { method: 'POST', body: '{}' });
-    if (r.ok && r.empty) toast(r.message || '登录正常，该账号暂无已发布作品', 'ok');
-    else if (r.ok) toast(`采集成功：${r.items} 条（新增 ${r.added}，更新 ${r.updated}）`, 'ok');
-    else if (r.needLogin) toast(r.reason, 'warn');
-    else toast('采集失败：' + r.reason, 'err');
-    if (!r.ok && r.diagnostics) console.warn('采集诊断', r.diagnostics);
+    const r = await api('/api/accounts/' + accId + '/collect', { method: 'POST', body: JSON.stringify({ cache: false }) });
+    if (r.empty) toast(r.message || '登录正常，该账号暂无已发布作品', 'ok');
+    else toast(`采集成功：${r.items} 条（新增 ${r.added}，更新 ${r.updated}）`, 'ok');
   } catch (e) {
-    toast('采集失败：' + e.message, 'err');
+    // api() 在 ok:false 时直接抛错，所以「登录失效 / 采集失败」的原因只能从 err.payload 里读
+    const p = e.payload || {};
+    if (p.needLogin) toast(p.reason || '登录态已失效，请在账号里重新扫码登录', 'warn');
+    else toast('采集失败：' + (p.reason || e.message), 'err');
+    if (p.diagnostics) console.warn('采集诊断', p.diagnostics);
   }
   await refreshSilently();
   if (S.drawerId === accId) openDrawer(accId);
@@ -5579,6 +6339,10 @@ function openModal() {
   $('#fProxyServer').value = '';
   $('#fProxyUser').value = '';
   $('#fProxyPass').value = '';
+  $('#fBrowserProvider').value = 'local';
+  $('#newLocalBrowserFields').classList.remove('hidden');
+  $('#newBitbrowserFields').classList.add('hidden');
+  $('#newBitbrowserPicker').innerHTML = bitbrowserPicker();
   $('#platformPick').innerHTML = (S.meta ? S.meta.platforms : [])
     .map(
       (p) => `<div class="pp ${p.id === S.newPlatform ? 'active' : ''}" data-pp="${p.id}">
@@ -5598,6 +6362,13 @@ function closeModal() {
 async function submitNewAccount() {
   const submit = $('#modalSubmit');
   if (submit.disabled) return;
+  const usesBitbrowser = $('#fBrowserProvider').value === 'bitbrowser';
+  const profileId = $('#newBitbrowserPicker .bb-profile-id').value.trim();
+  if (usesBitbrowser && !profileId) {
+    toast('请选择比特环境或填写环境 ID', 'warn');
+    $('#newBitbrowserPicker .bb-profile-id').focus();
+    return;
+  }
   submit.disabled = true;
   const proxyServer = $('#fProxyServer').value.trim();
   const body = {
@@ -5606,9 +6377,10 @@ async function submitNewAccount() {
     nickname: platformOf(S.newPlatform).name || S.newPlatform,
     group: $('#fGroup').value.trim() || '默认分组',
     note: $('#fNote').value.trim(),
-    seed: $('#fSeed').value.trim(),
-    proxy: proxyServer ? { server: proxyServer, username: $('#fProxyUser').value.trim(), password: $('#fProxyPass').value } : null,
+    seed: usesBitbrowser ? '' : $('#fSeed').value.trim(),
+    proxy: !usesBitbrowser && proxyServer ? { server: proxyServer, username: $('#fProxyUser').value.trim(), password: $('#fProxyPass').value } : null,
   };
+  if (usesBitbrowser) body.browserBinding = { provider: 'bitbrowser', profileId };
   try {
     const result = await api('/api/accounts', { method: 'POST', body: JSON.stringify(body) });
     closeModal();
@@ -5684,13 +6456,163 @@ async function detectPlatform(text) {
   }
 }
 
+/* ================= 服务重启（左下角「⟳ 重启服务」） =================
+ * 为什么不在服务端直接跑 重启.bat：那个脚本靠 netstat 找 5178 的 PID 再 taskkill /T，
+ * 它由 node 拉起时自己也在同一棵进程树里，/T 会把脚本一起带走 —— 旧的杀掉、新的没人起。
+ * 所以服务端只 spawn 一个独立窗口的脚本去等端口释放，再 node server.js（见 lib/service-control.js）。
+ * 前端这里只做两件事：显示 PID（确认真的换了进程）+ 轮询等新进程接管。 */
+let restartBusy = false;
+
+/** 运行时长文案：遮罩里写秒，状态行里写「x 分钟」这种更好读的量级 */
+function fmtUptime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  if (s < 60) return s + ' 秒';
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时 ' + Math.floor((s % 3600) / 60) + ' 分钟';
+  return Math.floor(s / 86400) + ' 天 ' + Math.floor((s % 86400) / 3600) + ' 小时';
+}
+
+/**
+ * 轮询用的 fetch 选项：必须带超时。新进程还没监听时，有的内核会把连接吊到十几秒，
+ * 一轮就把等待预算吃光，60 秒里其实只问了几次。AbortSignal.timeout 老内核没有，
+ * 有才带，没有就退化成普通 fetch —— 绝不能因为缺这个 API 直接抛错。
+ */
+function pollFetchOptions() {
+  const opt = { cache: 'no-store' };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    try { opt.signal = AbortSignal.timeout(3000); } catch (_) {}
+  }
+  return opt;
+}
+
+/** 拉一次服务状态；旧服务没有这个接口（404 HTML）时静默降级，不弹 toast */
+async function pollServiceInfo() {
+  const line = $('#serviceLine');
+  try {
+    const res = await fetch('/api/system/info?ts=' + Date.now(), pollFetchOptions());
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json();
+    if (!json || json.ok === false || !json.pid) throw new Error('服务状态无效');
+    if (line) line.textContent = `PID ${json.pid} · 已运行 ${fmtUptime(json.uptimeSec)}`;
+    return json;
+  } catch (_) {
+    if (line) line.textContent = '服务状态未知';
+    return null;
+  }
+}
+
+/** 重启遮罩用 DOM 现造：index.html 的结构不因为这个功能变动 */
+function showRestartOverlay(port) {
+  let overlay = document.querySelector('.restart-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.className = 'restart-overlay';
+    const card = document.createElement('div');
+    card.className = 'restart-card';
+    const spinner = document.createElement('div');
+    spinner.className = 'restart-spinner';
+    const title = document.createElement('div');
+    title.className = 'restart-title';
+    const sub = document.createElement('div');
+    sub.className = 'restart-sub';
+    card.append(spinner, title, sub);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  }
+  overlay.querySelector('.restart-title').textContent = '正在重启服务…';
+  // 端口不能写死 5178：AH_PORT 起的实例端口是别的，写死等于把用户指向错的地址
+  overlay.querySelector('.restart-sub').textContent =
+    '已关闭账号浏览器，正在等待新进程接管 127.0.0.1:' + (Number(port) || 5178) +
+    '。新服务在后台运行，原来那个命令行窗口可以关掉。';
+  return overlay;
+}
+
+/** 60 秒都没等到新进程：把遮罩变成「怎么办」的提示，别让用户对着转圈干等 */
+function markRestartTimeout(overlay) {
+  if (!overlay) return;
+  const spinner = overlay.querySelector('.restart-spinner');
+  if (spinner) spinner.remove();
+  overlay.querySelector('.restart-title').textContent = '服务没有在 60 秒内回来';
+  // 不能让用户去双击 重启.bat：它固定找 5178，AH_PORT 起的实例上会起错端口
+  overlay.querySelector('.restart-sub').textContent = '请双击项目根目录的 启动.bat 重新启动服务，然后重新加载本页。';
+  if (overlay.querySelector('[data-restart-reload]')) return;
+  const btn = document.createElement('button');
+  btn.className = 'btn btn-primary btn-sm';
+  btn.dataset.restartReload = '1';
+  btn.textContent = '重新加载';
+  btn.addEventListener('click', () => location.reload());
+  overlay.querySelector('.restart-card').appendChild(btn);
+}
+
+async function restartService(btn) {
+  if (restartBusy) return;
+  // 闸门必须在第一个 await 之前落下：双击时第二次点击是在 confirm 弹窗之前进来的，
+  // 等 await 之后再置位等于没防住 —— 用户会收到两次「确认重启」并发出两个请求。
+  restartBusy = true;
+  const label = btn ? btn.textContent : '';
+  let overlay = null;
+  try {
+    // 先看一眼有没有任务在跑：confirm 里必须说清楚会打断什么，不能等用户事后发现
+    const before = await pollServiceInfo();
+    const runningJobs = before ? Number(before.runningJobs) || 0 : 0;
+    if (runningJobs > 0 && !confirm(`当前有 ${runningJobs} 个任务在跑，重启会中断，已打开的发布流程会失败。\n\n仍然重启服务？`)) return;
+    if (!confirm('重启会关闭所有账号浏览器、中断进行中的发布，并短暂断连约 10 秒。\n\n确认重启服务？')) return;
+
+    if (btn) { btn.disabled = true; btn.textContent = '重启中…'; }
+    const r = await api('/api/system/restart', { method: 'POST', body: JSON.stringify({ confirm: true }) });
+    const oldPid = r.pid || (before && before.pid) || null;
+    overlay = showRestartOverlay(Number(r.port) || (before && before.port) || 5178);
+    if (!oldPid) {
+      // 拿不到旧 PID 就没法判断「这是新进程」，退化成固定等待，绝不把老进程当成新进程
+      await new Promise((ok) => setTimeout(ok, 8000));
+      location.reload();
+      return;
+    }
+    let back = false;
+    // 50 × 1.2 秒 ≈ 60 秒，和超时文案里的「60 秒」对齐
+    for (let i = 0; i < 50; i++) {
+      await new Promise((ok) => setTimeout(ok, 1200));
+      try {
+        const res = await fetch('/api/system/info?ts=' + Date.now(), pollFetchOptions());
+        if (!res.ok) continue;
+        const json = await res.json();
+        if (json && json.ok !== false && json.pid && json.pid !== oldPid) { back = true; break; }
+      } catch (_) {
+        // 旧进程已关、新进程还没监听：这几轮就是网络错误，继续等
+      }
+    }
+    if (back) { location.reload(); return; }
+    markRestartTimeout(overlay);
+    toast('服务没有在 60 秒内回来，请双击项目根目录的 启动.bat 重新启动服务，然后重新加载本页', 'err', 12000);
+  } catch (e) {
+    toast('重启失败：' + e.message, 'err', 8000);
+  } finally {
+    // 取消 confirm / 失败 / 成功 reload 都会走到这里，统一复位才不会有「点一次就再也点不动」
+    restartBusy = false;
+    // 成功那条路会 location.reload()，走到这里的都是失败：按钮必须能再点
+    if (btn) { btn.disabled = false; btn.textContent = label || '⟳ 重启服务'; }
+  }
+}
+
+function bindRestartService() {
+  const btn = $('#btnRestartService');
+  if (!btn) return;
+  btn.addEventListener('click', () => { restartService(btn); });
+  pollServiceInfo();
+  setInterval(() => {
+    // 页面在后台时跳过这一轮：没人看的状态行不值得占连接，也免得和重启轮询抢带宽
+    if (document.hidden) return;
+    pollServiceInfo();
+  }, 60000);
+}
+
 /* ================= 事件绑定 ================= */
 function bind() {
   document.addEventListener('click', e => {
     const button = e.target.closest('[data-platform-window]');
     if (button) openPlatformWindow(button.dataset.platformWindow, button.dataset.previewAccount);
   });
-  $$('.nav-item').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+  $$('.nav-item').forEach((b) => b.addEventListener('click', () => { if (b.dataset.view) setView(b.dataset.view); }));
 
   // 素材箱 → 一键分发（跨页拖拽）：拖瓦片时侧栏「一键分发」亮起，松手即跳转并填入
   const navDistribute = $('.nav-item[data-view="distribute"]');
@@ -5783,30 +6705,19 @@ function bind() {
     }
     const sh = e.target.closest('[data-share]');
     if (sh) {
-      e.stopPropagation();
-      const old = sh.textContent;
-      sh.disabled = true;
-      sh.textContent = '获取中…';
-      try {
-        const r = await api('/api/contents/' + sh.dataset.share + '/share-link', { method: 'POST', body: '{}' });
-        if (r.ok) {
-          const ok = await copyText(r.shortUrl);
-          toast(ok ? '已复制分享链接：' + r.shortUrl : '已获取：' + r.shortUrl, 'ok');
-        } else {
-          toast(r.reason || '获取失败', 'warn');
-        }
-      } catch (err) {
-        toast('获取失败：' + err.message, 'err');
-      } finally {
-        sh.disabled = false;
-        sh.textContent = old;
-      }
+      e.stopPropagation(); // document 上挂着同一个委托：这里拦下，保证一次点击只发一次请求
+      await refreshShareLink(sh.dataset.share, sh, { reload: false });
     }
   });
 
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSubmit').addEventListener('click', submitNewAccount);
+  $('#fBrowserProvider').addEventListener('change', () => {
+    const usesBitbrowser = $('#fBrowserProvider').value === 'bitbrowser';
+    $('#newBitbrowserFields').classList.toggle('hidden', !usesBitbrowser);
+    $('#newLocalBrowserFields').classList.toggle('hidden', usesBitbrowser);
+  });
   $('#modalMask').addEventListener('click', (e) => {
     if (e.target.id === 'modalMask') closeModal();
   });
@@ -5925,6 +6836,9 @@ function bind() {
     if (e.target.closest('[data-watch-go]')) setView('accounts');
   });
 
+  // 平台同步关系：只有点这里才会查平台（发布链路不再查），一轮可能要几十分钟
+  $('#btnSyncRefresh')?.addEventListener('click', runSyncRefreshNow);
+
   // 勾选账号：导出主页链接/复制链接的输入来源
   $('#ipGroups').addEventListener('change', (e) => {
     const box = e.target.closest('[data-pick]');
@@ -5965,27 +6879,7 @@ function bind() {
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-share]');
     if (!btn) return;
-    const old = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '获取中…';
-    try {
-      const r = await api('/api/contents/' + btn.dataset.share + '/share-link', {
-        method: 'POST',
-        body: '{}',
-      });
-      if (r.ok) {
-        const copied = await copyText(r.shortUrl);
-        toast(copied ? '已复制分享链接：' + r.shortUrl : '已获取：' + r.shortUrl, 'ok');
-        await loadContents();
-      } else {
-        toast(r.reason || '获取失败', r.needLogin ? 'warn' : 'err');
-      }
-    } catch (err) {
-      toast('获取失败：' + err.message, 'err');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = old;
-    }
+    await refreshShareLink(btn.dataset.share, btn);
   });
 
   $('#csvExportFields').addEventListener('change', updateCsvFields);
@@ -6190,11 +7084,42 @@ function bind() {
   });
 
   $('#btnRefreshLogs').addEventListener('click', loadLogs);
+  $('#btnBitbrowserSave').addEventListener('click', saveBitbrowserSettings);
+  $('#btnBitbrowserHealth').addEventListener('click', checkBitbrowserConnection);
+  document.addEventListener('click', e => {
+    const profileButton = e.target.closest('[data-bb-action]');
+    if (profileButton && !profileButton.disabled) {
+      const picker = profileButton.closest('.bitbrowser-picker');
+      const action = profileButton.dataset.bbAction;
+      const page = Number(picker.dataset.page) || 0;
+      loadBitbrowserProfiles(picker, action === 'prev' ? Math.max(0, page - 1) : action === 'next' ? page + 1 : 0);
+      return;
+    }
+    const accountButton = e.target.closest('[data-bb-account]');
+    if (accountButton && !accountButton.disabled) {
+      changeBitbrowserBinding(accountButton.closest('.bitbrowser-account'), accountButton.dataset.bbAccount);
+      return;
+    }
+    if (e.target.closest('[data-bb-settings]')) {
+      closeDrawer();
+      setView('settings');
+    }
+  });
+  document.addEventListener('change', e => {
+    if (e.target.matches('.bb-profiles') && e.target.value) {
+      $('.bb-profile-id', e.target.closest('.bitbrowser-picker')).value = e.target.value;
+    }
+  });
 
   /* ---- 一键分发 ---- */
   $('#btnDistRefresh').addEventListener('click', refreshDistribute);
   $('#btnDistPreview').addEventListener('click', previewDistribute);
   $('#btnDistRun').addEventListener('click', runDistribute);
+  // 专有平台（星车场）总开关：写回服务端后重筛账号，已选里的专有账号会被自动清掉
+  const propSwitch = $('#distProprietary');
+  if (propSwitch) {
+    propSwitch.addEventListener('change', (e) => setProprietaryEnabled(e.currentTarget.checked));
+  }
 
   /* ---- 来自收件箱的待确认篮子：切条 / 清空 ---- */
   const basketBox = $('#distBasket');
@@ -6231,6 +7156,11 @@ function bind() {
     syncDistGuard();
   });
 
+  // 分步断点：默认空串 = 不自动停，行为与加这个下拉之前完全一致
+  $('#distBreakAt')?.addEventListener('change', (e) => {
+    S.distBreakAt = String(e.target.value || '');
+  });
+
   // 内容类型：视频 / 图文
   $('#distTypes').addEventListener('change', (e) => {
     if (e.target.name !== 'distType') return;
@@ -6246,19 +7176,24 @@ function bind() {
   $('#distImportWord')?.addEventListener('click', () => $('#distWordFile').click());
   $('#distWordFile')?.addEventListener('change', async event => { await importArticleWord(event.target.files[0]); event.target.value = ''; });
   $('#distPasteArticle')?.addEventListener('click', async () => {
-    const field = $('#distDesc'), selection = { value: field.value, start: field.selectionStart, end: field.selectionEnd };
+    const selection = captureDistArticleSelection();
     try { await insertArticleImport(await ArticleImport.readClipboard(), selection); }
-    catch (error) { articleImportNotice(error.message + ' 可在正文框内按 Ctrl+V 重试。', true); field.focus(); }
+    catch (error) { articleImportNotice(error.message + ' 可在正文框内按 Ctrl+V 重试。', true); (S.distType === 'article' ? $('#distArticlePreview') : $('#distDesc')).focus(); }
   });
-  $('#distDesc').addEventListener('paste', event => {
+  const pasteArticle = event => {
     if (!['article', 'imageText'].includes(S.distType) || !event.clipboardData) return;
     const data = event.clipboardData, html = data.getData('text/html'), text = data.getData('text/plain'), rtf = data.getData('text/rtf'), files = Array.from(data.files || []);
-    if (!html && !files.some(file => /^image\//.test(file.type)) && !/\\pict\b/.test(rtf || '')) return;
+    if (S.distType !== 'article' && !html && !files.some(file => /^image\//.test(file.type)) && !/\\pict\b/.test(rtf || '')) return;
     event.preventDefault();
-    const field = $('#distDesc'), selection = { value: field.value, start: field.selectionStart, end: field.selectionEnd };
+    const selection = captureDistArticleSelection();
+    if (distArticleImportBusy) return;
+    distArticleImportBusy = true; syncDistGuard();
     ArticleImport.fromClipboard({ files, getData: type => type === 'text/html' ? html : type === 'text/plain' ? text : type === 'text/rtf' ? rtf : '' })
-      .then(result => insertArticleImport(result, selection)).catch(error => articleImportNotice(error.message, true));
-  });
+      .then(result => insertArticleImport(result, selection)).catch(error => articleImportNotice(error.message, true))
+      .finally(() => { distArticleImportBusy = false; syncDistGuard(); });
+  };
+  $('#distDesc').addEventListener('paste', pasteArticle);
+  $('#distArticlePreview').addEventListener('paste', pasteArticle);
 
   // 内容变化 → 存草稿 + 自动重新适配（不用每次手点预览）
   ['#distTitle', '#distDesc', '#distTopics'].forEach((sel) => {
@@ -6490,6 +7425,8 @@ function bind() {
   });
   $('#btnDistHistory').addEventListener('click', loadDistHistory);
   $('#btnDistHistoryClear').addEventListener('click', clearFinishedDistJobs);
+  const purgeVoidBtn = $('#btnDistPurgeVoid');
+  purgeVoidBtn.addEventListener('click', () => purgeVoidJobs(purgeVoidBtn));
 
   $('#btnPurgeDemo').addEventListener('click', async () => {
     if (!confirm('将删除所有「示例数据」账号及其浏览器目录，真实账号保留。\n\n确认继续？')) return;
@@ -6516,6 +7453,8 @@ function bind() {
       toast(e.message, 'err');
     }
   });
+
+  bindRestartService();
 
   window.addEventListener('resize', () => {
     if (S.view === 'overview' && S.analytics) renderTrend(S.analytics.series);
@@ -6557,6 +7496,7 @@ function bind() {
       try {
         if (S.view === 'accounts' || S.view === 'overview' || Object.keys(S.identitySyncTasks).length) await refreshSilently();
         await syncPendingIdentities();
+        if (S.view === 'content') await refreshRecordedContents();
       } finally { S.identityPollBusy = false; }
     }, 6000);
   } catch (e) {

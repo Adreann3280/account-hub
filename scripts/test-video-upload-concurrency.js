@@ -114,6 +114,8 @@ function progressTest() {
   };
   const sandbox = { $, jobStatusOf: () => ['执行中', ''], distStatusOf: () => ['执行中', ''],
     fmtNum: String, fmtDate: String, DIST_MODES: {}, PLATFORM_STATUS: {}, autoPendingItems: () => [],
+    // renderDistJob 现在会经过 displayItemMessage 展示说明列；这里给同语义的桩
+    displayItemMessage: item => String((item && item.message) || '—'),
     platformOf: () => ({ name: 'Fixture' }), platIcon: () => '', shotUrl: () => '', esc: String };
   vm.runInNewContext(raw.slice(start, end), sandbox);
   sandbox.renderDistJob({ status: 'running', items: [

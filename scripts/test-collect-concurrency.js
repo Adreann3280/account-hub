@@ -18,7 +18,7 @@ async function queueTest() {
     assert.ok(!platforms.has(a.platform), 'one operation per platform');
     platforms.add(a.platform); peak = Math.max(peak, ++running); started.push(a.id);
     const gate = deferred(); gates.set(a.id, gate); await gate.promise;
-    running--; platforms.delete(a.platform); return { ok: true, added: 1 };
+    running--; platforms.delete(a.platform); return { ok: true, added: 1, removed: 2 };
   }, { platformGapMs: 5, queueTimeoutMs: 1000 });
   const a = enqueue(account('a', 'same'));
   assert.strictEqual(enqueue(account('a', 'same')), a, 'duplicate clicks share the same operation');
@@ -30,7 +30,9 @@ async function queueTest() {
   await new Promise(r => setTimeout(r, 15)); assert.ok(started.includes('b'));
   gates.get('b').resolve(); gates.get('d').resolve(); gates.get('e').resolve();
   await Promise.all([b, c, d, e]);
-  assert.equal((await enqueue(account('a', 'same'))).cached, true);
+  const cached = await enqueue(account('a', 'same'));
+  assert.equal(cached.cached, true);
+  assert.equal(cached.removed, 0, 'a cached result must not count previous deletions again');
   assert.equal(started.filter(id => id === 'a').length, 1);
 
   let calls = 0;

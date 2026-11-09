@@ -26,20 +26,22 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/scheduler.js'), 
   const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf("app.post('/api/distribute/run'");
   const end = source.indexOf('\n}));', start) + 6;
-  const policyStart = source.indexOf('function manualPublishingTargets(');
-  const policySource = source.slice(policyStart, source.indexOf('/* ---------------- 元信息', policyStart));
   let handler; const created = [], queued = [];
   const context = { app: { post: (_, middleware, fn) => { handler = fn; } }, uploadFields() {}, wrap: fn => fn,
     parseAccountIds: raw => JSON.parse(raw), parseOverrides: () => ({}), parseTopicsInput: () => [],
+    // server.js 只截取路由片段，模块级小工具要手动注入
+    normalizeDeclaration: (raw) => (raw == null ? '' : String(raw).trim()),
     platformSync: { checking: () => false, plan: () => ({ covered: [], conflicts: [] }), assertPlan() {} },
     pickFile: () => null, pickFiles: () => [], fileInfo: () => null,
     getPlatform: () => ({ id: 'toutiao', name: '今日头条' }), accountDisplayName: () => '模拟账号',
     CONTENT_TYPE_LABELS: { article: '文章' }, supportsContentType: () => true,
     requestArticleBlocks: () => null,
+    // 分步断点：路由里用 publishStages.normalizeBreakAt 做白名单校验，注入真实现（纯逻辑）
+    publishStages: require('../lib/publish-stages'),
     store: { getAccount: () => ({ platform: 'toutiao' }), createJob: data => { const job = { ...data, id: 'fixture-' + created.length }; created.push(job); return job; } },
     require: id => { if (id === './lib/schedule-time') return { parseScheduledAt }; return { runArticleJob() {} }; },
     runJob() {}, setImmediate: fn => queued.push(fn), console };
-  vm.runInNewContext(policySource + source.slice(start, end), context);
+  vm.runInNewContext(source.slice(start, end), context);
   async function request(scheduledAt) {
     const response = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
     await handler({ body: { accountIds: '["fixture"]', contentType: 'article', title: '测试标题', desc: '测试正文', scheduledAt } }, response);

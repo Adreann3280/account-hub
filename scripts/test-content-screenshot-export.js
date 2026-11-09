@@ -115,6 +115,13 @@ try {
   assert.throws(() => createContentWorkbook([base], []), /至少选择/);
   assert.throws(() => createContentWorkbook([base], 'title'), /字段无效/);
 
+  const uploaded = unzip(createContentWorkbook([{ ...base, id: 'uploaded', source: 'distribution',
+    publicationStatus: 'uploaded', publishedAt: null, collectedAt: null, extId: '', stats: {},
+  }], ['publishedAt', 'views', 'source', 'collectedAt', 'extId'], { screenshotDir: root }));
+  const uploadedSheet = uploaded.get('xl/worksheets/sheet1.xml').toString();
+  assert.match(uploadedSheet, /分发自动记录（已上传待发布）/);
+  assert.ok(!uploadedSheet.includes('<v>0</v>'), 'unmeasured upload metrics must remain blank');
+
   const output = process.env.AH_TEST_WORKBOOK;
   if (output) { fs.mkdirSync(path.dirname(path.resolve(output)), { recursive: true }); fs.writeFileSync(output, buffer); }
   console.log('PASS: XLSX ZIP checksums/relationships, Chinese values and long IDs, safe inline text, numeric metrics, row-specific embedded PNGs and scaling, fresh/failed/missing statuses, field selection, path rejection, empty reports and row limits. No live data accessed.');

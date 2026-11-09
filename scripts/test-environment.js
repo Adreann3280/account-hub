@@ -77,6 +77,7 @@ async function launchTests() {
   const dependencies = { fs: fakeFs, path, os: require('node:os'), './store': { PROFILES_DIR: base },
     './fingerprint': { buildUAData, alignFingerprint, readBrowserVersion: async () => '154.0.8123.4' },
     './inject': { buildInjection: () => '' }, './environment': { profilePath }, './platforms': {}, './authlike': {},
+    './human-pacing': require('../lib/human-pacing'),
     'playwright-core': { chromium: { async launchPersistentContext(dir, options) {
       launches++; assert.equal(dir, profilePath(base, 'acc_test'));
       assert.match(options.userAgent, /Chrome\/154\./);
@@ -109,11 +110,11 @@ function routeTests() {
   let running = false, opening = false, updates = 0;
   const routes = {};
   const sandbox = { app: { post: (url, fn) => { routes.post = fn; }, patch: (url, fn) => { routes.patch = fn; } },
-    getPlatform: () => ({}), buildFingerprint, require, Object,
+    getPlatform: () => ({}), buildFingerprint, require, Object, wrap: fn => fn,
     browser: { isRunning: () => running, isOpening: () => opening },
     store: { getAccount: () => accounts[0], listAccounts: () => accounts, updateAccount: (_, patch) => { updates++; return patch; } },
     decorate: x => x };
-  vm.runInNewContext(source.slice(source.indexOf("app.post('/api/accounts',"), source.indexOf("app.delete('/api/accounts/:id',")), sandbox);
+  vm.runInNewContext(source.slice(source.indexOf("app.post('/api/accounts',"), source.indexOf('/* ---------------- 专有平台')), sandbox);
   function invoke(route, body) {
     const res = { code: 200, status(n) { this.code = n; return this; }, json(value) { this.value = value; return this; } };
     routes[route]({ params: { id: 'a' }, body }, res); return res;

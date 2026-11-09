@@ -28,6 +28,8 @@
 
   async function api(url, opts) {
     const r = await fetch(url, opts);
+    // 服务端「数据没落盘」只放在响应头里：这里转发一次，别让编辑保存静默丢告警
+    if (window.notifyStorageWarning) window.notifyStorageWarning(r);
     const data = await r.json().catch(() => ({}));
     if (!r.ok || data.ok === false) throw new Error(data.error || '请求失败（' + r.status + '）');
     return data;
@@ -49,7 +51,14 @@
     el.classList.toggle('hidden', n === 0);
   }
 
+  // 兜底表：服务端 /api/meta 的平台名才是权威来源，这里只用于 meta 还没拿到/没有这个平台的时候
   const PLATFORM_TEXT = { sohu: '搜狐号', yiche: '易车', channels: '微信视频号', douyin: '抖音', dongchedi: '懂车帝', toutiao: '今日头条', xiaohongshu: '小红书', kuaishou: '快手', bilibili: '哔哩哔哩', weibo: '微博', zhihu: '知乎', baijiahao: '百家号', wechat: '微信公众号', autohome: '汽车之家' };
+
+  /** 平台中文名：先查 S.meta.platforms（app.js 通过 window.platformNameOf 暴露），查不到再回落兜底表 */
+  function platformText(pid) {
+    const fromMeta = window.platformNameOf ? window.platformNameOf(pid) : '';
+    return fromMeta || PLATFORM_TEXT[pid] || pid;
+  }
 
   function accountChoices(item, locked) {
     if (!S.accounts.length) return '<p class="inbox-helper">还没有账号，请先到「账号管理」添加。</p>';
@@ -69,7 +78,7 @@
       const platforms = [...new Set(group.accounts.map(a => a.platform))];
       const members = enabled ? platforms.map(pid => {
         const accounts = group.accounts.filter(a => a.platform === pid);
-        const platform = accounts[0].platformName || PLATFORM_TEXT[pid] || pid;
+        const platform = accounts[0].platformName || platformText(pid);
         const choice = a => `<label class="inbox-account"><input type="checkbox" data-acc="${esc(a.id)}" aria-label="${esc(group.name + ' · ' + platform + (accounts.length > 1 ? ' · ' + String(a.id).slice(-4) : ''))}" ${(item.accountIds || []).includes(a.id) ? 'checked' : ''} ${locked ? 'disabled' : ''}><span><b>${esc(platform)}${accounts.length > 1 ? ' · ' + esc(String(a.id).slice(-4)) : ''}</b></span></label>`;
         if (accounts.length === 1) return choice(accounts[0]);
         return `<section class="inbox-platform-group" data-inbox-platform="${esc(pid)}"><label class="inbox-platform-select"><input type="checkbox" data-select-platform aria-label="选择平台：${esc(group.name + ' · ' + platform)}" ${locked ? 'disabled' : ''}><b>${esc(platform)}</b><small>${accounts.length} 个账号</small></label><div class="inbox-platform-accounts">${accounts.map(choice).join('')}</div></section>`;
@@ -308,7 +317,7 @@
     };
     if (item.contentType === 'article' && window.ArticleImport && Array.isArray(item.articleBlocks)) {
       try {
-        const parsed = ArticleImport.blocksFromText(draft.desc, (item.images || []).length);
+        const parsed = ArticleImport.blocksFromText(draft.desc, (item.images || []).length, item.articleBlocks);
         draft.desc = parsed.text; draft.articleBlocks = parsed.blocks;
       } catch (error) {
         if (!allowInvalid) throw error;
@@ -494,6 +503,109 @@
     }
   }
 
+  /* ---------------- 清理冗余素材 ---------------- */
+
+  /** 安全取 toast：app.js 的 toast 是全局函数，拿不到就退回收件箱提示行 */
+  function notify(msg, type) {
+    if (typeof window.toast === 'function') window.toast(msg, type);
+    else {
+      const hint = $('#inboxHint');
+      if (hint) hint.textContent = msg;
+    }
+  }
+
+  /**
+   * 已同步到分发页、还没提交的素材 id。
+   * app.js 只把 S.distBasket 的 count/stage/clear 暴露成 window.DistPrefill，
+   * 没有暴露篮子明细 —— 拿得到就用，拿不到返回 null（调用方降级成空数组 + 一句提醒）。
+   */
+  function prefillPendingIds() {
+    const prefill = window.DistPrefill;
+    if (!prefill || typeof prefill.pendingIds !== 'function') return null;
+    try {
+      const rows = prefill.pendingIds();
+      if (!Array.isArray(rows)) return null;
+      return rows.map(String).filter(Boolean);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 清理接口要能区分 409 BUSY：api() 会把 code 丢掉，这里单独取一次 */
+  async function purgeRequest(body) {
+    const r = await fetch('/api/inbox/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (window.notifyStorageWarning) window.notifyStorageWarning(r);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || data.ok === false) {
+      const err = new Error(data.error || '请求失败（' + r.status + '）');
+      err.status = r.status;
+      err.code = data.code || '';
+      throw err;
+    }
+    return data;
+  }
+
+  /**
+   * 「清理冗余素材」：先 dry-run 报数量，用户确认后才真删。
+   * 真删范围 = 已提交/已丢弃 + 过期待确认 + 重复条目，以及只被它们引用的素材文件；
+   * 还被任务/内容/其它条目引用的文件一律保留。
+   */
+  async function purgeRedundant(btn) {
+    if (S.busy) return;
+    const label = (btn && btn.textContent) || '清理冗余素材';
+    const pendingIds = prefillPendingIds();
+    const protectIds = pendingIds || [];
+    S.busy = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在统计…';
+    }
+    try {
+      const plan = await purgeRequest({ dryRun: true, protectIds });
+      if (!plan.items && !plan.files) {
+        notify('没有可清理的冗余素材', 'ok');
+        return;
+      }
+      if (!pendingIds) {
+        // 拿不到分发页篮子明细：只能提醒，不能保证不误伤
+        notify('已同步到分发页但未提交的素材可能被清理，建议先处理', 'warn');
+      }
+      const r = plan.byReason || {};
+      const tail = pendingIds
+        ? '已同步到分发页但未提交的内容会保留。'
+        : '已同步到分发页但未提交的素材可能被清理，建议先处理。';
+      const ok = window.confirm(
+        `将清理 ${plan.items || 0} 条收件箱条目（已提交/已丢弃 ${r.used || 0} · 过期 ${r.stale || 0} · 重复 ${r.duplicate || 0}）` +
+        `并删除 ${plan.files || 0} 个独占素材文件，释放 ${plan.freedHuman || '0 B'}。${tail}`
+      );
+      if (!ok) return;
+      const done = await purgeRequest({ dryRun: false, protectIds });
+      notify(`已清理 ${done.items || 0} 条收件箱条目 / ${done.files || 0} 个素材文件，释放 ${done.freedHuman || '0 B'}`,
+        done.errors && done.errors.length ? 'warn' : 'ok');
+      await load();
+      // 刷新后已经不存在（或已删除）的条目不该留在勾选集里
+      const alive = new Set(S.items.map((item) => item.id));
+      for (const id of S.picked) if (!alive.has(id)) S.picked.delete(id);
+      render();
+    } catch (e) {
+      if (e.code === 'BUSY' || e.status === 409) {
+        notify('有任务正在执行，结束后再清理', 'warn'); // 不重试：清理会摘掉引擎正在回写的记录
+      } else {
+        notify('清理未完成：' + e.message, 'warn');
+      }
+    } finally {
+      S.busy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
+  }
+
   function boot() {
     const list = $('#inboxList');
     if (list) {
@@ -545,6 +657,8 @@
     if (sel) sel.addEventListener('change', load);
     const btn = $('#btnInboxRefresh');
     if (btn) btn.addEventListener('click', refresh);
+    const purgeBtn = $('#btnInboxPurge');
+    if (purgeBtn) purgeBtn.addEventListener('click', () => purgeRedundant(purgeBtn));
     // 停在收件箱页时轻量轮询：手动上传的新条目能自己冒出来
     setInterval(() => {
       if (document.visibilityState !== 'visible') return;

@@ -83,12 +83,12 @@ async function requestForm(request) {
     await page.click('[data-view="distribute"]');
     await page.check('input[name="distType"][value="article"]');
     await page.check('[data-acc="article-fixture"]');
-    await page.fill('#distTitle', '文章标题'); await page.fill('#distDesc', '正文第一段。\n正文第二段。');
+    await page.fill('#distTitle', '文章标题'); await page.fill('#distArticlePreview', '正文第一段。\n正文第二段。');
     await page.setInputFiles('#distImages', { name: 'first.png', mimeType: 'image/png', buffer: png });
     await page.setInputFiles('#distImages', { name: 'second.png', mimeType: 'image/png', buffer: png });
     assert.equal(await page.evaluate(() => S.distType), 'article');
     assert.equal(await page.locator('#distImageBox').isVisible(), true);
-    assert.match(await page.locator('#distImagesLabel').innerText(), /文章配图（按选择顺序插入正文末尾）/);
+    assert.match(await page.locator('#distImagesLabel').innerText(), /文章配图（可在正文中调整位置）/);
     await page.waitForFunction(() => document.querySelectorAll('#distImagesPreview img').length === 2 && [...document.querySelectorAll('#distImagesPreview img')].every(image => image.naturalWidth > 0));
     assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['first.png', 'second.png']);
     await page.click('[data-remove-dist-image="0"]');
@@ -145,7 +145,7 @@ async function requestForm(request) {
     const popup = await popupEvent; popup.on('pageerror', error => errors.push(error.message));
     await popup.waitForLoadState();
     await popup.waitForFunction(() => document.querySelectorAll('#media img').length === 2 && !document.querySelector('#sendPreview').disabled);
-    assert.deepEqual(await popup.locator('#media figcaption').allTextContents(), ['1. first.png · 1 KB', '2. second.png · 1 KB']);
+    assert.deepEqual(await popup.locator('#media figcaption').allTextContents(), ['1. first.png · 1 KB · 下载原图', '2. second.png · 1 KB · 下载原图']);
     assert.equal(await popup.evaluate(() => !!(document.querySelector('#previewDesc').compareDocumentPosition(document.querySelector('#media')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
     await page.click('[data-remove-dist-image="0"]');
     assert.deepEqual(await page.evaluate(() => distributionWindows.get('toutiao').form.getAll('images').map(file => file.name)), ['first.png', 'second.png'], 'popup snapshot retains its original ordered images after edits in the main window');

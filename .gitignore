@@ -4,6 +4,7 @@ data/
 
 # 依赖
 node_modules/
+tools/scrcpy/
 
 # 日志与调试产物
 logs/
@@ -16,6 +17,42 @@ tmp-xccqc/
 # IDE / 工具缓存（内含架构笔记，迁移到 docs/ 后再删）
 .workbuddy/
 .logs/
+
+# 本机 AI 工具会话 / 记忆数据库
+.dsh-meow/
+
+# 临时浏览器探测产物（源码探测脚本保留在 scripts/）
+/tmp-*/
+
+# 本机环境与凭据；示例配置可以提交
+.env
+.env.*
+!.env.example
+!.env.sample
+credentials/
+profiles/
+browser-profiles/
+app-data/
+*.pem
+*.p12
+*.pfx
+*.key
+id_rsa
+id_ed25519
+credentials.json
+cookies.json
+storage-state.json
+
+# 业务导出清单和本地审计记录
+/荣威作品清单-*.csv
+/风控风险审计-*.md
+/风控整改-*.md
+/全链路整改-*.md
+
+# 自动化验证的临时输出
+coverage/
+test-results/
+playwright-report/
 
 # 系统
 Thumbs.db

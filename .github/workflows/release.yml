@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      ACCOUNTHUB_RELEASE_MAIN_REF: origin/main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - name: Verify stable tag, main ancestry, source and data exclusions
+        run: node scripts/verify-release.js
+      - run: npm run test:updates
+      - name: Build committed source and update manifest
+        run: node scripts/build-release.js --output "$env:RUNNER_TEMP/account-hub-release"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'account-hub-release'
+          $archive = Join-Path $artifactDir "account-hub-$env:RELEASE_TAG-source.zip"
+          $sums = Join-Path $artifactDir 'SHA256SUMS.txt'
+          $manifest = Join-Path $artifactDir 'update.json'
+          $notes = Join-Path $artifactDir 'release-notes.md'
+          gh release create $env:RELEASE_TAG $archive $sums $manifest --verify-tag --title "AccountHub $env:RELEASE_TAG" --notes-file $notes

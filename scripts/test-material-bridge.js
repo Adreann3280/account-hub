@@ -98,7 +98,7 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     const state = () => page.evaluate(() => ({
       type: S.distType,
       title: document.querySelector('#distTitle').value,
-      desc: document.querySelector('#distDesc').value,
+      desc: buildDistForm(false).get('desc').trim(),
       topics: document.querySelector('#distTopics').value,
       video: document.querySelector('#distVideo').files.length,
       cover: ['#distCoverPortrait', '#distCoverLandscape']
@@ -128,8 +128,9 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     console.log('PASS: 文章素材跨页拖入 → 切纯文章并填入正文。');
 
     // ③ 人改过的正文不能被下一条素材盖掉，但标题（仍是素材填的）可以换
-    await page.fill('#distDesc', '我自己重写的正文');
-    await page.locator('#distDesc').dispatchEvent('input');
+    // Native select-all replacement must also replace a body ending in a protected picture.
+    await page.fill('#distArticlePreview', '我自己重写的正文');
+    assert.equal(await page.evaluate(() => buildDistForm(false).get('desc').trim()), '我自己重写的正文');
     await dragTo(`[data-material="${articleKeys[1]}"]`, '.nav-item[data-view="distribute"]');
     await page.waitForFunction(() => document.querySelector('#distTitle').value === '二手车避坑清单');
     s = await state();

@@ -198,8 +198,8 @@ function frontendFixture() {
     loadDistHistory() { calls.push({ url: 'loadDistHistory' }); },
     encodeURIComponent, JSON, Date, console,
   };
-  // autoPendingItems 是 renderDistJob 的新依赖（判断哪些行还在后台核验中）
-  vm.runInNewContext(pick('autoPendingItems') + '\n' + pick('renderDistJob') + '\n' + pick('confirmDistItem'), sandbox);
+  // autoPendingItems / displayItemMessage 是 renderDistJob 的新依赖（后台核验行、说明列）
+  vm.runInNewContext(pick('autoPendingItems') + '\n' + pick('displayItemMessage') + '\n' + pick('renderDistJob') + '\n' + pick('confirmDistItem'), sandbox);
   return { sandbox, calls, elements };
 }
 

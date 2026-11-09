@@ -22,12 +22,17 @@ const content = { id: 'work-1', accountId: 'account-fixture', platform: 'douyin'
       const original = await context.newPage();
       await original.setContent('<textarea>untouched editor</textarea>');
       let page, opens = 0, pageCloses = 0, contextCloses = 0;
+      const navigations = [];
       const backend = 'https://creator.douyin.com/creator-micro/content/manage';
-      await context.route('**/*', route => route.fulfill({ status: settings.status || 200, contentType: 'text/html', body: html(body) }));
+      await context.route('**/*', route => {
+        navigations.push(route.request().url());
+        if (settings.redirectTo && route.request().url() === backend) return route.fulfill({ status: 302, headers: { location: settings.redirectTo } });
+        return route.fulfill({ status: settings.status || 200, contentType: 'text/html', body: html(settings.bodyForUrl ? settings.bodyForUrl(route.request().url()) : body) });
+      });
       const screenshotDir = path.join(directory, String(Math.random()).slice(2));
       const capture = createContentScreenshotCapture({
-        store: { DATA_DIR: screenshotDir, getAccount: id => id === content.accountId ? { id, platform: 'douyin' } : null },
-        getPlatform: () => ({ id: 'douyin', contentUrl: backend }), adapters: {}, settleMs: 5,
+        store: { DATA_DIR: screenshotDir, getAccount: id => id === content.accountId ? { id, platform: settings.platformInfo?.id || 'douyin' } : null },
+        getPlatform: () => settings.platformInfo || ({ id: 'douyin', contentUrl: backend }), adapters: settings.adapters || {}, settleMs: 5,
         workTimeoutMs: settings.timeoutMs || 10000,
         browser: { open: async (_, options) => {
           opens++; assert.equal(options.headless, true); assert.equal(options.newPage, true); assert.equal(options.navigateIfReused, false);
@@ -47,7 +52,7 @@ const content = { id: 'work-1', accountId: 'account-fixture', platform: 'douyin'
         return result;
       };
       const files = () => fs.existsSync(path.join(screenshotDir, 'content-screenshots')) ? fs.readdirSync(path.join(screenshotDir, 'content-screenshots')) : [];
-      return { run, context, files, stats: () => ({ opens, pageCloses, contextCloses }) };
+      return { run, context, files, navigations, stats: () => ({ opens, pageCloses, contextCloses }) };
     }
 
     const unique = await fixture(row() + row('别的作品标题', '987654321'));
@@ -81,6 +86,12 @@ const content = { id: 'work-1', accountId: 'account-fixture', platform: 'douyin'
     const limited = await fixture(row(), { status: 429 });
     assert.equal((await limited.run()).riskLimited, true); assert.equal(limited.files().length, 0); await limited.context.close();
 
+    const loginHtml = await fixture('<p>' + '导航帮助'.repeat(250) + '</p>', { redirectTo: 'https://creator.douyin.com/login.html' });
+    const loginHtmlResult = await loginHtml.run();
+    assert.equal(loginHtmlResult.needLogin, true, 'login.html redirect is identified even on a large login shell');
+    assert.equal(loginHtml.files().length, 0);
+    await loginHtml.context.close();
+
     const nestedStats = await fixture('<article class="work-card"><h3>完整作品标题</h3><div class="stat-item">播放 123</div><div class="stat-item">点赞 4</div></article>');
     assert.equal((await nestedStats.run()).ok, true, 'nested metric items are not separate works'); await nestedStats.context.close();
     const titleAboutRisk = await fixture(row('安全验证说明', '', '播放 12'));
@@ -95,6 +106,29 @@ const content = { id: 'work-1', accountId: 'account-fixture', platform: 'douyin'
 
     const paginated = await fixture(row('其它作品') + '<button>下一页</button><script>document.querySelector("button").onclick=()=>{document.querySelector("article").outerHTML=' + JSON.stringify(row()) + '}</script>');
     assert.equal((await paginated.run()).ok, true, 'exact read-only next-page button can locate work'); await paginated.context.close();
+
+    const dcdArticle = 'https://mp.dcdapp.com/profile_v2/manage/content/article';
+    const dcdVideo = 'https://mp.dcdapp.com/profile_v2/manage/content/video';
+    const videoList = await fixture('', { platformInfo: { id: 'dongchedi', contentUrl: dcdArticle },
+      adapters: { dongchedi: { probes: [{ headers: { referer: dcdArticle } }, { headers: { referer: dcdVideo } },
+        { headers: { referer: 'https://mp.dcdapp.com/profile_v2/publish/video' } }] } },
+      bodyForUrl: url => url === dcdVideo ? row() : row('其它作品'),
+    });
+    const videoResult = await videoList.run({ ...content, platform: 'dongchedi' });
+    assert.equal(videoResult.ok, true, 'video work falls back from declared article to declared video management list');
+    assert.equal(videoResult.screenshot.backendUrl, dcdVideo);
+    assert.deepEqual(videoList.navigations, [dcdArticle, dcdVideo], 'no publishing or guessed detail URL is visited');
+    await videoList.context.close();
+
+    const ttVideo = 'https://mp.toutiao.com/profile_v4/manage/content/video';
+    const ttArticle = 'https://mp.toutiao.com/profile_v4/manage/content/article';
+    const articleList = await fixture('', { platformInfo: { id: 'toutiao', contentUrl: ttVideo, publish: { imageText: { url: ttArticle } } },
+      bodyForUrl: url => url === ttArticle ? row() : row('其它作品'),
+    });
+    const articleResult = await articleList.run({ ...content, platform: 'toutiao' });
+    assert.equal(articleResult.ok, true, 'article work falls back to already-declared article management list');
+    assert.deepEqual(articleList.navigations, [ttVideo, ttArticle]);
+    await articleList.context.close();
 
     const temporary = await fixture(row(), { temporary: true });
     assert.equal((await temporary.run()).ok, true); assert.equal(temporary.stats().contextCloses, 1);

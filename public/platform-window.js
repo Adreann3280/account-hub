@@ -16,9 +16,6 @@ function releaseDistributionMedia(state) {
   (state.media || []).forEach(media => URL.revokeObjectURL(media.url));
   state.media = [];
 }
-function distributionManualPublishing(state) {
-  return platformRequiresManualPublishing(state.platform) || (state.items || []).some(item => item.manualPublishing);
-}
 function updateDistributionSync(state) {
   const manager = typeof ensureDistSyncManager === 'function' ? ensureDistSyncManager() : null;
   if (!manager) return;
@@ -27,7 +24,6 @@ function updateDistributionSync(state) {
 }
 function distributionSendReasons(state) {
   const reasons = [...(state.reasons || [])];
-  if (distributionManualPublishing(state)) reasons.push(manualPublishingNotice(state.platform));
   if (state.loading) reasons.push('正在生成预览');
   if (state.syncState?.loading) reasons.push('正在核对本窗口的同步计划');
   if (state.syncState?.plan?.conflicts?.length) reasons.push('请先在平台调整冲突的同步路径');
@@ -46,16 +42,11 @@ function distributionSendReasons(state) {
 function getDistributionPreview(source) {
   const state = distributionWindowState(source);
   if (!state) return null;
-  const platform = platformOf(state.platform);
-  const imageMaxMB = ((state.items || [])[0] || {}).limits?.imageMaxMB || platform.publish?.imageText?.imageMaxMB || (state.platform === 'xiaohongshu' ? 32 : 0);
-  const sourceWarnings = distributionManualPublishing(state) && imageMaxMB ? (state.media || [])
-    .filter(media => media.kind === 'image' && media.size > imageMaxMB * 1048576)
-    .map(media => '原图「' + media.name + '」为 ' + (media.size / 1048576).toFixed(1) + ' MB，超过当前单张 ' + imageMaxMB + ' MB 限制，请自行压缩后再手动上传。') : [];
   return {
     version: state.version, platform: state.platform, platformName: platformOf(state.platform).name,
     items: state.items || [], accounts: state.accounts || [], selectedIds: [...state.selectedIds],
-    manualPublishing: distributionManualPublishing(state), publishingNotice: manualPublishingNotice(state.platform),
-    sourceWarnings,
+    // 分步断点：阶段定义来自服务端（预览接口回传），痕迹在 item.stageTrace / job.items[].stageTrace 上
+    stages: state.stages || [],
     syncSummary: window.PlatformSync ? PlatformSync.describe(state.syncState, ensureDistSyncManager()?.getAccounts() || activeAccounts()) : [],
     media: state.media || [], articleBlocks: state.articleBlocks || null, contentType: state.contentType, loading: state.loading, sending: state.sending,
     sent: state.sent, uncertain: state.uncertain, message: state.message || '', error: state.error || '',
@@ -133,6 +124,8 @@ async function reloadDistributionPreview(source) {
     const result = await apiForm('/api/distribute/preview', cloneDistributionForm(state.form));
     if (sequence !== state.sequence || source.closed) return;
     state.items = (result.items || []).filter(item => item.platform === state.platform && state.accounts.some(a => a.id === item.accountId));
+    // 阶段定义只有服务端有一份（lib/publish-stages.js），这里原样透传给子窗口渲染进度条
+    if (Array.isArray(result.stages) && result.stages.length) state.stages = result.stages;
     if (!state.items.length) throw new Error('该平台没有可用的适配结果');
   } catch (e) {
     if (sequence !== state.sequence) return;
@@ -164,7 +157,7 @@ async function sendDistributionPreview(source) {
     if (result.syncPlan) state.syncController?.accept(result.syncPlan, state.selectedIds, state.contentType);
     if (!result.jobId) throw new Error('服务未返回任务编号');
     state.jobId = result.jobId; state.sent = true;
-    state.message = result.scheduledAt ? '已加入定时发送队列：' + SchedulePicker.format(result.scheduledAt) : state.contentType === 'video' ? '发送任务已提交，正在并行处理视频上传' : '发送任务已提交，正在逐个账号执行';
+    state.message = result.scheduledAt ? '已加入定时发送队列：' + SchedulePicker.format(result.scheduledAt) : state.contentType === 'video' ? '发送任务已提交，不同平台并行处理，同平台排队' : '发送任务已提交，不同平台并行发布，同平台依次执行';
     S.distJobId = result.jobId;
     if (result.scheduledAt) { S.distJob = null; loadSchedulerBadge(); loadDistHistory(); }
     else {
