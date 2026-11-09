@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createUpdater, compareVersions, validOrigin, latestTag, unsafePaths, registerRoutes } = require('../lib/updates');
+const { createUpdater, compareVersions, validOrigin, latestTag, unsafePaths, sameDirectory, registerRoutes } = require('../lib/updates');
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-updates-'));
 const remote = path.join(scratch, 'remote.git');
@@ -42,6 +42,21 @@ function updater(options = {}) {
 async function rejectsCode(action, code) { await assert.rejects(action, error => error.code === code); }
 
 async function main() {
+  const longDirectory = path.join(scratch, 'Long Directory Fixture');
+  const differentDirectory = path.join(scratch, 'Different Directory Fixture');
+  fs.mkdirSync(longDirectory); fs.mkdirSync(differentDirectory);
+  assert.equal(sameDirectory(longDirectory, longDirectory + path.sep + '.'), true);
+  assert.equal(sameDirectory(longDirectory, differentDirectory), false, 'distinct directories must never compare equal');
+  if (process.platform === 'win32') {
+    assert.equal(sameDirectory(longDirectory, longDirectory.replace(/\\/g, '/')), true);
+    // Read a short alias only for a generated fixture; no shell filesystem mutations.
+    const shortDirectory = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${longDirectory}") do @echo %~sI`], {
+      encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true,
+    }).trim();
+    assert.equal(sameDirectory(longDirectory, shortDirectory), true, 'Windows long and 8.3 paths must identify the same directory');
+    assert.equal(sameDirectory(longDirectory, fs.realpathSync.native(longDirectory)), true);
+  }
+  console.log('ok - filesystem root identity accepts path aliases and rejects different directories');
   assert.equal(compareVersions('0.10.0', '0.9.9'), 1);
   assert.equal(compareVersions('1.2.3', '1.2.3'), 0);
   assert.equal(compareVersions('1.2.3', '2.0.0'), -1);
