@@ -31,8 +31,14 @@ assert.equal(parseLogin({ status: 1, data: { mediaName: ' 测试账号 ', avator
   const end = raw.indexOf('\n}));', start) + 6;
   let handler, login; const account = { id: 'fixture', loginState: 'logged_in' };
   vm.runInNewContext(raw.slice(start, end), { app: { get: (_, fn) => { handler = fn; } }, wrap: fn => fn,
-    store: { getAccount: () => account, updateAccount: (_, patch) => Object.assign(account, patch) },
+    store: { getAccount: () => account, updateAccount: (_, patch) => Object.assign(account, patch),
+      // 路由在「掉线 → 重新登录」这一步会调 loginTtl.logRefresh(account, 来源, store)，
+      // 真实现只写一条日志（store.addLog），与本文件断言的状态流转无关，给个空实现即可。
+      addLog: () => {} },
     browser: { isRunning: () => true, checkLogin: async () => login },
+    // 登录 24 小时计时器：server.js 里是模块级 require('./lib/login-ttl')，vm 只截取路由片段拿不到。
+    // 注入真实现（纯逻辑 + 显式传入 store），别在这里手抄一份。
+    loginTtl: require('../lib/login-ttl'),
     accountMerge: { mergeDuplicates: async () => ({ merged: false, account: null }), responseFields: () => ({}) } });
   for (const state of ['unknown', 'logged_out', 'logged_in']) {
     login = { state, reason: 'fixture result' };

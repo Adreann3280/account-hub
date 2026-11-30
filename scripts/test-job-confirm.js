@@ -196,6 +196,13 @@ function frontendFixture() {
     toast() {}, confirm: () => true,
     loadDistJob: async (id) => { calls.push({ url: 'loadDistJob:' + id }); },
     loadDistHistory() { calls.push({ url: 'loadDistHistory' }); },
+    /* 「目标 / 运行」与「自校验」两列是新增的，各自查一张映射表。
+     * 本用例验的是"旧条目（没有 executionStatus）仍保留「确认已完成」按钮"这条兼容路径，
+     * 两列桩成固定值即可，不参与断言。 */
+    goalStatusOf: () => ['后台上传', 'pill-gray'],
+    validationSummaryOf: () => ['—', 'pill-gray'],
+    modeToGoal: (m) => ({ preview: 'preview', fill: 'upload', submit: 'submit' }[m] || 'upload'),
+    stageLabelOf: () => '',
     encodeURIComponent, JSON, Date, console,
   };
   // autoPendingItems / displayItemMessage 是 renderDistJob 的新依赖（后台核验行、说明列）

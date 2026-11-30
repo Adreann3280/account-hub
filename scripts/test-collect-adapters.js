@@ -16,6 +16,7 @@ const dependencies = {
   './kuaishou': require('../lib/kuaishou'), './browser': {}, './store': {},
   './douyin': require('../lib/douyin'), './sohu': {}, './yiche': {},
   './collect-policy': require('../lib/collect-policy'),
+  './content-interaction': require('../lib/content-interaction'),
 };
 const sandbox = {
   module: { exports: {} },

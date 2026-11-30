@@ -80,12 +80,13 @@ async function main() {
   console.log('PASS: wheel scrolling, bottom controls, preserved draft and reused confirmation tabs');
 
   const background = await browser.open({ id: 'viewport_headless', fingerprint: fp }, { headless: true, url });
-  assert.deepEqual(background.page.viewportSize(), { width: Math.round(fp.screen.width * 0.82), height: fp.screen.height - 180 });
+  assert.equal(background.page.viewportSize(), null);
   const fixed = await dimensions(background.page);
-  assert.equal(fixed.screenWidth, fp.screen.width);
-  assert.ok(Math.abs(fixed.dpr - fp.screen.dpr) < 0.001);
-  assert.equal(launches[1].deviceScaleFactor, fp.screen.dpr);
-  console.log('PASS: background preview retains fixed viewport and fingerprint screen');
+  assert.equal(fixed.screenWidth, (await require('../lib/browser-display').target()).bounds.width);
+  assert.equal(launches[1].deviceScaleFactor, undefined);
+  assert.equal(launches[1].headless, false);
+  assert.equal(background.windowPlacement.kind, 'virtual');
+  console.log('PASS: background preview uses the virtual display and its native viewport');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {

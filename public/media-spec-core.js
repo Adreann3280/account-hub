@@ -13,6 +13,8 @@
  *   - 视频首选比例：ratios[0] 是默认首选，可用 prefer 按横/竖/方分别声明
  *     （B 站的横版首选 16:9、竖版首选 9:16，都是"首选"，不该互相报"非首选"）
  *   - 封面方向与比例：由 cover-guidance.js 按展示位单独判断，不能由视频方向推断。
+ *     例外：标了 cover.frameFollowsVideo 的平台（微博）封面框跟视频画幅走，
+ *     槽位要按本次视频方向取（竖版视频 → 竖版封面），见 coverSlotFor(platformId, video)。
  *     未确认的平台要求仅提示，不作为拒绝分发的硬限制。
  *   - 体积/时长/短边：硬限制，超了平台会直接拒稿，属于必须拦的类型
  *
@@ -69,23 +71,75 @@
     },
     weibo: {
       name: '微博',
-      video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1', '4:3'], minShortSide: 480, maxMB: 2048, maxSec: 1800 },
-      cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 480, maxMB: 10, followVideo: true },
+      video: {
+        orientation: 'any',
+        ratios: ['16:9', '9:16', '1:1', '4:3'],
+        // 微博横竖都收；按方向各给一个首选，避免竖版 9:16 被报"非首选、可能被加边"（它本来就是竖版视频规格）
+        prefer: { landscape: '16:9', portrait: '9:16', square: '1:1' },
+        minShortSide: 480,
+        maxMB: 2048,
+        maxSec: 1800,
+      },
+      // 微博视频的封面框跟着视频画幅走：竖版视频（9:16）的封面框是 9:16，横版视频才是 16:9。
+      // 2026-11-10 真机 job_78a164ebc615 实测：1080×1920 竖版视频 + 16:9 横版封面 → 平台在自己的
+      // 裁剪框里把横图两侧裁掉，用户看到的就是"竖屏视频被硬套了一张裁过的横版封面"。
+      // 所以这个平台不能只按 primary 定槽位，要按本次视频方向取（frameFollowsVideo）。
+      cover: {
+        primary: '16:9',
+        ratios: ['16:9', '1:1', '9:16'],
+        frameFollowsVideo: true,
+        minShortSide: 480,
+        maxMB: 10,
+        followVideo: true,
+      },
     },
     zhihu: {
       name: '知乎',
       video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1'], minShortSide: 480, maxMB: 4096, maxSec: 3600 },
-      cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 480, maxMB: 10, followVideo: true },
+      // 知乎和微博一样，封面框跟着视频画幅走。2026-11-14 真机 job_03aa7c034eae 实测：
+      // 1080×1920 竖版视频上传后，「封面 *」展示框是竖向的，按 16:9 裁出的 1080×608 横图
+      // 被平台在竖框里左右裁掉（竖版海报的文字两侧被切）。竖版视频应直接用 9:16 竖封面，
+      // 不必把用户的竖版原图裁成横版；横版视频仍用 16:9。
+      cover: {
+        primary: '16:9',
+        ratios: ['16:9', '9:16', '1:1'],
+        frameFollowsVideo: true,
+        minShortSide: 480,
+        maxMB: 10,
+        followVideo: true,
+      },
     },
     toutiao: {
       name: '今日头条',
       video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1'], minShortSide: 540, maxMB: 4096, maxSec: 1800 },
-      cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 540, maxMB: 10, followVideo: true },
+      // 头条（西瓜发布页）的封面框跟着视频画幅走：竖版视频的封面位是竖框，横版视频才是横框。
+      // 2026-11-14 真机实测（acc_example / ks-test.mp4 1080×1920 竖版）：上传 1080×1920 封面后
+      // 「封面编辑」裁剪框 184×327px = 0.5627 = 9:16，图完整铺满；页面灰字「建议分辨率不低于 618*1000」
+      // 只是竖版最小尺寸提示，不是框比例；弹窗「建议 >= 1920*1080」是静态横版文案。
+      // 旧配置固定 primary 16:9 → 竖屏视频永远塞横版封面，平台按竖框重排/自动生成图文封面，
+      // 而链路还记成 cover.landscape pass，属假阳性（job_03aa7c034eae 现场确认）。
+      cover: {
+        primary: '16:9',
+        ratios: ['16:9', '9:16'],
+        frameFollowsVideo: true,
+        minShortSide: 540,
+        maxMB: 10,
+        followVideo: true,
+      },
     },
     baijiahao: {
       name: '百家号',
       video: { orientation: 'any', ratios: ['16:9', '9:16', '1:1'], minShortSide: 540, maxMB: 4096, maxSec: 1800 },
-      cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 540, maxMB: 10, followVideo: true },
+      // t2 实测（2026-11）：发布页有 16:9（221×130）+ 3:4（93×130）两个行内封面槽，两个都要填。
+      // 旧配置只有 16:9 + 1:1，会把 3:4 竖槽当成"另一比例"，操作台也就不会提示补竖版。
+      cover: {
+        primary: '16:9',
+        ratios: ['16:9', '3:4'],
+        slots: [{ direction: 'landscape', ratio: '16:9' }, { direction: 'portrait', ratio: '3:4' }],
+        minShortSide: 540,
+        maxMB: 10,
+        followVideo: true,
+      },
     },
     sohu: {
       name: '搜狐号',
@@ -100,12 +154,29 @@
     autohome: {
       name: '汽车之家',
       video: { orientation: 'any', ratios: ['16:9', '9:16'], minShortSide: 480, maxMB: 2048, maxSec: 1800 },
-      cover: { primary: '16:9', ratios: ['16:9', '1:1'], minShortSide: 480, maxMB: 10, followVideo: true },
+      // t2 实测（2026-11）：横版 1280×720（16:9）+ 竖版 960×1280（3:4）两个封面槽，10MB 内。
+      cover: {
+        primary: '16:9',
+        ratios: ['16:9', '3:4'],
+        slots: [{ direction: 'landscape', ratio: '16:9' }, { direction: 'portrait', ratio: '3:4' }],
+        minShortSide: 480,
+        maxMB: 10,
+        followVideo: true,
+      },
     },
     dongchedi: {
       name: '懂车帝',
       video: { orientation: 'any', ratios: ['9:16', '16:9', '1:1'], minShortSide: 540, maxMB: 4096, maxSec: 1800 },
-      cover: { primary: '9:16', ratios: ['9:16', '3:4'], minShortSide: 540, maxMB: 10, followVideo: true },
+      // t2 实测（2026-11）：发布页只有竖版封面（实际 1080×1440 = 3:4，建议不低于 534×712，20MB 内）。
+      // 旧值 9:16 只是视频比例，不是封面槽；3:4 仍判 portrait，COVER_SLOTS 生成画布不变。
+      cover: {
+        primary: '3:4',
+        ratios: ['3:4'],
+        slots: [{ direction: 'portrait', ratio: '3:4' }],
+        minShortSide: 540,
+        maxMB: 20,
+        followVideo: true,
+      },
     },
     yidian: {
       name: '一点号',
@@ -187,6 +258,32 @@
     return o === 'landscape' ? '横版' : o === 'portrait' ? '竖版' : o === 'square' ? '方图' : '';
   }
 
+  /**
+   * 本次视频的方向。接受 { width, height }，也接受已经算好的 'portrait'/'landscape'（validateMedia 里就是字符串）。
+   * 读不出宽高时返回 ''，调用方一律回落到平台默认方向，绝不猜。
+   */
+  function videoOrientation(video) {
+    if (!video) return '';
+    if (typeof video === 'string') {
+      return video === 'portrait' || video === 'landscape' || video === 'square' ? video : '';
+    }
+    if (typeof video !== 'object') return '';
+    const w = num(video.width);
+    const h = num(video.height);
+    if (w && h) return orientationOf(w, h);
+    const o = video.orientation;
+    return o === 'portrait' || o === 'landscape' || o === 'square' ? o : '';
+  }
+
+  /**
+   * 这个平台的封面展示位是否跟着视频画幅走（目前只有微博）。
+   * 注意和 cover.followVideo 区分：followVideo 是历史字段，全平台都写、无人读取，不要拿它当开关。
+   */
+  function coverFollowsVideo(platformId) {
+    const spec = getSpec(platformId);
+    return !!(spec && spec.cover && spec.cover.frameFollowsVideo === true);
+  }
+
   function ratioMatches(width, height, label, tolerance) {
     const w = num(width);
     const h = num(height);
@@ -238,12 +335,17 @@
 
   /**
    * 该平台的封面展示位用横图还是竖图 —— 操作台按这个把「竖版/横版封面」分给平台。
-   * 判断依据是平台主封面比例，不看视频方向：竖视频也可能要横封面（B 站）。
-   * 1:1 展示位归给横版槽（横图裁两边，比竖图压扁更接近原意）。
+   * 默认只看平台主封面比例，不看视频方向：竖视频也可能要横封面（B 站、抖音都是固定封面位）。
+   * 例外是 frameFollowsVideo 平台（微博）：它的封面框跟视频画幅走，竖版视频要竖版封面。
+   * 视频方向读不出、或本次是方图时，仍按主比例回落（方图裁两边比压扁更接近原意，1:1 归横版槽）。
+   * @param {string} platformId
+   * @param {object|string} [video] { width, height } 或 'portrait'/'landscape'，不传=按平台默认
    */
-  function coverSlotFor(platformId) {
+  function coverSlotFor(platformId, video) {
     const spec = getSpec(platformId);
     const cover = (spec && spec.cover) || {};
+    const followed = cover.frameFollowsVideo === true ? videoOrientation(video) : '';
+    if (followed === 'portrait' || followed === 'landscape') return followed;
     const primary = cover.primary || (Array.isArray(cover.ratios) ? cover.ratios[0] : '');
     const v = ratioValue(primary);
     if (!v) return 'landscape';
@@ -252,16 +354,31 @@
   }
 
   /** 平台封面槽位的规范化取值：square 并入 landscape，未知平台默认 landscape */
-  function coverSlotId(platformId) {
-    return coverSlotFor(platformId) === 'portrait' ? 'portrait' : 'landscape';
+  function coverSlotId(platformId, video) {
+    return coverSlotFor(platformId, video) === 'portrait' ? 'portrait' : 'landscape';
   }
 
-  /** 槽位 → 平台主封面比例（前端裁剪器默认输出比例用） */
-  function coverSlotRatio(platformId) {
+  /**
+   * 槽位 → 平台封面比例（前端裁剪器默认输出比例用）。
+   * frameFollowsVideo 平台按这次要用的槽位取该方向的比例（微博竖版视频 → 9:16），
+   * 其余平台沿用主比例。
+   */
+  function coverSlotRatio(platformId, video) {
     const spec = getSpec(platformId);
     const cover = (spec && spec.cover) || {};
     const primary = cover.primary || (Array.isArray(cover.ratios) ? cover.ratios[0] : '');
-    return primary || COVER_SLOTS[coverSlotId(platformId)].ratio;
+    const id = coverSlotId(platformId, video);
+    const followed = cover.frameFollowsVideo === true ? videoOrientation(video) : '';
+    if (followed === 'portrait' || followed === 'landscape') {
+      const list = Array.isArray(cover.ratios) ? cover.ratios : [];
+      const hit = list.find((r) => {
+        const v = ratioValue(r);
+        if (!v) return false;
+        return followed === 'portrait' ? v < 1 : v > 1 && Math.abs(v - 1) > SQUARE_TOLERANCE;
+      });
+      if (hit) return hit;
+    }
+    return primary || COVER_SLOTS[id].ratio;
   }
 
   function fmtMB(v) {
@@ -336,17 +453,17 @@
     const cDesc = cKnown ? describe(cover) : '';
 
     /**
-     * 这个平台这次实际会用哪一张封面：人为指定 > 展示位默认方向 > 另一方向兜底。
+     * 这个平台这次实际会用哪一张封面：人为指定 > 展示位方向 > 缺项。
      * 封面是按平台分槽下发的，所以校验也必须按"该平台真正会收到的那张"来判，
      * 否则会出现「竖版封面被拿去对 B 站 16:9 报错」这种假问题。
+     * 展示位方向要带上本次视频方向：微博这类 frameFollowsVideo 平台的封面框跟视频画幅走。
      */
     const coverFor = (pid) => {
       if (!covers) return { slot: '', cover, wanted: '', auto: '' };
-      const auto = coverSlotId(pid);
+      const auto = coverSlotId(pid, vOrient);
       const wanted = route && (route[pid] === 'portrait' || route[pid] === 'landscape') ? route[pid] : auto;
-      const other = wanted === 'portrait' ? 'landscape' : 'portrait';
       if (covers[wanted]) return { slot: wanted, cover: covers[wanted], wanted, auto };
-      if (covers[other]) return { slot: other, cover: covers[other], wanted, auto };
+
       return { slot: '', cover: null, wanted, auto };
     };
 
@@ -403,8 +520,8 @@
             fileName: aCover ? aName : vName,
             actual: aCover ? aDesc : vDesc, expected: slot.ratio + ' ' + slot.label,
             reason: pName + ' · ' + plan.sourceKind + '适配 ' + slot.ratio + '（' + slot.label + '）时需裁' + crop.axis +
-              '，居中裁剪约减少 ' + crop.percent + '% 画面；' + (aCover ? '此为比例适配估算' : '未提供封面，仅按视频截帧估算'),
-            fix: '在发布界面的封面裁剪器里选 ' + slot.ratio + ' 重新取景，或单独制作 ' + slot.ratio + ' 封面；也可加边保留全图。' + plan.mandatory,
+              '，裁切约减少 ' + crop.percent + '% 画面（自动取景会把主体挪到窗口中间）；' + (aCover ? '此为比例适配估算' : '未提供封面，仅按视频截帧估算'),
+            fix: '不必手动处理：缺这一方向的封面时，执行器会用现有封面自动裁出；想自己掌控就在发布界面的封面裁剪器里选 ' + slot.ratio + ' 重新取景，或单独制作 ' + slot.ratio + ' 封面。' + plan.mandatory,
           })));
         }
         if (pid && plan.status.includes('待核实')) {
@@ -415,15 +532,17 @@
         }
       }
 
-      /* 封面方向与展示位不符：只用另一方向的封面兜底，提醒用户裁一版 */
-      if (covers && pick.slot && pick.wanted && pick.slot !== pick.wanted) {
+      // 缺少目标方向时提示对应平台：发布时会用另一方向的封面自动裁出，不再让人专门去补一张。
+      if (covers && !pick.slot && pick.wanted) {
         const want = COVER_SLOTS[pick.wanted];
-        const have = COVER_SLOTS[pick.slot];
+        const have = COVER_SLOTS[pick.wanted === 'portrait' ? 'landscape' : 'portrait'];
         push(warnings, issue(Object.assign({}, tag, {
-          id: 'cover_slot_fallback', type: '封面方向不匹配', severity: 'warn', role: 'cover', fileName: aName,
+          id: 'cover_slot_missing', type: '封面方向不匹配', severity: 'warn', role: 'cover', fileName: aName,
           actual: have.name + (aKnown ? ' ' + aDesc : ''), expected: want.name + ' ' + want.ratio,
-          reason: pName + ' 的封面位要 ' + want.ratio + ' ' + want.name + '，当前只有' + have.name + '，本次会用' + have.name + '上传并被平台裁切',
-          fix: '在发布界面对' + have.name + '点「裁剪」，输出比例选 ' + want.ratio + '，存成' + want.name + '即可',
+          reason: pName + ' 的封面位要 ' + want.ratio + ' ' + want.name + '，当前只有' + have.name +
+            '，发布时会用' + have.name + '自动裁出' + want.name + '（本地识图取景，非居中硬裁）',
+          fix: '不用另外准备：执行时会自动裁出；想自己掌控就在发布界面对' + have.name + '点「裁剪」，输出比例选 ' +
+            want.ratio + '，存成' + want.name + '即可',
         })));
       }
 
@@ -599,6 +718,8 @@
     matchesAny,
     preferredRatio,
     coverPrimaryFor,
+    coverFollowsVideo,
+    videoOrientation,
     coverSlotFor,
     coverSlotId,
     coverSlotRatio,

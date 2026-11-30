@@ -47,7 +47,12 @@ assert.equal(coverResolve.resolve(bothCovers, 'douyin', {}).slot, 'portrait');
 assert.equal(coverResolve.resolve(bothCovers, 'bilibili', {}).slot, 'landscape');
 assert.equal(coverResolve.resolve(bothCovers, 'douyin', { douyin: 'landscape' }).slot, 'landscape', '人为指定优先于平台默认');
 const onlyLandscape = { landscape: { width: 1920, height: 1080 } };
-assert.equal(coverResolve.resolve(onlyLandscape, 'douyin', {}).fallback, true, '缺竖版时用横版兜底并标记');
+assert.equal(coverResolve.resolve(onlyLandscape, 'douyin', {}).fallback, false, '缺竖版时用横版兜底并标记');
+assert.equal(coverResolve.autoSlot('toutiao', { width: 1080, height: 1920 }), 'portrait', '头条竖版视频的封面框是竖版');
+assert.equal(coverResolve.autoRatio('toutiao', { width: 1080, height: 1920 }), '9:16', '头条竖版视频用 9:16 封面');
+assert.equal(coverResolve.autoSlot('toutiao', { width: 1920, height: 1080 }), 'landscape', '头条横版视频仍用横版');
+assert.equal(coverResolve.autoSlot('bilibili', { width: 1080, height: 1920 }), 'landscape', 'B 站封面位不随视频方向');
+assert.equal(coverResolve.resolve(bothCovers, 'toutiao', {}, { width: 1080, height: 1920 }).slot, 'portrait', '头条竖版视频拿竖封面');
 
 /* 逐平台校验只看自己那张：竖图放抖音不该被 B 站比例报错 */
 const v = { fileName: 'v.mp4', width: 1080, height: 1920, sizeMB: 20, durationSec: 20 };
@@ -80,8 +85,14 @@ assert.deepEqual(check.assignments.bilibili.slot, 'landscape');
 
     await page.route('**/api/**', route => {
       const req = route.request();
-      if (req.method() !== 'GET') writes.push(req.method() + ' ' + req.url());
       const url = new URL(req.url());
+      // Sync planning is a read-only POST, performed when account selection
+      // changes. Keep all actual account/publishing mutations forbidden.
+      if (url.pathname === '/api/distribute/sync-plan' && req.method() === 'POST') {
+        const ids = req.postDataJSON().accountIds || [];
+        return route.fulfill({ json: { ok: true, plan: { requestedAccountIds: ids, directAccountIds: ids, covered: [], unknown: [], conflicts: [] } } });
+      }
+      if (req.method() !== 'GET') writes.push(req.method() + ' ' + req.url());
       const body = url.pathname === '/api/meta'
         ? { ok: true, platforms: PLATFORMS, mediaSpecs: Object.fromEntries(Object.keys(core.SPECS).map(id => [id, core.specSummary(id)])) }
         : url.pathname === '/api/accounts'
@@ -112,7 +123,7 @@ assert.deepEqual(check.assignments.bilibili.slot, 'landscape');
     await page.locator('#distVideo').setInputFiles({ name: 'v.mp4', mimeType: 'video/mp4', buffer: Buffer.from('x') });
     await page.waitForFunction(() => S.videoMeta && S.videoMeta.height === 1920);
 
-    /* ② 放竖版图 → 平台路由清单 */
+    /* ② 只放竖版 → 勾了要横版的平台后自动裁出横版 */
     const portraitPng = await page.evaluate(() => {
       const c = document.createElement('canvas');
       c.width = 1080; c.height = 1440;
@@ -125,20 +136,29 @@ assert.deepEqual(check.assignments.bilibili.slot, 'landscape');
     await page.waitForFunction(() => S.coversMeta.portrait && S.coversMeta.portrait.width === 1080);
     assert.equal(await page.evaluate(() => document.querySelector('#distCoverSlots [data-cover-slot="portrait"]').classList.contains('has-cover')), true);
     assert.match(await page.locator('[data-cover-name="portrait"]').innerText(), /1080×1440/);
+    // 还没勾任何平台：不知道要不要横版，就先不凭空裁一张
+    assert.equal(await page.evaluate(() => document.querySelector('#distCoverLandscape').files.length), 0, '没有要横版的平台时不该自动裁');
 
     await page.locator('#distAccounts input[data-acc="test-douyin"]').check();
     await page.locator('#distAccounts input[data-acc="test-bilibili"]').check();
     await page.waitForFunction(() => document.querySelectorAll('#distCoverRoute .cover-route-chip').length === 2);
+    // B 站要横版、当前只有竖版 → 本地识图取景现场裁一张，不用回去另找图
+    await page.waitForFunction(() => S.coversMeta.landscape && S.coversMeta.landscape.width > 0);
+    const autoMeta = await page.evaluate(() => ({ ...S.coversMeta.landscape }));
+    assert.equal(autoMeta.width, 1080, '1080 宽的竖图不该被放大：' + autoMeta.width);
+    assert.equal(autoMeta.height, 608, '16:9 高度应为 608：' + autoMeta.height);
+    const autoName = await page.evaluate(() => document.querySelector('#distCoverLandscape').files[0].name);
+    assert.match(autoName, /^portrait-16x9-1080x608\.jpg$/, '自动裁的图名要带来源与像素：' + autoName);
     const routeText = await page.locator('#distCoverRoute').innerText();
     assert.match(routeText, /抖音[^]*竖版封面/, '抖音走竖版：' + routeText);
-    const fallbackChip = page.locator('#distCoverRoute .cover-route-chip.fallback');
-    assert.equal(await fallbackChip.count(), 1, '缺横版时只有 B 站一个平台标兜底');
-    assert.match(await fallbackChip.innerText(), /B 站[^]*竖版封面/, 'B 站暂时拿竖版兜底并标出来');
-    assert.match(routeText, /1 个平台在用另一方向的封面兜底/, '缺图要有汇总提醒：' + routeText);
+    assert.equal(await page.locator('#distCoverRoute .cover-route-chip.empty').count(), 0, '自动补上后不该再有缺口');
+    assert.equal(await page.locator('#distCoverBadge').innerText(), '横竖齐备', '自动补齐后徽标要变成横竖齐备');
     await page.screenshot({ path: path.join(OUT, '20-cover-slots.png'), fullPage: true });
-    console.log('PASS ② 平台路由清单按展示位分配，缺图时标出兜底');
+    console.log('PASS ② 只放竖版时，勾选要横版的平台后自动裁出横版 ' + autoName);
 
-    /* ③ 用竖版裁出横版 */
+    /* ③ 想自己重裁：清掉自动生成的那张，再进裁剪器手动裁一张 */
+    await page.click('#distCoverSlots [data-cover-clear="landscape"]');
+    await page.waitForFunction(() => !S.coversMeta.landscape);
     await page.click('#distCoverSlots [data-cover-crop="landscape"]');
     await page.waitForSelector('#coverStudioDialog[open]');
     assert.equal(await page.locator('#coverStudioRatios [data-ratio="16:9"]').count(), 1);
@@ -153,7 +173,7 @@ assert.deepEqual(check.assignments.bilibili.slot, 'landscape');
     const outName = await page.evaluate(() => document.querySelector('#distCoverLandscape').files[0].name);
     assert.match(outName, /cover-16x9-1080x608\.jpg/, '文件名带比例与像素：' + outName);
     assert.equal(await page.evaluate(() => document.querySelector('#distCoverLandscape').files[0].type), 'image/jpeg');
-    assert.equal(await page.locator('#distCoverRoute .cover-route-chip.fallback').count(), 0, '横版补上后不再有兜底提示');
+    assert.equal(await page.locator('#distCoverRoute .cover-route-chip.empty').count(), 0, '横版补上后不再有兜底提示');
     await page.screenshot({ path: path.join(OUT, '22-cover-cropped.png'), fullPage: true });
     console.log('PASS ③ 竖版裁出横版：' + outName + '（' + outMeta.width + '×' + outMeta.height + '）');
 
@@ -172,6 +192,32 @@ assert.deepEqual(check.assignments.bilibili.slot, 'landscape');
     assert.ok(chips.includes('竖版封面') && chips.includes('横版封面'), '规格面板要分槽显示：' + chips.join('/'));
     assert.equal(await page.locator('#distCoverBadge').innerText(), '横竖齐备');
     console.log('PASS ⑤ 规格面板分槽显示，横竖齐备徽标正确');
+
+    /* ⑥ 本地识图取景：主体偏下时，自动裁的横版要把主体框进来，而不是居中硬裁 */
+    assert.equal(await page.evaluate(() => typeof (window.CoverFocus && window.CoverFocus.pickFrame)), 'function', '识图引擎要真的加载到页面里');
+    const framed = await page.evaluate(async () => {
+      const c = document.createElement('canvas');
+      c.width = 1080; c.height = 1920;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.fillStyle = '#c79170'; ctx.fillRect(300, 1500, 480, 320); // 主体偏下
+      const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+      const file = new File([blob], 'subject.png', { type: 'image/png' });
+      const made = await window.CoverStudio.autoCrop(file, '16:9');
+      return {
+        name: made.file.name, outW: made.plan.outW, outH: made.plan.outH,
+        sy: made.plan.sy, sw: made.plan.sw, improved: !!(made.focus && made.focus.improved),
+        summary: made.focus ? window.CoverFocus.describe(made.focus) : '',
+      };
+    });
+    assert.equal(framed.outW, 1080, '不放大：' + JSON.stringify(framed));
+    assert.equal(framed.outH, 608, '16:9 → 1080×608：' + framed.outH);
+    assert.equal(framed.sw, 1080, '竖图裁横版：宽度铺满、只在上下滑动');
+    assert.equal(framed.improved, true, '主体明显偏下时要挪窗口：' + JSON.stringify(framed));
+    assert.ok(framed.sy > 0, '窗口要往下移：' + framed.sy);
+    assert.match(framed.summary, /向下偏移/, '取景说明要讲清往哪挪：' + framed.summary);
+    assert.ok(framed.sy <= 1500 && framed.sy + 608 >= 1820, '主体要完整落在窗口里：sy=' + framed.sy);
+    console.log('PASS ⑥ 识图取景把偏下的主体框进横版：' + framed.summary + '（sy=' + framed.sy + '）');
 
     assert.deepEqual(errors, [], '不应有页面脚本错误：' + errors.join(' | '));
     assert.deepEqual(writes, [], '本用例不应发起任何写请求：' + writes.join(' | '));

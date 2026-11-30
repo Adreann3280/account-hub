@@ -42,8 +42,15 @@
 .phone-identity .phone-help { color: var(--muted); font-size: 11px; }
 .phone-bind-form { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
 .phone-bind-form select { flex: 1; min-width: 0; max-width: 380px; font-size: 12px; }
-.phone-content { border-top: 1px solid var(--line); padding: 16px 0; }
-.phone-content:first-child { border-top: 0; padding-top: 0; }
+.phone-console-preview { display: grid; gap: 8px; padding-bottom: 12px; }
+.phone-console-preview h3 { font-size: 14px; font-weight: 600; margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.phone-console-preview .phone-console-desc { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: var(--text-2); line-height: 1.8; margin: 0; max-height: 118px; overflow-y: auto; }
+.phone-console-preview .phone-content-meta { margin: 0; }
+.phone-console-actions { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 13px; }
+.phone-console-platform { display: grid; gap: 6px; font-size: 11px; color: var(--muted); min-width: 170px; }
+.phone-console-platform select { font-size: 12px; }
+#phoneConsoleCopy { height: 32px; }
+.phone-content { border-top: 1px solid var(--line); padding: 16px 0; }.phone-content:first-child { border-top: 0; padding-top: 0; }
 .phone-content:last-child { padding-bottom: 0; }
 .phone-content-top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .phone-content h3 { font-size: 14px; font-weight: 600; margin: 0; overflow-wrap: anywhere; line-height: 1.6; }

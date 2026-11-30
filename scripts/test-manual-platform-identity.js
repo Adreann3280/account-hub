@@ -27,8 +27,10 @@ function fixture() {
   const S = { accounts, meta: { platforms }, identitySyncTasks: {}, identitySyncBusy: false, busy: new Set(),
     distBusy: false, distJob: null, view: 'accounts', drawerId: null, newPlatform: 'wechat' };
   const data = new Map(), writes = [], calls = [], messages = [];
-  const fields = Object.fromEntries(['modalSubmit', 'fProxyServer', 'fGroup', 'fNote', 'fSeed', 'fProxyUser', 'fProxyPass']
+  const fields = Object.fromEntries(['modalSubmit', 'fProxyServer', 'fGroup', 'fNote', 'fSeed', 'fProxyUser', 'fProxyPass', 'fBrowserProvider']
     .map(id => ['#' + id, { disabled: false, value: '' }]));
+  fields['#fBrowserProvider'].value = 'local';
+  fields['#newBitbrowserPicker .bb-profile-id'] = { value: '' };
   let failOpen = false;
   const c = vm.createContext({ S, console, IDENTITY_SYNC_KEY: 'fixture-pending-identities',
     localStorage: { getItem: key => data.get(key) || null, setItem(key, value) { data.set(key, value); writes.push(JSON.parse(value)); } },

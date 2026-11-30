@@ -44,7 +44,7 @@ function makeBrowser(behaviors) {
     isOpening: () => false,
     isRunning: (id) => sessions.has(id),
     sessionInfo: (id) => sessions.get(id) || null,
-    async open(acc) { this.opens++; sessions.set(acc.id, { headless: true }); },
+    async open(acc) { this.opens++; sessions.set(acc.id, { headless: false, background: true }); },
     async close(id) { this.closes++; sessions.delete(id); },
     async checkLogin(acc, opts) {
       calls.push({ accountId: acc.id, opts });
@@ -90,7 +90,12 @@ const acc = (id) => ({ id, platform: 'channels', nickname: id.toUpperCase(), log
     assert.equal(a.loginState, 'logged_in');
     assert.equal(a.watchState, 'logged_in');
     assert.ok(a.lastWatchAt, '必须记录巡检时间');
-    assert.equal(store.logs.length, 0);
+    // 首次确认为在线 = 一次登录刷新：必须留痕，并落 24h 计时基准（lib/login-ttl.js）
+    assert.equal(store.logs.length, 1);
+    assert.equal(store.logs[0].level, 'success');
+    assert.match(store.logs[0].detail, /登录已刷新（巡检确认在线）/);
+    assert.ok(a.loginRefreshAt, '必须记录登录刷新时间作为 24h 计时基准');
+    assert.equal(a.loginExpiredAt, null);
     assert.equal(browser.closes, 1, '临时拉起的浏览器必须关掉');
     console.log('PASS: 在线账号走 authoritative 复核，不告警，临时窗口已关闭');
   }
@@ -120,7 +125,12 @@ const acc = (id) => ({ id, platform: 'channels', nickname: id.toUpperCase(), log
     a = store.getAccount('b');
     assert.equal(a.loginState, 'logged_in');
     assert.equal(a.watchAlert, null, '恢复后必须清掉告警');
-    assert.equal(store.logs.filter((l) => l.level === 'success').length, 1);
+    // 两条 success：一条「登录已恢复」，一条「登录已刷新」（掉线→在线 = 重新计时）
+    const success = store.logs.filter((l) => l.level === 'success');
+    assert.equal(success.length, 2);
+    assert.ok(success.some((l) => /登录已恢复/.test(l.detail)));
+    assert.ok(success.some((l) => /登录已刷新（巡检确认在线）/.test(l.detail)));
+    assert.ok(a.loginRefreshAt, '恢复后 24h 计时必须重新开始');
     console.log('PASS: 掉线只告警一次，持续掉线不刷屏，恢复后自动清告警');
   }
 
@@ -154,19 +164,19 @@ const acc = (id) => ({ id, platform: 'channels', nickname: id.toUpperCase(), log
     console.log('PASS: 有头窗口与发布中的账号跳过，不抢窗口不抢 Cookie');
   }
 
-  /* 5) 复用已存在的无头会话，避免重复冷启动 */
+  /* 5) 复用虚拟屏幕上的有头后台会话 */
   {
     const store = makeStore([acc('f')]);
     const browser = makeBrowser({ f: IN });
-    browser.sessions.set('f', { headless: true });
+    browser.sessions.set('f', { headless: false, background: true });
     const watch = createAccountWatch({
       store, browser, platforms, configFile: path.join(store.DATA_DIR, 'cfg4.json'), log: () => {},
     });
     await watch.tick({ force: true });
-    assert.equal(browser.opens, 0, '已有无头会话应复用');
+    assert.equal(browser.opens, 0, '已有虚拟屏幕会话应复用');
     assert.equal(browser.closes, 0, '复用的会话不能替用户关掉');
     assert.equal(store.getAccount('f').loginState, 'logged_in');
-    console.log('PASS: 复用已开的无头会话，不重复启动也不误关');
+    console.log('PASS: 复用虚拟屏幕上的有头后台会话');
   }
 
   /* 6) 浏览器启动失败：不动登录态，只记失败 */
@@ -220,7 +230,30 @@ const acc = (id) => ({ id, platform: 'channels', nickname: id.toUpperCase(), log
     console.log('PASS: status() 正确暴露掉线账号与下次巡检时间');
   }
 
-  console.log('\n全部通过：登录态巡检（authoritative 复核 / 告警去重 / uncertain 保护 / 跳过策略 / 配置校验）');
+  /* 9) 已按 24 小时规则判失效的账号：平台接口说在线也不许翻转（粘性） */
+  {
+    const expiredAt = new Date(Date.now() - 3600000).toISOString();
+    const { store, watch } = setup(
+      [{
+        ...acc('k'),
+        loginState: 'logged_out',
+        loginRefreshAt: new Date(Date.now() - 25 * 3600000).toISOString(),
+        loginExpiredAt: expiredAt,
+        loginTtl: 'expired',
+      }],
+      { k: IN },
+    );
+    const r = await watch.tick({ force: true });
+    assert.equal(r.run.expired, 1);
+    const a = store.getAccount('k');
+    assert.equal(a.loginState, 'logged_out', '粘性标记未解除前不许被接口翻回在线');
+    assert.equal(a.watchState, 'expired');
+    assert.ok(a.loginExpiredAt, '粘性标记必须保留');
+    assert.equal(store.logs.length, 0, '翻转被拦下时不该写恢复日志');
+    console.log('PASS: 已判 24h 失效的账号不会被巡检翻回在线');
+  }
+
+  console.log('\n全部通过：登录态巡检（authoritative 复核 / 告警去重 / uncertain 保护 / 跳过策略 / 24h 粘性 / 配置校验）');
   process.exit(0);
 })().catch((e) => {
   console.error('FAIL:', e && e.message);

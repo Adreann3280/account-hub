@@ -9,6 +9,7 @@
 (function () {
   const TYPE_LABELS = { video: '视频', imageText: '图文', article: '文章' };
   const el = (id) => document.getElementById(id);
+  const embedded = !!document.querySelector('#view-accounts #ppPlatforms');
   let state = null;
   let busy = false;
 
@@ -30,6 +31,7 @@
 
   let toastTimer = null;
   function toast(message, bad) {
+    if (embedded) { window.toast(message, bad ? 'err' : 'ok'); return; }
     const box = el('ppToast');
     box.textContent = message;
     box.classList.toggle('bad', !!bad);
@@ -79,7 +81,7 @@
     if (row.proprietaryEnabled && state && !state.enabled) {
       alerts.push('<div class="pp-alert">平台已勾选，但总开关关着，当前不会出现在分发列表。</div>');
     }
-    if (row.proprietaryEnabled && credOk) {
+    if (row.proprietaryEnabled && credOk && state && state.enabled) {
       alerts.push('<div class="pp-alert ok">已参与一键分发：会与其他大众平台一起出现在目标账号列表。</div>');
     }
 
@@ -136,6 +138,7 @@
       });
       state = result;
       render();
+      window.dispatchEvent(new Event('proprietarychange'));
       const name = (result.platforms || []).find((p) => p.id === id);
       toast(next
         ? `${name ? name.name : id} 已参与一键分发`
@@ -158,6 +161,7 @@
     try {
       state = await api('/api/proprietary/' + encodeURIComponent(id) + '/connect', { method: 'POST' });
       render();
+      window.dispatchEvent(new Event('proprietarychange'));
       toast('已接入：账号条目已就绪');
     } catch (error) {
       button.disabled = false;
@@ -179,6 +183,7 @@
         body: JSON.stringify({ enabled: !!next }),
       });
       render();
+      window.dispatchEvent(new Event('proprietarychange'));
       toast(next ? '已开启：专有平台可参与一键分发' : '已关闭：专有平台已从分发列表隐藏');
     } catch (error) {
       box.checked = !next;
@@ -203,5 +208,6 @@
 
   el('ppSwitch').addEventListener('change', (e) => toggleGlobal(e.currentTarget.checked));
   el('ppRefresh').addEventListener('click', load);
-  load();
+  window.ProprietaryAccounts = { load };
+  if (!embedded) load();
 })();

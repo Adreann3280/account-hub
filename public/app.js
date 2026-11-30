@@ -6,6 +6,16 @@ const UNGROUPED_NAME = '未分组';
 
 /* 账号管理里勾选的账号：导出主页链接、批量复制都依赖这份勾选，刷新页面后保留 */
 const ACCOUNT_PICK_KEY = 'ah-account-pick-v1';
+const ACCOUNT_GROUP_ORDER_KEY = 'ah-account-group-order-v1';
+function readAccountGroupOrder() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ACCOUNT_GROUP_ORDER_KEY));
+    return Array.isArray(saved) ? [...new Set(saved.filter(id => typeof id === 'string' && id))] : [];
+  } catch (e) { return []; }
+}
+let accountGroupDrag = null;
+let accountGroupRenderPending = false;
+let accountGroupMerge = null;
 function readPickedAccounts() {
   try {
     const saved = JSON.parse(localStorage.getItem(ACCOUNT_PICK_KEY));
@@ -30,10 +40,65 @@ function readContentAccountMode() {
   } catch (e) { return 'platform'; }
 }
 
+/* 内容与流量 · 前端分页：条目动辄几千条，一次全渲染会把主线程按死。
+   后端接口与数据模型都不动，全量数据仍留在 S.contents，表格只切当前页。 */
+const CONTENT_PAGE_SIZE_KEY = 'ah.contentPageSize';
+const CONTENT_PAGE_SIZES = [50, 100, 200];
+const CONTENT_PAGE_SIZE_DEFAULT = 100;
+const CONTENT_LINK_FILL_LIMIT = 20; // 每页最多自动补 20 条分享链接，避免翻页时刷爆平台接口
+let contentSearchTimer = null; // 内容搜索的 debounce 定时器（#contentSearch 与 #globalSearch 共用）
+function readContentsPageSize() {
+  try {
+    const saved = Number(localStorage.getItem(CONTENT_PAGE_SIZE_KEY));
+    return CONTENT_PAGE_SIZES.includes(saved) ? saved : CONTENT_PAGE_SIZE_DEFAULT;
+  } catch (e) { return CONTENT_PAGE_SIZE_DEFAULT; }
+}
+
+/* 内容与流量 · 表格维度显示：勾选=显示，只控制表格渲染。
+   列宽写在这里而不是 CSS:nth-child —— 隐藏一列后序号会整体前移，按序号写的宽度会串到别的列；
+   styles.css 的 th[data-col] 宽度必须与本表一致（scripts/test-content-columns.js 会逐项比对）。
+   导出字段（CONTENT_CSV_FIELDS）与表格列完全独立，隐藏不影响导出。 */
+const CONTENT_COLUMNS = [
+  { key: 'title', label: '标题', group: 'content', width: 220 },
+  { key: 'screenshot', label: '后台数据截图', group: 'content', width: 200 },
+  { key: 'links', label: '作品 / 分享链接', group: 'content', width: 320 },
+  { key: 'account', label: '账号', group: 'owner', width: 120 },
+  { key: 'platform', label: '平台', group: 'owner', width: 92 },
+  { key: 'views', label: '播放', group: 'metrics', width: 64 },
+  { key: 'likes', label: '点赞', group: 'metrics', width: 64 },
+  { key: 'comments', label: '评论', group: 'metrics', width: 64 },
+  { key: 'shares', label: '分享', group: 'metrics', width: 64 },
+  { key: 'favs', label: '收藏', group: 'metrics', width: 64 },
+  { key: 'dates', label: '发布时间 / 上传时间', group: 'time', width: 132 },
+  { key: 'status', label: '发布状态', group: 'time', width: 96 },
+  { key: 'source', label: '来源', group: 'time', width: 84 },
+];
+const CONTENT_COLUMN_GROUPS = [
+  { key: 'content', label: '内容' },
+  { key: 'owner', label: '归属' },
+  { key: 'metrics', label: '互动数据' },
+  { key: 'time', label: '时间与状态' },
+];
+const CONTENT_COLUMN_PICK_WIDTH = 36; // 勾选列常驻（批量操作入口），不参与隐藏
+const CONTENT_COLUMN_KEYS = new Set(CONTENT_COLUMNS.map(c => c.key));
+const CONTENT_HIDDEN_COLUMNS_KEY = 'ah-content-hidden-columns-v1';
+/* localStorage 是用户可改的：未知 key 丢掉（含常驻的 pick）；13 项全隐等于「只剩勾选框的空表」，
+   按脏数据恢复全部 —— 总得给用户留一条从 UI 里点回来的路 */
+function readContentHiddenColumns() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(CONTENT_HIDDEN_COLUMNS_KEY));
+    if (!Array.isArray(saved)) return new Set();
+    const keys = new Set(saved.filter(k => CONTENT_COLUMN_KEYS.has(k)));
+    return keys.size >= CONTENT_COLUMNS.length ? new Set() : keys;
+  } catch (e) { return new Set(); }
+}
+
 /* ================= 状态 ================= */
 const S = {
   meta: null,
   accounts: [],
+  // 平台同步关联关系（手工维护）：{ relations, accounts }
+  assoc: { relations: [], accounts: [] },
   view: 'overview',
   platformFilter: '',
   groupFilter: [], // 按创建账号时填写的「分组」筛选，可多选；空数组 = 全部分组
@@ -42,9 +107,12 @@ const S = {
   ipLabels: {},
   ipCollapsed: {},
   pickedAccounts: readPickedAccounts(),
+  accountGroupOrder: readAccountGroupOrder(),
   nameGroupDisplay: readNameGroupDisplay(),
   days: 30,
   contents: [],
+  contentsPage: 1, // 当前页码（前端切片，筛选变化时重置为 1）
+  contentsPageSize: readContentsPageSize(), // 每页条数 50/100/200，记在 localStorage
   contentsSeq: 0,
   contentsQuery: '',
   contentAccountIds: null,
@@ -53,6 +121,7 @@ const S = {
   contentAccountQuery: '', // 账号选择器里的关键词（按名称/分组查）
   contentAccountGroupIds: {}, // 当前渲染出的分组 → 组内账号 id，供整组勾选用
   contentSelected: new Set(),
+  contentHiddenColumns: readContentHiddenColumns(), // 表格里隐藏的维度 key（空 Set = 全部显示）
   contentsLoading: false,
   contentsLinksPending: null, // 后台补分享链接的 Promise（不参与加载状态，测试用它等链接补完）
   contentRefreshing: false,
@@ -62,6 +131,8 @@ const S = {
   drawerId: null,
   drawerSeq: 0, // 抽屉请求序号：快速切换账号时作废迟到响应
   contentDetailSeq: 0, // 内容详情弹层请求序号，同上
+  validationSeq: 0, // 自校验报告弹层请求序号，同上
+  validationAccountId: null, // 当前报告对应的账号（重新自检时复用）
   newPlatform: 'douyin',
   busy: new Set(),
   identitySyncTasks: {},
@@ -71,11 +142,12 @@ const S = {
   mergeEventsReady: false,
 
   // 一键分发
-  distMode: 'preview',
+  /* 本次目标（upload | submit）：前台上传待确认，或虚拟屏幕全自动提交。
+   * distMode（preview | fill | submit）是旧字段，仍同步写入 —— 服务端还按 mode 分支执行，
+   * 草稿里也存着它，任何残留引用读到的不应是过期值。两者用 goalToMode / modeToGoal 互转。 */
+  distGoal: 'upload',
+  distMode: 'fill',
   distType: 'video', // video | imageText | article
-  /* 分步断点：空串 = 不自动停（默认，行为与加断点功能之前完全一致）。
-   * 只有用户在下拉里显式选了一段，运行时才会把 breakAt 传给后端。 */
-  distBreakAt: '',
   distStages: null, // 服务端 /api/distribute/preview 返回的阶段定义（唯一数据源，前端不复制顺序）
   distOverrides: {}, // { [platform]: {title, desc, topics} } 分平台微调
   distOverridesOpen: {}, // { [platform]: true } 微调面板展开状态，重渲染后保持
@@ -86,7 +158,9 @@ const S = {
   proprietary: { enabled: true, platforms: {} },
   distAccountMode: 'name',
   distAccountQuery: '',
-  distAccountPlatform: '',
+  // 组别 / 平台两个筛选维度都支持多选（取并集），跨维度取交集；空数组表示该维度不限。
+  distAccountGroups: [],
+  distAccountPlatforms: [],
   distAccountsPicked: false,
   distPreview: null,
   distShots: {}, // accountId → 最近一次执行的现场截图
@@ -96,13 +170,9 @@ const S = {
   distPollTimer: null,
   distPollSeq: 0,
   distBusy: false,
+  // 刷新（= 终止本次分发）正在进行中：按钮要能连点两下不重复发请求
+  distRefreshBusy: false,
   distHistory: [],
-  // 收件箱 → 一键分发：待确认篮子（标题/文案/账号/素材都已带过来，等人工确认后再建任务）
-  distBasket: [],
-  distBasketIndex: 0,
-  distBasketBusy: false,
-  // 素材箱 → 一键分发：记录上一次由素材写进表单的原值，用来判断"这个字段是人改过的还是素材填的"
-  distMaterialFilled: {},
 
   // 素材规格校验（视频/封面）
   videoMeta: null, // { fileName,width,height,durationSec,sizeMB,source }
@@ -161,7 +231,7 @@ function notifyStorageWarning(response) {
   }
   lastStorageWarning = encoded;
 }
-// inbox.js / materials.js 走各自的 fetch 封装：从这里取同一个告警函数，
+// 独立脚本（如平台窗口页）走各自的 fetch 封装：从这里取同一个告警函数，
 // 否则那几处写操作会把「数据没落盘」静默吞掉（用户以为存了其实没存）
 window.notifyStorageWarning = notifyStorageWarning;
 
@@ -232,7 +302,7 @@ function platIcon(p, size) {
 function platformOf(id) {
   return (S.meta && S.meta.platforms.find((p) => p.id === id)) || { name: id, color: '#888', metricLabels: {} };
 }
-// 跨文件取平台中文名的唯一出口：inbox.js 之类独立脚本不用再各存一份平台名表。
+// 跨文件取平台中文名的唯一出口：独立脚本不用再各存一份平台名表。
 // 还没拿到 /api/meta（或该平台不在 meta 里）时返回 undefined，由调用方回落到本文件的兜底表。
 window.platformNameOf = (id) => {
   const p = S.meta && S.meta.platforms.find((x) => x.id === id);
@@ -267,17 +337,17 @@ function platformSupportsType(platformId, type) {
  */
 const XC_LINKS = [
   {
-    title: '专有平台设置',
+    title: '星车场账号管理',
     badge: { text: '分发开关', cls: 'warn' },
-    desc: '总开关 + 平台勾选 + 账号接入 + 后台链接。星车场默认不参与一键分发，要在这里勾选后才会出现在目标账号里。',
-    href: '/proprietary.html',
-    btn: '打开专有平台',
+    desc: '在账号管理中接入星车场、设置分发开关，并打开视频、资讯和直播管理入口。',
+    href: '/#accounts',
+    btn: '打开账号管理',
     primary: true,
   },
   {
     title: '直播管理',
-    badge: { text: 'API 直连', cls: 'ok' },
-    desc: '直播列表与筛选、详情、互动数据、转直播中、下播、删除回放。全部走后端接口，不启动浏览器。',
+    badge: { text: '页面操作', cls: 'ok' },
+    desc: '封面与创建直播走浏览器后台页面（可在页面启用 IM），列表 / 详情 / 互动 / 上下播仍走后端接口。',
     href: '/xccqc-live.html',
     btn: '打开直播管理',
   },
@@ -317,6 +387,64 @@ function renderToolCards() {
     </div>`).join('');
 }
 
+/* 工具箱第二组卡片：Photoshop 图层模板 + 随账号浏览器侧载的扩展。
+   状态要现查（PS 是否已连接、壹伴是否就位），所以不放进静态的 XC_LINKS。
+   两边的文案都来自后端，插 HTML 前一律过 esc()（上面的通用转义函数）。 */
+async function loadToolsExtra() {
+  const [ps, ext] = await Promise.all([
+    api('/api/ps/status').catch(() => null),
+    api('/api/extensions').catch(() => null),
+  ]);
+  return { ps, extensions: ext };
+}
+
+function renderExtraToolCards(state) {
+  const ps = state.ps;
+  const psGrid = document.getElementById('psToolGrid');
+  if (psGrid) {
+    const mock = ps && ps.backend === 'mock';
+    const live = ps && ps.available && !mock;
+    const badge = mock ? { text: '模拟模式', cls: 'warn' }
+      : live ? { text: '已连接', cls: 'ok' }
+        : { text: '未连接', cls: 'warn' };
+    const desc = live
+      ? `已连上 ${ps.name || 'Photoshop'} ${ps.version || ''}，当前打开 ${(ps.documents || []).length} 份文档。`
+      : mock
+        ? '模拟模式：用虚拟文档演示替换 / 拖动 / 导出，不写回真实 Photoshop。'
+        : (ps && ps.hint) || '还没有连上本机 Photoshop，打开编辑器后会告诉你怎么办。';
+    psGrid.innerHTML = `
+      <div class="tool-card">
+        <h3>图层模板编辑器<span class="tool-badge ${badge.cls}">${badge.text}</span></h3>
+        <p>${esc(desc)}</p>
+        <div class="tool-actions">
+          <a class="btn btn-primary" href="/ps.html" target="_blank" rel="noopener">打开编辑器</a>
+        </div>
+      </div>`;
+  }
+
+  const extGrid = document.getElementById('extToolGrid');
+  if (!extGrid) return;
+  const items = (state.extensions && state.extensions.items) || [];
+  const sessions = (state.extensions && state.extensions.sessions) || [];
+  if (!items.length) {
+    extGrid.innerHTML = '<div class="tool-card"><h3>没有登记扩展</h3><p>当前没有任何随账号浏览器侧载的扩展。</p></div>';
+    return;
+  }
+  extGrid.innerHTML = items.map((it) => {
+    const ready = !!(it.present && it.enabled);
+    const mounted = sessions.filter((s) => (s.extensions || []).some((x) => x.id === it.id)).length;
+    const desc = ready
+      ? `版本 ${esc(it.version || '')}（manifest v${esc(it.manifestVersion)}），打开 ${esc((it.platforms || []).join(' / '))} 账号时随窗口加载${mounted ? `；当前有 ${mounted} 个窗口挂着它` : ''}。`
+      : esc(it.error || '扩展文件缺失或版本不受支持');
+    return `
+      <div class="tool-card">
+        <h3>${esc(it.name || it.id)}<span class="tool-badge ${ready ? 'ok' : 'warn'}">${ready ? '已就绪' : '未就绪'}</span></h3>
+        <p>${desc}</p>
+        <div class="tool-actions"><span class="card-sub">${esc(it.dir || '')}</span></div>
+      </div>`;
+  }).join('');
+}
+
 async function loadTools() {
   const setText = (id, v) => {
     const el = document.getElementById(id);
@@ -326,6 +454,13 @@ async function loadTools() {
   renderToolCards();
   setText('xcState', '检测中');
   setText('xcIdentity', '正在检测后台连接…');
+
+  // 这两张卡片各自独立取数：任何一个接口挂了只影响它自己
+  loadToolsExtra().then((state) => renderExtraToolCards(state)).catch(() => {});
+  const psRefresh = document.getElementById('psRefreshBtn');
+  if (psRefresh) psRefresh.onclick = () => loadTools();
+  const extRefresh = document.getElementById('extRefreshBtn');
+  if (extRefresh) extRefresh.onclick = () => loadTools();
 
   try {
     const s = await api('/api/xccqc/status');
@@ -364,13 +499,14 @@ async function loadTools() {
 /* ================= 视图切换 ================= */
 const VIEW_META = {
   overview: ['数据总览', '跨平台账号的流量与内容表现，一屏看完'],
-  accounts: ['账号管理', '每个账号一套独立浏览器环境，登录态互不干扰'],
+  accounts: ['账号管理', '集中管理平台账号、浏览器环境与发布入口'],
   content: ['内容与流量', '按账号检索上传与发布记录，查看播放与互动数据'],
+  'wechat-media': ['微信素材', '本机微信里的原图与原视频：本地解密、导出，或直接建成发布批次'],
   distribute: ['一键分发', '一份内容，按各平台规则自动适配后分发到多个账号'],
-  inbox: ['待发布收件箱', '手动上传的素材先落这里，确认后再分发'],
   phone: ['手机发布', 'USB 连接安卓手机，识别账号并匹配待发布内容'],
   history: ['任务历史', '查看历史发布任务、执行步骤和分享链接'],
-  tools: ['工具箱', '非主力平台的专用工具：星车场后台直连、直播管理与数据入口'],
+  'ai-monitor': ['AI 发布监控', '连接模型，跟踪视频与文章任务并分析发布异常'],
+  tools: ['工具箱', '非主力平台的专用工具：星车场后台直连、Photoshop 图层模板与账号浏览器扩展'],
   settings: ['环境与设置', '隔离机制、内核信息与操作日志'],
 };
 
@@ -382,19 +518,20 @@ function setView(name) {
   if (!['distribute', 'history'].includes(name)) stopDistPoll();
   if (name !== 'distribute') pauseDistVideoPreview();
   S.view = name;
+  if (window.AIMonitor) window.AIMonitor.setActive(name === 'ai-monitor');
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== 'view-' + name));
   $('#pageTitle').textContent = VIEW_META[name][0];
   $('#pageDesc').textContent = VIEW_META[name][1];
   if (name === 'overview') loadOverview();
-  if (name === 'accounts') { renderAccounts(); loadSyncStatus({ silent: true }); }
+  if (name === 'accounts') { renderAccounts(); loadAssociations(); window.ProprietaryAccounts?.load(); }
   if (name === 'content') {
     // 失效账号要在搜索结果里点名到「平台 · 昵称」，所以先同步一次账号登录态，
     // 别用页面打开时那份可能隔了几十分钟的缓存；拉取失败就退回缓存继续加载内容。
     loadAccounts().catch(() => {}).then(() => { if (S.view === 'content') loadContents(); });
   }
+  if (name === 'wechat-media' && window.WechatMedia) window.WechatMedia.load();
   if (name === 'distribute') loadDistributeView();
-  if (name === 'inbox' && window.InboxView) window.InboxView.load();
   if (name === 'phone' && window.PhoneHub) window.PhoneHub.load();
   if (name === 'tools') loadTools();
   if (name === 'history') {
@@ -622,7 +759,8 @@ async function refreshShareLink(contentId, btn, opts = {}) {
     const r = await api('/api/contents/' + encodeURIComponent(contentId) + '/share-link', { method: 'POST', body: '{}' });
     const copied = await copyText(r.shortUrl);
     toast(copied ? '已复制分享链接：' + r.shortUrl : '已获取：' + r.shortUrl, 'ok');
-    if (opts.reload !== false) await loadContents();
+    // 单行取链接后重载列表：用户可能正停在第 4 页，别把人弹回第 1 页
+    if (opts.reload !== false) await loadContents({ keepPage: true });
   } catch (err) {
     const p = err.payload || {};
     const reason = p.reason || p.error || err.message || '获取失败';
@@ -758,7 +896,7 @@ function renderWatch() {
       bar.innerHTML = `<span class="watch-bar-mark">!</span>
         <div class="watch-bar-text">
           <b>${lost.length} 个账号登录已失效</b>
-          <span>${esc(names)}${lost.length > 3 ? ` 等 ${lost.length} 个` : ''} · 打开对应账号窗口重新扫码即可恢复</span>
+          <span>${esc(names)}${lost.length > 3 ? ` 等 ${lost.length} 个` : ''} · 打开对应账号窗口重新扫码即可恢复${w.loginTtl && w.loginTtl.expiredCount ? ` · 其中 ${w.loginTtl.expiredCount} 个为满 24h 自动判失效` : ''}</span>
         </div>
         <button class="btn btn-sm btn-soft" data-watch-go="accounts">去处理</button>`;
     }
@@ -772,6 +910,10 @@ function renderWatch() {
     `${watchIntervalText(w.intervalMs)}检查 ${total} 个账号`,
     w.running ? '正在巡检…' : last ? `上次 ${ago(last.at)}完成（${last.total} 个，耗时 ${Math.max(1, Math.round((last.durationMs || 0) / 1000))}s）` : `已检查 ${checked}/${total}，还没跑完一轮`,
     w.lostCount ? `${w.lostCount} 个掉线` : '暂无掉线',
+    w.loginTtl && w.loginTtl.expiringCount ? `${w.loginTtl.expiringCount} 个登录即将到期` : '',
+    // 已按 24h 判失效的账号已经算在 lostCount 里，这里只能写成「其中」，
+    // 并列成两个独立数字会让用户以为掉线数量要加起来
+    w.loginTtl && w.loginTtl.expiredCount ? `其中 ${w.loginTtl.expiredCount} 个为满 24h 自动判失效` : '',
     w.uncertainCount ? `${w.uncertainCount} 个待确认` : '',
     last && last.skipped ? `${last.skipped} 个跳过（窗口开着或发布中）` : '',
   ].filter(Boolean);
@@ -804,92 +946,117 @@ async function runWatchNow() {
   }
 }
 
-/* ================= 平台同步关系（只在账号管理界面手动刷新） ================= */
+/* ================= 平台同步关联关系（手工维护） ================= */
 /*
- * 同步关系查询一次要为一个账号开一次无头浏览器，几十个账号 × 三个内容形态
- * 要跑几十分钟，所以发布链路不再查。发布时直接用这里的缓存，证据缺失按无同步发。
- * 服务端 POST /api/platform-sync/refresh-all 异步点火，进度靠轮询 GET /api/platform-sync。
+ * 平台侧「发布后再同步到另一个账号」的开关没有稳定的自动读取方式（每次要为一个账号
+ * 开一次无头浏览器，几十个账号就是几十分钟，页面一改就失效），所以改成在这里手工登记：
+ *   源账号 → 目标账号（可限定视频/图文/文章）
+ * 分发时目标账号就不直接发送，等源账号发完再核验同步结果。系统不再探测平台开关。
  */
-const SYNC_POLL_MS = 3000;
-const SYNC_POLL_MAX = 1800; // 最多轮询 1800 次 = 90 分钟（51 个账号 × 3 种形态可能更久）
+const ASSOC_TYPE_LABELS = { video: '视频', imageText: '图文', article: '文章' };
 
-async function loadSyncStatus(opts = {}) {
+async function loadAssociations() {
   try {
-    const r = await api('/api/platform-sync', { signal: AbortSignal.timeout(8000) });
-    S.sync = r;
-    renderSyncStatus();
-    return r;
+    const r = await api('/api/associations', { signal: AbortSignal.timeout(8000) });
+    S.assoc = { relations: Array.isArray(r.relations) ? r.relations : [], accounts: Array.isArray(r.accounts) ? r.accounts : [], error: '' };
+    renderAssociations();
+    return S.assoc;
   } catch (e) {
-    if (!opts.silent) S.sync = null;
+    // 读失败不能伪装成「没有关联关系」：保留上一次的数据，只在摘要里说清楚。
+    // 清空会让用户以为关联全丢了，进而重新配一遍，反而制造重复同步。
+    S.assoc = { relations: (S.assoc && S.assoc.relations) || [], accounts: (S.assoc && S.assoc.accounts) || [],
+      error: '关联关系读取失败，请刷新页面重试' };
+    renderAssociations();
     return null;
   }
 }
 
-function renderSyncStatus() {
-  const r = S.sync;
-  if (!r || !Array.isArray(r.accounts)) return;
-  const accounts = r.accounts;
-  const p = r.progress || {};
-  const parts = [];
-  if (p.total) {
-    // 当轮统计：只按本次真正读到的结果算，失败沿用旧证据的不能算「已核对」
-    parts.push(`本轮核对成功 ${p.verified || 0} · 未读到 ${p.failed || 0}（沿用上次证据）`);
-  } else {
-    // 没有刷新记录时退回按账号当前证据计数，并标明这是历史证据
-    const historical = accounts.filter((a) => a.status === 'verified' || a.status === 'unsupported').length;
-    parts.push(`历史证据已核对 ${historical}/${accounts.length} 个账号`);
-  }
-  if (p.finishedAt) parts.push(`上次刷新 ${ago(p.finishedAt)}`);
-  else if (p.active) parts.push('本轮刷新进行中');
-  else parts.push('还没有手动刷新过');
-  if (p.total) parts.push(`进度 ${p.done}/${p.total}`);
-  if (p.error) parts.push(`上次刷新出错：${p.error}`);
-  if (p.active && p.current) parts.push(`正在查 ${p.current}`);
-  const summary = $('#syncSummary');
-  if (summary) summary.textContent = parts.join(' · ');
-  const runState = $('#syncRunState');
-  if (runState) {
-    runState.classList.toggle('hidden', !p.active);
-    runState.textContent = p.active ? `刷新中 ${p.done}/${p.total}` : '';
-  }
-  const btn = $('#btnSyncRefresh');
-  if (btn) btn.disabled = !!p.active;
+function assocAccountLabel(id) {
+  const account = ((S.assoc && S.assoc.accounts) || []).find((row) => row.id === id);
+  if (!account) return '已删除账号';
+  return account.nickname + ' · ' + account.platformName;
 }
 
-async function runSyncRefreshNow() {
-  const btn = $('#btnSyncRefresh');
-  if (btn) btn.disabled = true;
-  const contentTypes = [];
-  if ($('#syncTypeVideo')?.checked) contentTypes.push('video');
-  if ($('#syncTypeImageText')?.checked) contentTypes.push('imageText');
-  if ($('#syncTypeArticle')?.checked) contentTypes.push('article');
-  if (!contentTypes.length) {
-    toast('请至少勾选一个内容形态', 'warn');
-    if (btn) btn.disabled = false;
+function renderAssociations() {
+  const state = S.assoc || { relations: [], accounts: [] };
+  const enabledCount = state.relations.filter((row) => row.enabled).length;
+  const summary = $('#assocSummary');
+  if (summary) {
+    // 读失败时优先显示错误：这时候「还没有关联关系」是假象，会让人以为配置全丢了
+    summary.textContent = state.error
+      ? state.error + (state.relations.length ? `（下面是上次读到的 ${state.relations.length} 条）` : '')
+      : state.relations.length
+        ? `${state.relations.length} 条关联 · ${enabledCount} 条启用`
+        : '还没有关联关系';
+  }
+  // 两个下拉框：重渲染时保留已选值，选中的账号被删掉才回落到第一项
+  const options = state.accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.nickname + ' · ' + a.platformName)}</option>`).join('');
+  for (const select of [$('#assocSource'), $('#assocTarget')]) {
+    if (!select) continue;
+    const keep = select.value;
+    select.innerHTML = options || '<option value="">没有可用账号</option>';
+    if (keep && state.accounts.some((a) => a.id === keep)) select.value = keep;
+  }
+  const list = $('#assocList');
+  if (!list) return;
+  if (!state.relations.length) {
+    list.innerHTML = '<div class="muted-sm">还没有关联关系。平台侧开启同步后，在这里把「源账号 → 目标账号」勾上，分发时目标账号就不会重复发送。</div>';
     return;
   }
+  list.innerHTML = state.relations.map((row) => {
+    const types = (row.contentTypes || []).map((type) => ASSOC_TYPE_LABELS[type] || type).join(' / ');
+    return `<div data-assoc-row="${esc(row.id)}" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 0;border-top:1px solid var(--line)">
+      <span style="flex:1 1 260px;min-width:0">${esc(assocAccountLabel(row.sourceAccountId))} → ${esc(assocAccountLabel(row.targetAccountId))}</span>
+      <span class="muted-sm">${esc(types)}</span>
+      <label class="muted-sm"><input type="checkbox" data-assoc-toggle ${row.enabled ? 'checked' : ''}> 启用</label>
+      <button class="btn btn-sm btn-ghost" data-assoc-delete>删除</button>
+    </div>`;
+  }).join('');
+}
+
+async function addAssociation() {
+  const sourceAccountId = $('#assocSource')?.value || '';
+  const targetAccountId = $('#assocTarget')?.value || '';
+  const contentTypes = $$('.assoc-type').filter((box) => box.checked).map((box) => box.value);
+  if (!sourceAccountId || !targetAccountId) return toast('请选择源账号和目标账号', 'warn');
+  if (sourceAccountId === targetAccountId) return toast('源账号和目标账号不能是同一个', 'warn');
+  if (!contentTypes.length) return toast('至少选择一种内容形态', 'warn');
+  const btn = $('#btnAssocAdd');
+  if (btn) btn.disabled = true;
   try {
-    await api('/api/platform-sync/refresh-all', { method: 'POST', body: JSON.stringify({ contentTypes }) });
-    toast('已开始刷新同步关系：逐个账号开页面查询，请保持这个页面开着', 'ok');
-    for (let i = 0; i < SYNC_POLL_MAX; i++) {
-      await new Promise((r) => setTimeout(r, SYNC_POLL_MS));
-      const r = await loadSyncStatus({ silent: true });
-      if (!r) break;
-      if (!r.progress?.active) {
-        const p = r.progress || {};
-        // 只报本轮真正读到的结果；失败的沿用上次证据，不能笼统说「已核对」
-        toast(`本轮核对 ${p.verified || 0} 个成功` + (p.failed ? `、${p.failed} 个没读到（沿用上次证据）` : ''),
-          p.failed ? 'warn' : 'ok', p.failed ? 6000 : 3000);
-        return;
-      }
-    }
-    toast('同步关系仍在后台刷新，可稍后回到这个页面查看进度', 'warn', 6000);
+    await api('/api/associations', { method: 'POST',
+      body: JSON.stringify({ sourceAccountId, targetAccountId, contentTypes, enabled: true }) });
+    toast('已保存关联关系', 'ok');
+    await loadAssociations();
+    updateDistSyncPlan();
   } catch (e) {
     toast(e.message, 'err');
   } finally {
-    const b = $('#btnSyncRefresh');
-    if (b) b.disabled = false;
-    renderSyncStatus();
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleAssociation(id, enabled) {
+  try {
+    await api('/api/associations', { method: 'POST', body: JSON.stringify({ id, enabled }) });
+    toast(enabled ? '已启用关联关系' : '已停用关联关系', 'ok');
+    await loadAssociations();
+    updateDistSyncPlan();
+  } catch (e) {
+    toast(e.message, 'err');
+    await loadAssociations();
+  }
+}
+
+async function deleteAssociation(id) {
+  try {
+    await api('/api/associations/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('已删除关联关系', 'ok');
+    await loadAssociations();
+    updateDistSyncPlan();
+  } catch (e) {
+    toast(e.message, 'err');
+    await loadAssociations();
   }
 }
 
@@ -909,7 +1076,30 @@ async function toggleWatch() {
   }
 }
 
+async function saveAccountSettings(form) {
+  const id = form.dataset.accountSettings;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await api('/api/accounts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({
+      group: form.elements.group.value.trim(), note: form.elements.note.value.trim(),
+    }) });
+    await refreshSilently();
+    if (S.drawerId === id) await openDrawer(id);
+    toast('账号设置已保存', 'ok');
+  } catch (e) {
+    toast('保存失败，' + e.message, 'err');
+  } finally { button.disabled = false; }
+}
+
 /* ================= 账号列表 ================= */
+function showAccountPlatformSettings() {
+  setView('accounts');
+  const panel = $('#accountPlatformSettings');
+  panel.open = true;
+  panel.scrollIntoView({ block: 'start' });
+}
+
 async function loadAccounts() {
   const r = await api('/api/accounts', { signal: AbortSignal.timeout(15000) });
   S.accounts = (r.accounts || []).map(normalizeAccountIdentity);
@@ -929,11 +1119,19 @@ function statePills(acc) {
   if (acc.running) {
     parts.push('<span class="pill pill-run"><span class="state-dot" style="background:#2c62f6"></span>运行中</span>');
   }
-  if (acc.loginState === 'logged_in') parts.push('<span class="pill pill-ok">已登录</span>');
+  // 登录态按 24 小时判失效：这是粘性的到期标记，重新扫码登录后才会清空
+  // 到期与「已掉线」互斥：24h 判失效本身就会把 loginState 写成 logged_out，
+  // 两个独立 push 会让同一个账号并排挂两条 warn 胶囊
+  const expired = !!acc.loginExpiredAt && acc.loginState === 'logged_out';
+  if (expired) {
+    const tip = `巡检到期于 ${fmtDate(acc.loginExpiredAt, true)}：登录态已满 24 小时未刷新，需重新扫码登录`;
+    parts.push(`<span class="pill pill-warn" title="${esc(tip)}">已到期，待重新扫码</span>`);
+  } else if (acc.loginState === 'logged_in') parts.push('<span class="pill pill-ok">已登录</span>');
   else if (acc.loginState === 'logged_out') {
     // watchAlert 有值 = 巡检亲眼看到「从在线变掉线」；
     // 从没登录过的新账号同样是 logged_out，但那不叫掉线，别混成一句话。
-    const lost = !!acc.watchAlert;
+    // 已到期的不算掉线（上面那一支已经说清楚了），避免同一账号两条告警。
+    const lost = !!acc.watchAlert && !acc.loginExpiredAt;
     const tip = lost
       ? `巡检于 ${fmtDate(acc.watchAlert.at, true)} 发现登录失效：${acc.watchAlert.reason || ''}`
       : '还没有完成登录，或登录凭据已不存在';
@@ -942,12 +1140,24 @@ function statePills(acc) {
   return parts.join('');
 }
 
+/** 登录态有效期剩余时间文案：有效期由后端巡检下发（缺省 24 小时） */
+function ttlRemainText(iso) {
+  if (!iso) return '—';
+  const remain = new Date(iso).getTime() + (S.watch?.loginTtl?.ttlMs || 86400000) - Date.now();
+  if (remain <= 0) return '已超时';
+  if (remain >= 3600000) return `${Math.floor(remain / 3600000)}h`;
+  return `${Math.max(1, Math.round(remain / 60000))}m`;
+}
+
 /** 巡检结论的一句话说明，列表里跟在状态胶囊下面 */
 function watchText(a) {
+  if (a.loginExpiredAt) return `已失效 · 超 24h 未刷新（刷新于 ${ago(a.loginRefreshAt)}）`;
   if (a.watchState === 'uncertain') return `巡检待确认 · ${ago(a.lastWatchAt)}`;
   if (!a.lastWatchAt) return a.lastLoginCheckAt ? `上次检测 ${ago(a.lastLoginCheckAt)}` : '尚未巡检';
   if (a.loginState === 'logged_out') return `掉线已确认 · ${ago(a.lastWatchAt)}`;
-  return `巡检 ${ago(a.lastWatchAt)}`;
+  const base = `巡检 ${ago(a.lastWatchAt)}`;
+  if (a.loginRefreshAt && a.loginState === 'logged_in') return `${base} · 登录 ${ago(a.loginRefreshAt)}（剩 ${ttlRemainText(a.loginRefreshAt)}）`;
+  return base;
 }
 
 /** 账号头像：优先用识别到的平台头像，失败/没有则回退到首字母色块 */
@@ -1014,7 +1224,7 @@ function accountMatchesGroup(a) {
 }
 
 function accountKeyword(a) {
-  return [a.nickname, (a.platformProfile || {}).name, a.group, a.note, a.platformName, a.egressIp]
+  return [a.nickname, (a.platformProfile || {}).name, a.nameGroup, a.group, a.note, a.platformName, a.egressIp]
     .join(' ').toLowerCase();
 }
 
@@ -1065,6 +1275,9 @@ function renderAccountFilters(q) {
 }
 
 function renderAccounts() {
+  // 后台刷新不能替换正在拖动的 DOM；拖放结束后统一更新。
+  if (accountGroupDrag) { accountGroupRenderPending = true; return; }
+  accountGroupRenderPending = false;
   const q = S.accountQuery.trim().toLowerCase();
   renderAccountFilters(q);
   $$('#nameGroupDisplay [data-group-display]').forEach((b) => {
@@ -1073,7 +1286,192 @@ function renderAccounts() {
     b.setAttribute('aria-pressed', String(active));
   });
   renderIpGroups(q);
+  $('#btnResetAccountOrder').disabled = !S.accountGroupOrder.length;
   updateAccountPickUI();
+}
+
+/* ================= 账号框排序（只保存在当前浏览器） ================= */
+function orderedAccountGroups() {
+  const groups = AccountGroups.groupAccountsByName(S.accounts);
+  const ranks = new Map(S.accountGroupOrder.map((id, index) => [id, index]));
+  const rank = group => Math.min(...group.accounts.map(a => ranks.get(a.id) ?? Infinity));
+  // 用账号 ID 记住位置，平台同步昵称或新增组内账号时仍能找到原来的框。
+  return groups.sort((a, b) => rank(a) - rank(b));
+}
+
+function saveAccountGroupOrder(groups, focusKey) {
+  const next = groups.flatMap(group => group.accounts.map(a => a.id));
+  let saved = true;
+  try { localStorage.setItem(ACCOUNT_GROUP_ORDER_KEY, JSON.stringify(next)); }
+  catch (e) { saved = false; }
+  S.accountGroupOrder = next;
+  renderAccounts();
+  const handle = $$('#ipGroups [data-account-drag]').find(el => el.dataset.accountDrag === focusKey);
+  if (handle) handle.focus({ preventScroll: true });
+  toast(saved ? '账号框位置已保存' : '位置已调整，但浏览器无法保存，刷新后可能恢复原位', saved ? 'ok' : 'warn');
+}
+
+function moveAccountGroup(sourceKey, targetKey, after) {
+  if (!sourceKey || sourceKey === targetKey) return false;
+  // 排序始终基于完整列表，筛选隐藏的账号框不会丢失。
+  const groups = orderedAccountGroups();
+  const originalKeys = groups.map(group => group.key);
+  const source = groups.findIndex(group => group.key === sourceKey);
+  if (source < 0 || !groups.some(group => group.key === targetKey)) return false;
+  const [moved] = groups.splice(source, 1);
+  const target = groups.findIndex(group => group.key === targetKey);
+  groups.splice(target + (after ? 1 : 0), 0, moved);
+  if (groups.every((group, index) => group.key === originalKeys[index])) return false;
+  saveAccountGroupOrder(groups, sourceKey);
+  return true;
+}
+
+function clearAccountDropHint() {
+  $$('#ipGroups .account-drop-before, #ipGroups .account-drop-after, #ipGroups .account-drop-merge').forEach(el => {
+    el.classList.remove('account-drop-before', 'account-drop-after', 'account-drop-merge');
+  });
+}
+
+function accountGroupDropAction(card, clientY) {
+  const rect = card.getBoundingClientRect();
+  const position = (clientY - rect.top) / rect.height;
+  if (position < .25) return 'before';
+  if (position > .75) return 'after';
+  return 'merge';
+}
+
+function openAccountGroupMerge(sourceKey, targetKey) {
+  if (sourceKey === targetKey) return;
+  const groups = orderedAccountGroups();
+  const source = groups.find(group => group.key === sourceKey);
+  const target = groups.find(group => group.key === targetKey);
+  if (!source || !target) return toast('分组已变化，请重新拖拽', 'warn');
+  const snapshot = group => ({ key: group.key, name: group.name, accountIds: group.accounts.map(a => a.id) });
+  accountGroupMerge = { source: snapshot(source), target: snapshot(target), busy: false };
+  $('#accountGroupMergeSummary').textContent = `将「${source.name}」与「${target.name}」的全部 ${source.count + target.count} 个账号合并为一个分组。`;
+  $('#accountGroupMergeOptions').innerHTML = [source, target].map((group, index) =>
+    `<label class="account-merge-option"><input type="radio" name="accountGroupMergeName" value="${index === 0 ? 'source' : 'target'}" required><span><b>${esc(group.name)}</b><small>原分组 ${group.count} 个账号 · ${Object.keys(group.platforms).length} 个平台</small></span></label>`
+  ).join('');
+  $('#accountGroupMergeStatus').textContent = '';
+  $('#accountGroupMergeConfirm').disabled = true;
+  $('#accountGroupMergeConfirm').textContent = '确认合并';
+  $('#accountGroupMergeDialog').showModal();
+}
+
+function bindAccountGroupMerge() {
+  const dialog = $('#accountGroupMergeDialog');
+  const confirm = $('#accountGroupMergeConfirm');
+  const cancel = $('#accountGroupMergeCancel');
+  $('#accountGroupMergeOptions').addEventListener('change', () => {
+    confirm.disabled = !accountGroupMerge || accountGroupMerge.busy || accountGroupMerge.conflict;
+  });
+  cancel.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('cancel', event => {
+    if (accountGroupMerge?.busy) event.preventDefault();
+  });
+  dialog.addEventListener('close', () => {
+    accountGroupMerge = null;
+  });
+  $('#accountGroupMergeForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    const pending = accountGroupMerge;
+    const choice = $('#accountGroupMergeOptions input:checked')?.value;
+    if (!pending || pending.busy || pending.conflict || !['source', 'target'].includes(choice)) return;
+    pending.busy = true;
+    confirm.disabled = true;
+    cancel.disabled = true;
+    confirm.textContent = '正在合并…';
+    $('#accountGroupMergeOptions').disabled = true;
+    $('#accountGroupMergeStatus').textContent = '';
+    try {
+      const result = await api('/api/account-groups/merge', { method: 'POST', body: JSON.stringify({
+        source: pending.source, target: pending.target, name: pending[choice].name,
+      }) });
+      S.accounts = result.accounts.map(normalizeAccountIdentity);
+      fillAccountSelect();
+      renderAccounts();
+      dialog.close();
+      toast(`已合并为「${result.group.name}」，共 ${result.group.count} 个账号`, 'ok');
+    } catch (error) {
+      $('#accountGroupMergeStatus').textContent = error.message;
+      if (error.status === 409) {
+        pending.conflict = true;
+        await refreshSilently();
+      }
+    } finally {
+      pending.busy = false;
+      confirm.disabled = !!pending.conflict;
+      cancel.disabled = false;
+      confirm.textContent = '确认合并';
+      $('#accountGroupMergeOptions').disabled = false;
+    }
+  });
+}
+
+function finishAccountGroupDrag() {
+  accountGroupDrag = null;
+  clearAccountDropHint();
+  $$('#ipGroups .account-is-dragging').forEach(el => el.classList.remove('account-is-dragging'));
+  if (accountGroupRenderPending) renderAccounts();
+}
+
+function bindAccountGroupDrag() {
+  bindAccountGroupMerge();
+  const box = $('#ipGroups');
+  box.addEventListener('dragstart', e => {
+    const handle = e.target.closest('[data-account-drag]');
+    if (!handle || !e.dataTransfer) return;
+    const card = handle.closest('.ip-group');
+    accountGroupDrag = { key: handle.dataset.accountDrag };
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-accounthub-account-group', accountGroupDrag.key);
+    e.dataTransfer.setData('text/plain', accountGroupDrag.key);
+    e.dataTransfer.setDragImage(card, 24, 20);
+    card.classList.add('account-is-dragging');
+  });
+  box.addEventListener('dragover', e => {
+    if (!accountGroupDrag || !e.dataTransfer) return;
+    const card = e.target.closest('.ip-group');
+    clearAccountDropHint();
+    if (!card || card.dataset.ipgroup === accountGroupDrag.key) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    card.classList.add('account-drop-' + accountGroupDropAction(card, e.clientY));
+  });
+  box.addEventListener('dragleave', e => {
+    if (!box.contains(e.relatedTarget)) clearAccountDropHint();
+  });
+  box.addEventListener('drop', e => {
+    if (!accountGroupDrag) return;
+    e.preventDefault();
+    const source = accountGroupDrag.key;
+    const card = e.target.closest('.ip-group');
+    const target = card?.dataset.ipgroup;
+    const action = card ? accountGroupDropAction(card, e.clientY) : '';
+    finishAccountGroupDrag();
+    if (action === 'merge') openAccountGroupMerge(source, target);
+    else if (target) moveAccountGroup(source, target, action === 'after');
+  });
+  box.addEventListener('dragend', finishAccountGroupDrag);
+  // 拖出列表或按 Esc 取消时，也清掉拖动状态。
+  document.addEventListener('drop', finishAccountGroupDrag);
+  document.addEventListener('dragend', finishAccountGroupDrag);
+  box.addEventListener('keydown', e => {
+    const handle = e.target.closest('[data-account-drag]');
+    if (!handle || !e.altKey || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    const keys = $$('#ipGroups .ip-group').map(el => el.dataset.ipgroup);
+    const index = keys.indexOf(handle.dataset.accountDrag);
+    const target = keys[index + (e.key === 'ArrowUp' ? -1 : 1)];
+    if (target) moveAccountGroup(handle.dataset.accountDrag, target, e.key === 'ArrowDown');
+  });
+  $('#btnResetAccountOrder').addEventListener('click', () => {
+    try { localStorage.removeItem(ACCOUNT_GROUP_ORDER_KEY); }
+    catch (e) { toast('浏览器无法清除已保存的排序，请稍后重试', 'warn'); return; }
+    S.accountGroupOrder = [];
+    renderAccounts();
+    toast('已恢复默认排序', 'ok');
+  });
 }
 
 /* ================= 账号勾选（导出主页链接的数据来源） ================= */
@@ -1327,12 +1725,12 @@ async function saveHomePage(accId, value) {
 }
 
 /* ================= 同名跨平台分组 ================= */
-// The legacy IP-view identifier is retained; group identity now comes from the account name.
+// The legacy IP-view identifier is retained for automatic and manually merged name groups.
 function ipGroupTitle(g) { return g.name; }
 
 function ipGroupSub(g) {
   if (g.isUnknown) return '尚未同步账号名称，暂独立展示';
-  return '同名账号自动归组 · ' + Object.keys(g.platforms || {}).length + ' 个平台' +
+  return (g.isManual ? '手动合并分组 · ' : '同名账号自动归组 · ') + Object.keys(g.platforms || {}).length + ' 个平台' +
     (g.ips.length ? ' · 真实出口 IP ' + g.ips.length + ' 个' : ' · 尚未探测真实出口 IP');
 }
 
@@ -1367,6 +1765,7 @@ function nameGroupPreview(g) {
     const syncTask = S.identitySyncTasks[a.id];
     return `<button class="name-group-account" data-act="detail" data-acc="${esc(a.id)}" title="${esc(title)}" aria-label="${esc(title + '，查看详情')}">
       ${platIcon(p, 18)}<span>${esc(p.name)}</span>${statePills(a)}
+      ${a.platform === 'qctt' && a.note ? `<span class="muted-sm">${esc(a.note)}</span>` : ''}
       ${syncTask ? `<span class="name-group-sync" role="status">${esc(syncTask.message)}</span>` : ''}
     </button>`;
   }).join('');
@@ -1375,7 +1774,7 @@ function nameGroupPreview(g) {
 function renderIpGroups(q) {
   const box = $('#ipGroups');
   box.classList.toggle('compact-layout', S.nameGroupDisplay === 'compact');
-  S.ipGroups = AccountGroups.groupAccountsByName(S.accounts);
+  S.ipGroups = orderedAccountGroups();
   const groups = S.ipGroups.map(g => filterNameGroup(g, q)).filter(g => g.count > 0);
   const total = groups.reduce((n, g) => n + g.count, 0);
   const pending = groups.filter(g => g.isUnknown).reduce((n, g) => n + g.count, 0);
@@ -1389,7 +1788,7 @@ function renderIpGroups(q) {
     `<span class="pill pill-gray">${crossPlatform} 个跨平台组</span>`,
     pending ? `<span class="pill pill-warn">${pending} 个待同步名称账号独立展示</span>` : '',
     activeFilters.length ? `<span class="pill pill-gray">已筛选：${esc(activeFilters.join(' · '))}</span>` : '',
-    '<span class="muted-sm">名称相同自动归组，出口 IP 保留各账号实际数据</span>',
+    '<span class="muted-sm">名称相同自动归组，支持拖拽合并分组</span>',
   ].filter(Boolean).join(' ');
 
   if (!groups.length) {
@@ -1406,6 +1805,7 @@ function renderIpGroups(q) {
       const allPicked = g.accounts.length > 0 && pickedHere === g.accounts.length;
       return `<div class="ip-group ${g.isUnknown ? 'unknown' : ''} ${collapsed ? 'is-compact' : 'is-expanded'}" data-ipgroup="${esc(g.key)}">
         <div class="ip-group-head">
+          <button type="button" class="account-drag-handle" draggable="true" data-account-drag="${esc(g.key)}" aria-label="${esc('拖动「' + g.name + '」排序或合并分组')}" aria-describedby="accountOrderHint" title="拖到另一组中央合并，上下边缘排序；Alt + ↑ / ↓ 调整位置"><span aria-hidden="true">⠿</span></button>
           <div class="ip-group-id">
             <span class="ip-dot" style="background:${g.isUnknown ? '#b4b2a9' : '#1d9e75'}"></span>
             <b title="${esc(ipGroupTitle(g))}">${esc(ipGroupTitle(g))}</b>
@@ -1441,6 +1841,7 @@ function renderIpGroups(q) {
                   <td><div class="ip-cell-acc">${identityAvatar(a, 28)}<div>
                     <b>${esc(a.nickname)}</b>${a.platformProfile && a.platformProfile.name ? `<span class="muted-sm"> · ${esc(a.platformProfile.name)}</span>` : ''}
                     <div class="muted-sm">${esc(accountGroupName(a))} · 创建于 ${fmtDate(a.createdAt)}</div>
+                    ${a.platform === 'qctt' && a.note ? `<div class="muted-sm">${esc(a.note)}</div>` : ''}
                     ${syncTask ? `<div class="identity-sync-status" role="status">身份同步 <span>${esc(syncTask.message)}</span></div>` : ''}
                     ${needsDouyinCollectorRestart([a]) ? '<div class="collector-update-hint">抖音采集器已更新，重启 AccountHub 服务后生效</div>' : ''}
                   </div></div></td>
@@ -1450,10 +1851,14 @@ function renderIpGroups(q) {
                   <td class="muted-sm">${esc(collectText(a))}</td>
                   <td><code>${esc(a.egressIp || '—')}</code>${a.egressIpSource === 'manual' ? ' <span class="pill pill-warn">手工</span>' : ''}</td>
                   <td class="ip-row-actions">
-                    ${a.running
+                    ${p.proprietary
+                      ? `<button class="btn btn-sm btn-primary" data-act="platform-settings" data-acc="${esc(a.id)}">管理</button>`
+                      : a.running
                       ? `<button class="btn btn-sm btn-ghost" data-act="close" data-acc="${esc(a.id)}">关闭</button>`
                       : `<button class="btn btn-sm btn-primary" data-act="open" data-acc="${esc(a.id)}" ${busy ? 'disabled' : ''}>打开</button>`}
-                    <button class="btn btn-sm btn-ghost" data-act="collect" data-acc="${esc(a.id)}">采集</button>
+                    ${p.proprietary ? '' : a.platform === 'qctt'
+                      ? `<button class="btn btn-sm btn-ghost" data-act="creator" data-acc="${esc(a.id)}" ${busy ? 'disabled' : ''}>发布 / 内容管理</button>`
+                      : `<button class="btn btn-sm btn-ghost" data-act="collect" data-acc="${esc(a.id)}">采集</button>`}
                     <button class="btn btn-sm btn-ghost" data-act="detail" data-acc="${esc(a.id)}">详情</button>
                   </td>
                 </tr>`;
@@ -1562,7 +1967,7 @@ function contentAccountModeLabel(mode) {
 
 /** 关键词命中的字段：昵称、同步名称、自选分组、平台名 */
 function contentAccountSearchText(a) {
-  return [a.nickname, (a.platformProfile || {}).name, a.group, accountGroupName(a), a.platformName, platformOf(a.platform).name]
+  return [a.nickname, (a.platformProfile || {}).name, a.nameGroup, a.group, accountGroupName(a), a.platformName, platformOf(a.platform).name]
     .join(' ').toLowerCase();
 }
 
@@ -1737,16 +2142,70 @@ function invalidateContentQuery() {
   $('#btnContentExportSelected').disabled = true;
 }
 
+/* 内容搜索统一 debounce：一次查询要拉几千条，每敲一个字符就查会把接口和主线程都打满。
+   #contentSearch 与「全局搜索」在内容页时共用这个定时器，不重复起两份查询。 */
+function scheduleContentSearch() {
+  invalidateContentQuery();
+  clearTimeout(contentSearchTimer);
+  contentSearchTimer = setTimeout(loadContents, 260);
+}
+
 function updateContentSelection() {
   const ids = S.contents.map(c => c.id);
-  S.contentSelected = new Set([...S.contentSelected].filter(id => ids.includes(id)));
+  // 先建 Set 再过滤：原来 ids.includes(id) 是 O(勾选数 × 全量)，几千条时会明显卡顿。
+  // 结果为空时跳过裁剪：空结果可能只是筛选/轮询的瞬时状态（loadContents 一开始就把 S.contents 置空），
+  // 按空集合过滤会把用户跨页勾好的一批作品全清掉；导出侧有 rows.length !== ids.size 兜底，不会错导
+  if (ids.length) {
+    const idSet = new Set(ids);
+    S.contentSelected = new Set([...S.contentSelected].filter(id => idSet.has(id)));
+  }
   const count = S.contentSelected.size;
-  $('#contentSelectionHint').textContent = `已勾选 ${count} / ${ids.length} 条`;
-  const all = $('#selectAllContents');
-  if (all) { all.checked = ids.length > 0 && count === ids.length; all.indeterminate = count > 0 && count < ids.length; }
+  // 空结果 + 有勾选：`已勾选 400 / 0 条` 读不通，而且此刻分页条（连带「取消全选」）不渲染，
+  // 用户没有任何取消入口，只能等结果回来 —— 文案说清楚，同时下面的「清空勾选」必须一直在
+  $('#contentSelectionHint').textContent = !ids.length && count
+    ? `已勾选 ${count} 条（当前结果为空，导出勾选不可用）`
+    : `已勾选 ${count} / ${ids.length} 条`;
+  const clearBtn = $('#btnContentClearSelection');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !count);
+  syncContentPageSelection();
   const exporting = !!(csvExportState && csvExportState.busy);
   $('#btnContentExport').disabled = S.contentsLoading || S.contentRefreshing || exporting || !ids.length;
-  $('#btnContentExportSelected').disabled = S.contentsLoading || S.contentRefreshing || exporting || !count;
+  // 空结果时勾选会保留（见上面的跳过裁剪），但当前没有任何行可导，按钮必须跟着灰掉
+  $('#btnContentExportSelected').disabled = S.contentsLoading || S.contentRefreshing || exporting || !ids.length || !count;
+  // 「删除无链接」只处理勾选里确实没有链接的记录：有链接的勾选不会让按钮亮起
+  const deleteBtn = $('#btnContentDeleteLinkless');
+  if (deleteBtn) {
+    const removable = S.contents.filter(c => S.contentSelected.has(c.id) && !contentHasLink(c)).length;
+    deleteBtn.disabled = S.contentsLoading || S.contentRefreshing || exporting || !removable;
+    deleteBtn.title = removable
+      ? `删除已勾选的 ${removable} 条无链接记录（只删本地内容库记录，不影响平台作品）`
+      : '先勾选没有作品链接与分享链接的记录';
+  }
+}
+
+/* 把勾选状态刷回当前页的 DOM：复选框 + 行高亮 class + 表头「本页全选」三态。
+   行高亮走 .is-checked 而不是 tr:has(...)，几千行的表里 :has() 的重算成本太高。 */
+function syncContentPageSelection() {
+  const inputs = $$('[data-content-select]', $('#contentTable'));
+  inputs.forEach(input => {
+    const on = S.contentSelected.has(input.dataset.contentSelect);
+    input.checked = on;
+    const tr = input.closest('tr');
+    if (tr) tr.classList.toggle('is-checked', on);
+  });
+  // 「全选当前结果」按钮文案跟着勾选状态走：全选满了就变成取消入口
+  const bulk = $('[data-content-select-all]', $('#contentTable'));
+  if (bulk) {
+    const total = S.contents.length;
+    bulk.disabled = !total;
+    bulk.textContent = total > 0 && S.contentSelected.size >= total ? '取消全选' : `全选当前结果（${fmtNum(total)} 条）`;
+  }
+  const all = $('#selectAllContents');
+  if (!all) return;
+  const total = inputs.length;
+  const picked = inputs.filter(input => input.checked).length;
+  all.checked = total > 0 && picked === total;
+  all.indeterminate = picked > 0 && picked < total;
 }
 
 /* 不同平台有限并行；同平台串行，服务端统一错峰、去重和冷却。 */
@@ -1874,13 +2333,14 @@ async function refreshAllContents() {
     pump();
     await roundDone;
     await loadAccounts();
-    const loaded = await loadContents();
+    // 一键刷新收尾：只更新数据，页码保留在用户当前看的那一页
+    const loaded = await loadContents({ keepPage: true });
     const bits = [`成功 ${ok} 个`];
     if (cached) bits.push(`其中 ${cached} 个使用最近 60 秒的采集结果`);
     if (needLogin) bits.push(`需登录 ${needLogin} 个`);
     if (fail) bits.push(`失败 / 暂停 ${fail} 个`);
     if (changed) bits.push(`更新 ${changed} 条作品`);
-    if (removed) bits.push(`清理 ${removed} 条无对应已发布作品的记录`);
+    if (removed) bits.push(`清理 ${removed} 条同日无匹配且未绑定链接的记录`);
     // 状态行常驻展示明细：toast 只活 2.6 秒，掉的账号多了根本看不清
     const lines = [`${scopeLabel}刷新完成，${bits.join(' · ')}`];
     if (unchecked) lines.push(`${unchecked} 个账号未完成存在性校验，保留未确认记录`);
@@ -2112,6 +2572,35 @@ function contentMissingLinkLabel(c) {
   return '平台暂未提供作品链接';
 }
 
+/* 轻量签名：轮询时判断「这批记录有没有变」，绝不能对几千条做全字段 JSON.stringify（几 MB 字符串）。
+   前半段是几个会变化的标量，后半段是一条滚动哈希 —— 兜住标题修正、账号改名、
+   截图元数据被服务端清掉、播放量变化这类时间戳看不出来的变化。
+   哈希输入都是短字符串，500~5000 行也只占几毫秒，远低于一次整表重排。 */
+function contentRowsSignature(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  let maxCollected = '', maxPublished = '', withShare = 0, hash = 0;
+  for (const c of list) {
+    const row = c || {};
+    const collected = String(row.collectedAt || '');
+    if (collected > maxCollected) maxCollected = collected;
+    const published = String(row.publishedAt || '');
+    if (published > maxPublished) maxPublished = published;
+    if (row.shareUrl) withShare++;
+    const stats = row.stats || {};
+    const shot = (row.dataScreenshot && row.dataScreenshot.url) || '';
+    const line = [
+      row.id, row.title, row.accountName, row.accountId, row.platform, row.source,
+      // extId 也要进签名：链接单元格 /「等待核验作品链接」文案都依赖它，只变 extId 时不重画会停在旧文案
+      row.extId || '',
+      row.publicationStatus, published, row.uploadedAt || '', row.url || '', row.shareUrl || '',
+      stats.views, stats.likes, stats.comments, stats.shares, stats.favs,
+      shot, row.screenshotError ? 1 : 0,
+    ].join('\u0001');
+    for (let i = 0; i < line.length; i++) hash = (hash * 31 + line.charCodeAt(i)) | 0;
+  }
+  return `${list.length}|${maxCollected}|${maxPublished}|${withShare}|${hash}`;
+}
+
 // Poll the local records while this view is open. Platform refresh stays on the
 // explicit refresh button, including its selected seven-day/all-items scope.
 async function refreshRecordedContents() {
@@ -2119,13 +2608,10 @@ async function refreshRecordedContents() {
   S.contentsAutoRefreshing = true;
   const seq = S.contentsSeq;
   const query = contentQueryParams();
-  const signature = rows => JSON.stringify(rows.map(c => [c.id, c.title, c.source, c.publicationStatus,
-    c.uploadedAt, c.publishedAt, c.collectedAt, c.url, c.shareUrl, c.stats,
-    c.dataScreenshot, c.screenshotError, c.screenshotAttemptedAt]));
   try {
     const result = await fetchContentMatches(query);
     if (S.view === 'content' && seq === S.contentsSeq && !S.contentRefreshing && !csvExportState?.busy &&
-        signature(result.contents || []) !== signature(S.contents)) await loadContents();
+        contentRowsSignature(result.contents || []) !== contentRowsSignature(S.contents)) await loadContents({ keepPage: true });
   } catch (e) { /* The next local poll can recover without interrupting the table. */ }
   finally { S.contentsAutoRefreshing = false; }
 }
@@ -2135,17 +2621,83 @@ function contentUrl(value) {
   catch { return ''; }
 }
 
-function contentLinksCell(c) {
+/* 「无链接」口径：作品链接与分享链接都不可用。删除按钮只对这类记录开放，与后端一致。 */
+function contentHasLink(c) {
+  return !!(c && (contentUrl(c.url) || contentUrl(c.shareUrl)));
+}
+
+/* 需要补分享链接的行：视频号 + 还没有链接 +（分发作品必须已核验到 extId） */
+function contentLinkCandidate(c) {
+  return !!c && c.platform === 'channels' && !contentUrl(c.shareUrl) && (c.source !== 'distribution' || !!c.extId);
+}
+
+/* 点作品/分享链接 = 在账号的浏览器里同时开三个窗口（后台 / 前台 / 百度时间）。
+   后台必须用账号自己的浏览器：创作者中心只认那个 profile 里的登录 Cookie。
+   按住 Ctrl（⌘）/Shift 再点仍是原生行为——用本机浏览器打开这条链接。 */
+const CONTENT_PANELS_HINT = '在账号浏览器里同时打开：创作者中心后台 / 客户端前台 / 百度时间（页面顶部就是实时时钟）。按住 Ctrl（⌘）再点＝用本机浏览器打开这条链接';
+
+function contentLinksCell(c, opts = {}) {
   const work = contentUrl(c.url);
   const share = contentUrl(c.shareUrl);
   const links = [];
-  const link = (label, url) => `<div class="content-link-item"><span class="muted-sm">${label}</span><a href="${esc(url)}" target="_blank" rel="noopener" class="content-url">${esc(url)}</a><button class="btn btn-sm btn-ghost" data-copy-link="${esc(url)}">复制</button></div>`;
+  const panels = ` data-content-panels="${esc(c.id)}" title="${esc(CONTENT_PANELS_HINT)}"`;
+  const link = (label, url) => `<div class="content-link-item"><span class="muted-sm">${label}</span><a href="${esc(url)}" target="_blank" rel="noopener" class="content-url"${panels}>${esc(url)}</a><button class="btn btn-sm btn-ghost" data-copy-link="${esc(url)}">复制</button></div>`;
+  if (work || share) links.push(`<button type="button" class="btn btn-sm btn-ghost content-panels-btn"${panels}>三屏打开</button>`);
   if (work) links.push(link('作品链接', work));
   if (share && share !== work) links.push(link('分享链接', share));
   if (c.linkError) links.push(`<span class="muted-sm">${esc(c.linkError)}</span>`);
-  else if (!share && c.platform === 'channels' && (c.source !== 'distribution' || c.extId)) links.push('<span class="muted-sm">正在自动获取分享链接…</span>');
+  // 补链只跑当前页的前 20 条（见 fillContentLinks）：没轮到的行不能一直挂着「正在获取」，
+  // 收尾时用 opts.autoFilling=false 重画成中性文案
+  else if (!share && c.platform === 'channels' && (c.source !== 'distribution' || c.extId)) links.push(`<span class="muted-sm">${opts.autoFilling === false ? '未自动获取，导出时会补齐' : '正在自动获取分享链接…'}</span>`);
   if (!links.length) links.push(`<span class="muted-sm">${contentMissingLinkLabel(c)}</span>`);
+  // 没有作品链接、也没有分享链接：给一个就地删除入口（批量入口在工具栏「删除无链接」）
+  if (!work && !share) links.push(`<button type="button" class="btn btn-sm btn-ghost content-delete-linkless" data-content-delete="${esc(c.id)}" title="删除这条没有链接的记录（只删本地内容库记录，不影响平台作品）">删除</button>`);
   return `<div class="content-links">${links.join('')}</div>`;
+}
+
+/* 三屏打开：服务端拿这个账号自己的浏览器开三个窗口（后台 / 前台 / 百度时间）。
+   账号浏览器是单进程 long-lived 的，重复点只会多开窗口，所以这里再加一道防抖。 */
+let contentPanelsBusy = false;
+async function openContentPanels(id) {
+  if (!id) return;
+  if (contentPanelsBusy) return toast('上一次三屏打开还没结束，稍等一下再点', 'warn');
+  contentPanelsBusy = true;
+  const hint = toast('正在启动账号浏览器，同时打开后台 / 前台 / 百度时间…', '', 12000);
+  try {
+    const r = await api('/api/contents/' + encodeURIComponent(id) + '/panels', { method: 'POST', body: '{}' });
+    const panels = Array.isArray(r.panels) ? r.panels : [];
+    const opened = panels.filter(p => p.ok);
+    const missing = panels.filter(p => !p.ok);
+    if (hint) hint.remove();
+    if (!opened.length) {
+      return toast('三屏打开失败：' + (r.error || missing.map(p => p.label + ' ' + (p.error || '未打开')).join('；')), 'err', 7000);
+    }
+    const skipped = missing.length ? '｜未打开：' + missing.map(p => p.label + '（' + (p.error || '失败') + '）').join('；') : '';
+    toast('已打开 ' + opened.length + ' 个窗口：' + opened.map(p => p.label).join(' / ') + skipped, missing.length ? 'warn' : 'ok', 7000);
+  } catch (e) {
+    if (hint) hint.remove();
+    toast('三屏打开失败：' + e.message, 'err', 7000);
+  } finally {
+    contentPanelsBusy = false;
+  }
+}
+
+/** 删除勾选里没有链接的记录：有链接的一律跳过（服务端会再校验一次）。 */
+async function deleteLinklessContents(ids) {
+  const idSet = new Set((ids || []).map(String));
+  const targets = S.contents.filter(c => idSet.has(c.id) && !contentHasLink(c));
+  if (!targets.length) return toast('勾选的作品都有链接，没有可删除的无链接记录', 'warn');
+  const preview = targets.slice(0, 5).map(c => '· ' + (c.title || '(无标题)')).join('\n');
+  if (!confirm(`删除 ${targets.length} 条没有链接的作品记录？\n\n${preview}${targets.length > 5 ? `\n…共 ${targets.length} 条` : ''}\n\n只删本地内容库记录，不影响平台上的作品，也不删任务历史。`)) return;
+  try {
+    const r = await api('/api/contents/delete', { method: 'POST', body: JSON.stringify({ ids: targets.map(c => c.id) }) });
+    const skipped = Array.isArray(r.skipped) ? r.skipped.length : 0;
+    toast(`已删除 ${r.removed || 0} 条无链接记录${skipped ? `，跳过 ${skipped} 条已有链接的记录` : ''}`, r.removed ? 'ok' : 'warn');
+  } catch (e) {
+    return toast('删除失败：' + e.message, 'err');
+  }
+  // 重新拉一次当前范围，命中数与分页一并校正（勾选会被 updateContentSelection 按新结果裁剪）
+  await loadContents({ keepPage: true });
 }
 
 function contentScreenshotUrl(value) {
@@ -2161,37 +2713,282 @@ function contentScreenshotCell(c) {
   return `<div class="content-screenshot-cell"><a href="${esc(url)}" target="_blank" rel="noopener" title="查看${esc(c.title)}的后台数据截图"><img src="${esc(url)}" loading="lazy" alt="${esc(c.title)}的后台数据截图"/></a><small>${esc(fmtDate(shot.capturedAt, true))} · ${shot.kind === 'list-row' ? '后台作品行' : '作品数据页'}</small></div>`;
 }
 
-function renderContentTable(rows) {
-  $('#contentTable').innerHTML = `<table class="content-data-table">
-    <thead><tr><th><input id="selectAllContents" type="checkbox" aria-label="勾选当前表格全部作品"/></th><th>标题</th><th>后台数据截图</th><th>作品 / 分享链接</th><th>账号</th><th>平台</th><th class="num">播放</th><th class="num">点赞</th><th class="num">评论</th><th class="num">分享</th><th class="num">收藏</th><th>发布时间 / 上传时间</th><th>发布状态</th><th>来源</th></tr></thead>
-    <tbody>${rows.map(c => {
+/* ================= 分页切片 ================= */
+/* 总页数：空结果也算 1 页，避免除零和「第 0 页」这种文案 */
+function contentPageCount(total, size) {
+  const n = Math.max(0, Number(total) || 0);
+  const per = CONTENT_PAGE_SIZES.includes(Number(size)) ? Number(size) : CONTENT_PAGE_SIZE_DEFAULT;
+  return Math.max(1, Math.ceil(n / per));
+}
+
+/* 把页码夹进合法范围，返回当前页的切片边界（start 含、end 不含） */
+function contentPageRange(total, page, size) {
+  const n = Math.max(0, Number(total) || 0);
+  const per = CONTENT_PAGE_SIZES.includes(Number(size)) ? Number(size) : CONTENT_PAGE_SIZE_DEFAULT;
+  const pages = contentPageCount(n, per);
+  const current = Math.min(Math.max(1, Math.floor(Number(page) || 1)), pages);
+  const start = (current - 1) * per;
+  return { total: n, page: current, pages, size: per, start, end: Math.min(n, start + per) };
+}
+
+/* 当前页的数据：越界的 S.contentsPage 在这里被就地夹到合法页码 */
+function contentPageRows(rows = S.contents) {
+  const list = Array.isArray(rows) ? rows : [];
+  const range = contentPageRange(list.length, S.contentsPage, S.contentsPageSize);
+  S.contentsPage = range.page;
+  return list.slice(range.start, range.end);
+}
+
+/* 页码按钮：最多 7 个数字 + 省略号，首末页始终可见 */
+function contentPageNumbers(page, pages) {
+  if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
+  const shown = new Set([1, pages, page]);
+  // 当前页左右各留 2 个，再向外补到 7 个（末页附近优先贴住当前页，别跑回开头）
+  for (let d = 1; d <= 2; d++) {
+    if (page - d >= 1) shown.add(page - d);
+    if (page + d <= pages) shown.add(page + d);
+  }
+  for (let d = 3; shown.size < 7; d++) {
+    let added = false;
+    if (page - d >= 1) { shown.add(page - d); added = true; }
+    if (shown.size < 7 && page + d <= pages) { shown.add(page + d); added = true; }
+    if (!added) break;
+  }
+  for (let p = 2; shown.size < 7 && p < pages; p++) shown.add(p);
+  return [...shown].sort((a, b) => a - b);
+}
+
+/* 分页条：放在 #contentTable 的 innerHTML 里，事件走容器上已有的委托（不再重复绑定） */
+function contentPaginationHtml(range) {
+  const { total, page, pages, size, start, end } = range;
+  const nums = contentPageNumbers(page, pages);
+  const seq = [];
+  nums.forEach((n, i) => {
+    if (i && n - nums[i - 1] > 1) seq.push('<span class="content-page-gap">…</span>');
+    seq.push(`<button type="button" class="btn btn-sm btn-ghost content-page-btn${n === page ? ' is-active' : ''}" data-content-page="${n}"${n === page ? ' aria-current="page"' : ''}>${n}</button>`);
+  });
+  return `<div class="content-pagination" data-content-pagination role="navigation" aria-label="内容分页">
+      <span class="content-pagination-info">共 ${fmtNum(total)} 条 · 第 ${total ? start + 1 : 0}–${end} 条</span>
+      <div class="content-pagination-pages">
+        <button type="button" class="btn btn-sm btn-ghost" data-content-page="prev"${page <= 1 ? ' disabled' : ''}>上一页</button>
+        ${seq.join('')}
+        <button type="button" class="btn btn-sm btn-ghost" data-content-page="next"${page >= pages ? ' disabled' : ''}>下一页</button>
+      </div>
+      ${contentSelectAllHtml(total)}
+      <label class="content-pagination-size">每页
+        <select data-content-page-size aria-label="每页显示条数">${CONTENT_PAGE_SIZES.map(n => `<option value="${n}"${n === size ? ' selected' : ''}>${n}</option>`).join('')}</select>
+        条
+      </label>
+    </div>`;
+}
+
+/* 「全选当前结果」入口：表头复选框只是本页全选，跨页勾选原来得逐页点，这里补一个一次性入口。
+   文案跟着勾选状态走：全选满了就变成「取消全选」。 */
+function contentSelectAllHtml(total) {
+  const all = Math.max(0, Number(total) || 0);
+  const done = all > 0 && S.contentSelected.size >= all;
+  return `<button type="button" class="btn btn-sm btn-ghost content-select-all" data-content-select-all${all ? '' : ' disabled'}>${done ? '取消全选' : `全选当前结果（${fmtNum(all)} 条）`}</button>`;
+}
+
+/* ---- 表格维度显示 ----
+   勾选 = 显示。隐藏只是给整列（表头 + 每行单元格）加 hidden，不重画表格：
+   滚动位置、正在自动补的分享链接、行勾选状态都原样保留；恢复时同理。 */
+function contentVisibleColumns() {
+  return CONTENT_COLUMNS.filter(c => !S.contentHiddenColumns.has(c.key));
+}
+
+function contentHiddenColumnLabels() {
+  return CONTENT_COLUMNS.filter(c => S.contentHiddenColumns.has(c.key)).map(c => c.label);
+}
+
+/* 表格宽度下限 = 常驻勾选列 + 当前可见列的固定宽度之和；全显示时 1620px */
+function contentTableMinWidth() {
+  return CONTENT_COLUMN_PICK_WIDTH + contentVisibleColumns().reduce((sum, c) => sum + c.width, 0);
+}
+
+function contentColumnGroupState(group) {
+  const cols = CONTENT_COLUMNS.filter(c => c.group === group);
+  return { total: cols.length, visible: cols.filter(c => !S.contentHiddenColumns.has(c.key)).length };
+}
+
+/* 面板只在初始化时整块画一次；之后勾选/组头三态由 syncContentColumnIndicators() 原地同步 */
+function renderContentColumnOptions() {
+  const host = $('#filterColumnsOptions');
+  if (!host) return;
+  host.innerHTML = CONTENT_COLUMN_GROUPS.map(g => {
+    const state = contentColumnGroupState(g.key);
+    const options = CONTENT_COLUMNS.filter(c => c.group === g.key).map(c =>
+      `<label class="content-filter-option content-column-option"><input type="checkbox" data-content-column="${esc(c.key)}" ${S.contentHiddenColumns.has(c.key) ? '' : 'checked'}/><span>${esc(c.label)}</span></label>`
+    ).join('');
+    return `<div class="content-columns-group">
+      <label class="content-columns-group-head"><input type="checkbox" data-content-column-group="${esc(g.key)}" ${state.visible === state.total ? 'checked' : ''}/><b>${esc(g.label)}</b><span class="content-columns-count" data-content-column-count="${esc(g.key)}">${state.visible}/${state.total}</span></label>
+      ${options}
+    </div>`;
+  }).join('');
+  syncContentColumnIndicators();
+}
+
+function syncContentColumnIndicators() {
+  const hidden = contentHiddenColumnLabels();
+  const summary = $('#filterColumnsSummary');
+  if (summary) {
+    summary.textContent = hidden.length ? `已隐藏 ${hidden.length} 项` : '显示维度';
+    summary.title = hidden.length ? `表格当前隐藏：${hidden.join('、')}` : '选择要在表格里显示的维度';
+  }
+  $$('#filterColumnsOptions [data-content-column]').forEach(cb => {
+    cb.checked = !S.contentHiddenColumns.has(cb.dataset.contentColumn);
+  });
+  $$('#filterColumnsOptions [data-content-column-group]').forEach(cb => {
+    const state = contentColumnGroupState(cb.dataset.contentColumnGroup);
+    cb.checked = state.total > 0 && state.visible === state.total;
+    cb.indeterminate = state.visible > 0 && state.visible < state.total;
+    const count = $(`[data-content-column-count="${cb.dataset.contentColumnGroup}"]`);
+    if (count) count.textContent = `${state.visible}/${state.total}`;
+  });
+}
+
+function saveContentHiddenColumns() {
+  try {
+    if (S.contentHiddenColumns.size) localStorage.setItem(CONTENT_HIDDEN_COLUMNS_KEY, JSON.stringify([...S.contentHiddenColumns]));
+    else localStorage.removeItem(CONTENT_HIDDEN_COLUMNS_KEY);
+  } catch (e) { /* 隐私模式下忽略 */ }
+}
+
+function applyContentColumnVisibility() {
+  const table = $('#contentTable table.content-data-table');
+  if (!table) return;
+  $$('[data-col]', table).forEach(el => { el.hidden = S.contentHiddenColumns.has(el.dataset.col); });
+  // 宽度要和 min-width 一起写死：只写 min-width 时表格宽度走 auto 算法，浏览器会额外
+  // 把勾选列撑宽几像素（36 → 41），列宽和 CSS 里声明的维度宽度对不上。
+  const width = contentTableMinWidth() + 'px';
+  table.style.width = width;
+  table.style.minWidth = width;
+}
+
+/* 所有切换都走这里：先落状态再同步 UI。全隐会被拒绝（拒绝时把勾选框拨回状态里的样子） */
+function commitContentHiddenColumns(next) {
+  const valid = new Set([...next].filter(key => CONTENT_COLUMN_KEYS.has(key)));
+  if (valid.size >= CONTENT_COLUMNS.length) {
+    toast('至少保留一项维度；点「全部显示」可恢复', 'warn');
+    syncContentColumnIndicators();
+    return false;
+  }
+  S.contentHiddenColumns = valid;
+  saveContentHiddenColumns();
+  applyContentColumnVisibility();
+  syncContentColumnIndicators();
+  return true;
+}
+
+function setContentColumnVisible(key, visible) {
+  const next = new Set(S.contentHiddenColumns);
+  if (visible) next.delete(key); else next.add(key);
+  return commitContentHiddenColumns(next);
+}
+
+function setContentColumnGroupVisibility(group, visible) {
+  const next = new Set(S.contentHiddenColumns);
+  CONTENT_COLUMNS.filter(c => c.group === group).forEach(c => { if (visible) next.delete(c.key); else next.add(c.key); });
+  return commitContentHiddenColumns(next);
+}
+
+/* opts.autoFilling=false：这次重画后面不会再有补链任务（例如轮询触发的整表重画），
+   没链接的行就直说「未自动获取」，别渲染成永远转圈的「正在自动获取分享链接」 */
+function renderContentTable(rows, opts = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const range = contentPageRange(list.length, S.contentsPage, S.contentsPageSize);
+  S.contentsPage = range.page; // 越界页码就地夹到末页
+  const pageRows = list.slice(range.start, range.end);
+  const pickedOnPage = pageRows.filter(c => S.contentSelected.has(c.id)).length;
+  const allChecked = pageRows.length > 0 && pickedOnPage === pageRows.length;
+  $('#contentTable').innerHTML = `<div class="content-table-scroll"><table class="content-data-table">
+    <thead><tr><th data-col="pick"><input id="selectAllContents" type="checkbox" title="本页全选" aria-label="本页全选：勾选当前页全部作品"${allChecked ? ' checked' : ''}/></th><th data-col="title">标题</th><th data-col="screenshot">后台数据截图</th><th data-col="links">作品 / 分享链接</th><th data-col="account">账号</th><th data-col="platform">平台</th><th class="num" data-col="views">播放</th><th class="num" data-col="likes">点赞</th><th class="num" data-col="comments">评论</th><th class="num" data-col="shares">分享</th><th class="num" data-col="favs">收藏</th><th data-col="dates">发布时间 / 上传时间</th><th data-col="status">发布状态</th><th data-col="source">来源</th></tr></thead>
+    <tbody>${pageRows.map(c => {
       const p = platformOf(c.platform);
       const metric = key => contentMetricValue(c, key) === '' ? '—' : fmtNum(contentMetricValue(c, key));
-      return `<tr>
-        <td><input type="checkbox" data-content-select="${esc(c.id)}" aria-label="勾选作品：${esc(c.title)}" ${S.contentSelected.has(c.id) ? 'checked' : ''}/></td>
-        <td class="cell-title" title="${esc(c.title)}">${esc(c.title)}</td>
-        <td data-content-screenshot="${esc(c.id)}">${contentScreenshotCell(c)}</td>
-        <td data-content-links="${esc(c.id)}">${contentLinksCell(c)}</td>
-        <td><span class="link-cell" data-open-account="${esc(c.accountId)}">${esc(c.accountName)}</span></td>
-        <td><span class="plat-badge">${platIcon(p, 14)}${esc(p.name)}</span></td>
-        <td class="num"><b>${metric('views')}</b></td><td class="num">${metric('likes')}</td>
-        <td class="num">${metric('comments')}</td><td class="num">${metric('shares')}</td><td class="num">${metric('favs')}</td>
-        <td>${c.publishedAt ? fmtDate(c.publishedAt) : c.uploadedAt ? '上传 ' + fmtDate(c.uploadedAt) : '—'}</td>
-        <td><span class="pill ${['uploaded', 'reviewing', 'failed'].includes(c.publicationStatus) ? 'pill-warn' : 'pill-gray'}">${contentPublicationLabel(c)}</span></td>
-        <td><span class="pill ${c.source === 'distribution' ? 'pill-gray' : 'pill-ok'}">${contentSourceLabel(c)}</span></td>
+      const checked = S.contentSelected.has(c.id);
+      return `<tr${checked ? ' class="is-checked"' : ''}>
+        <td data-col="pick"><input type="checkbox" data-content-select="${esc(c.id)}" aria-label="勾选作品：${esc(c.title)}" ${checked ? 'checked' : ''}/></td>
+        <td class="cell-title" data-col="title" title="${esc(c.title)}">${esc(c.title)}</td>
+        <td data-col="screenshot" data-content-screenshot="${esc(c.id)}">${contentScreenshotCell(c)}</td>
+        <td data-col="links" data-content-links="${esc(c.id)}">${contentLinksCell(c, { autoFilling: opts.autoFilling !== false })}</td>
+        <td data-col="account"><span class="link-cell" data-open-account="${esc(c.accountId)}">${esc(c.accountName)}</span></td>
+        <td data-col="platform"><span class="plat-badge">${platIcon(p, 14)}${esc(p.name)}</span></td>
+        <td class="num" data-col="views"><b>${metric('views')}</b></td><td class="num" data-col="likes">${metric('likes')}</td>
+        <td class="num" data-col="comments">${metric('comments')}</td><td class="num" data-col="shares">${metric('shares')}</td><td class="num" data-col="favs">${metric('favs')}</td>
+        <td data-col="dates">${c.publishedAt ? fmtDate(c.publishedAt) : c.uploadedAt ? '上传 ' + fmtDate(c.uploadedAt) : '—'}</td>
+        <td data-col="status"><span class="pill ${['uploaded', 'reviewing', 'failed'].includes(c.publicationStatus) ? 'pill-warn' : 'pill-gray'}">${contentPublicationLabel(c)}</span></td>
+        <td data-col="source"><span class="pill ${c.source === 'distribution' ? 'pill-gray' : 'pill-ok'}">${contentSourceLabel(c)}</span></td>
       </tr>`;
-    }).join('')}</tbody></table>`;
+    }).join('')}</tbody></table></div>${range.total ? contentPaginationHtml(range) : ''}`;
+  // 重建后按 S.contentSelected 重算表头三态（本页全选语义）
+  syncContentPageSelection();
+  // 表格是整段重画的：隐藏维度和宽度下限必须跟着新 DOM 重新落一遍
+  applyContentColumnVisibility();
+}
+
+/* 翻页/改每页条数只需重画当前页，不重新请求接口 */
+function reRenderContentPage() {
+  renderContentTable(S.contents);
+  updateContentSelection();
+}
+
+/* 翻页/改每页条数后给新一页补分享链接（只在没有补链任务在跑时启动，避免翻页把请求刷爆） */
+let contentLinkRefillQueued = false;
+function fillContentLinksForPage() {
+  if (S.contentsLinksPending) {
+    // 上一轮还在跑时不能并发起新的；但重画会把新一页的行重新标成「正在自动获取」，
+    // 旧那轮的收尾只改得到已经脱离文档的单元格 —— 所以等它结束后必须补补一次，否则这些行永远在转圈
+    if (contentLinkRefillQueued) return;
+    contentLinkRefillQueued = true;
+    S.contentsLinksPending
+      .then(() => { contentLinkRefillQueued = false; if (!S.contentsLinksPending) fillContentLinksForPage(); })
+      .catch(() => { contentLinkRefillQueued = false; });
+    return;
+  }
+  if (!S.contents.length) return;
+  const seq = S.contentsSeq;
+  // 按身份清空、不按 seq：补链在途时用户改筛选只会自增 seq（invalidateContentQuery 不碰 pending），
+  // 那样 finally 里的 seq 比较失败，pending 会一直挂着一个「已结算」的 Promise，
+  // 挡住翻页/改每页条数的补链，直到下一次 loadContents 才被清掉
+  let run;
+  run = fillContentLinks(contentPageRows(S.contents), seq)
+    .catch(() => {})
+    .finally(() => { if (S.contentsLinksPending === run) S.contentsLinksPending = null; });
+  S.contentsLinksPending = run;
 }
 
 async function fillContentLinks(rows, seq) {
-  const pending = rows.filter(c => c.platform === 'channels' && !contentUrl(c.shareUrl) && (c.source !== 'distribution' || c.extId));
+  // 只补当前页渲染出来的那几行，并封顶 20 条：原来把全量几百条都拿去逐个拉起浏览器
+  const list = Array.isArray(rows) ? rows : [];
+  const pending = list.filter(contentLinkCandidate).slice(0, CONTENT_LINK_FILL_LIMIT);
   let index = 0, done = 0, failed = 0;
   const hint = $('#contentLinkHint');
-  if (!pending.length) { hint.textContent = ''; return; }
+  if (!pending.length) { if (hint) hint.textContent = ''; return; }
+  // 补链期间可能撞上重画（轮询 / 改名触发的 refreshSilently 会把 S.contents 里的记录整个换成新对象）：
+  // 结果只写在手里的旧对象上就等于丢了 —— 表格和内存里都不剩。所以写回时按 id 找「当前活着」的那条记录，
+  // 单元格也按 id 从当前 DOM 重新取（重画过的旧单元格已经脱离文档）
+  let cells = new Map($$('[data-content-links]', $('#contentTable')).map(el => [el.dataset.contentLinks, el]));
+  const cellFor = id => {
+    const el = cells.get(id);
+    if (el && el.isConnected) return el;
+    cells = new Map($$('[data-content-links]', $('#contentTable')).map(x => [x.dataset.contentLinks, x]));
+    return cells.get(id) || null;
+  };
+  const liveRecord = c => {
+    const live = S.contents.find(x => x.id === c.id);
+    if (!live || live === c) return live || c;
+    if (c.shareUrl && !live.shareUrl) live.shareUrl = c.shareUrl;
+    if (c.linkError && !live.linkError) live.linkError = c.linkError;
+    return live;
+  };
+  const writeHint = () => {
+    if (!hint) return;
+    hint.textContent = `自动获取分享链接 ${done}/${pending.length}`;
+  };
   const worker = async () => {
     while (index < pending.length && seq === S.contentsSeq) {
       const c = pending[index++];
-      hint.textContent = `自动获取分享链接 ${done}/${pending.length}`;
       try {
         const r = await api('/api/contents/' + encodeURIComponent(c.id) + '/share-link', { method: 'POST', body: '{}' });
         if (!contentUrl(r.shortUrl)) throw new Error('平台暂未返回有效的分享链接');
@@ -2199,18 +2996,38 @@ async function fillContentLinks(rows, seq) {
       } catch (e) { c.linkError = '分享链接暂不可用：' + e.message; failed++; }
       done++;
       if (seq !== S.contentsSeq) return;
-      const cell = $$('[data-content-links]', $('#contentTable')).find(el => el.dataset.contentLinks === c.id);
-      if (cell) cell.innerHTML = contentLinksCell(c);
-      hint.textContent = done === pending.length
-        ? `分享链接：已获取 ${done - failed} 条${failed ? `，${failed} 条暂不可用` : ''}`
-        : `自动获取分享链接 ${done}/${pending.length}`;
+      // 先写回当前记录再取单元格：即使这一行已经不在当前页，结果也要留在 S.contents 里
+      const live = liveRecord(c);
+      const cell = cellFor(c.id);
+      if (cell) cell.innerHTML = contentLinksCell(live);
+      // 提示文案每 5 条写一次，别每条都动 DOM
+      if (done % 5 === 0) writeHint();
     }
   };
   await worker();
+  if (seq !== S.contentsSeq) return;
+  // 收尾：封顶 20 条之外的行拿不到结果，必须把「正在自动获取」换成中性文案，否则那几十行永远在转圈。
+  // 整页重画一次而不是只改没轮到的行：补到链接的行如果在补链期间被重画过，单元格里也还挂着「正在自动获取」
+  let skipped = 0;
+  for (const c of list) {
+    const cell = cellFor(c.id);
+    if (!cell) continue;
+    // 用当前记录渲染：重画过的话 list 里那条已经是旧对象，拿它判断会漏掉刚补回来的链接
+    const live = liveRecord(c);
+    if (contentLinkCandidate(live) && !live.linkError) skipped++;
+    cell.innerHTML = contentLinksCell(live, { autoFilling: false });
+  }
+  if (!hint) return;
+  // 明确写「本页还有多少条没自动获取」，别让人把「已获取 20 条」当成整页都补齐了
+  const got = done - failed;
+  hint.textContent = `分享链接：已获取 ${got} 条${skipped ? `，本页其余 ${skipped} 条未自动获取` : ''}${failed ? `，${failed} 条暂不可用` : ''}`;
 }
 
-async function loadContents() {
+async function loadContents(opts = {}) {
   const seq = ++S.contentsSeq;
+  // 筛选/账号/日期/搜索词变化都走这里：页码回到第 1 页（同一份结果的翻页不走这条路径）；
+  // 后台轮询 / 刷新收尾 / 单行取链接传 keepPage:true，保留用户正在看的那一页
+  S.contentsPage = opts.keepPage ? S.contentsPage : 1;
   // 新一轮查询开始就复位后台补链接的 Promise：否则「无结果 / 异常」分支里旧 pending 不会被 finally 清掉，
   // 导出会一直等一个早已死掉的 Promise（测试里也会白等到超时）
   S.contentsLinksPending = null;
@@ -2253,7 +3070,10 @@ async function loadContents() {
     const failedNote = failed.length
       ? ` · ${failed.length} ${failedUnit}查询失败（${failedScopeText(failed)}）`
       : '';
-    $('#contentHint').textContent = `命中 ${r.total} 条${r.total > S.contents.length ? ` · 当前表格显示 ${S.contents.length} 条，导出同此表格` : ''} · 合计播放 ${fmtNum(totalViews)}${lostNote}${failedNote}`;
+    // 「命中」是服务端匹配到的总数，「当前结果」是这一轮实际拿回来、可导出的条数（分页只影响屏幕显示）
+    // 0 结果时不能还宣称「可导出」：此刻两个导出按钮都灰着，文案得跟着按钮走
+    const exportNote = S.contents.length ? '（可导出，分页展示）' : '';
+    $('#contentHint').textContent = `命中 ${r.total} 条 · 当前结果 ${S.contents.length} 条${exportNote} · 合计播放 ${fmtNum(totalViews)}${lostNote}${failedNote}`;
     const statusHost = $('#contentRefreshStatus');
     // 只在没在刷新时写这段文案：refreshAllContents() 结束后要在这里留「刷新完成：…」摘要，不能被覆盖
     if (statusHost && !S.contentRefreshing) {
@@ -2276,10 +3096,13 @@ async function loadContents() {
     renderContentTable(S.contents);
     // 表格已经可导出，立刻放行按钮；补分享链接要逐个拉起浏览器，绝不能挂在加载状态里
     settle();
-    // 后台补链接：不 await，异常吞掉，函数内部自带 seq 守卫
-    S.contentsLinksPending = fillContentLinks(S.contents, seq)
+    // 后台补链接：不 await，异常吞掉，函数内部自带 seq 守卫；只补当前页渲染出来的行
+    // 收尾同样按身份清空（理由见 fillContentLinksForPage）：seq 变了也必须把自己那一格放掉
+    let run;
+    run = fillContentLinks(contentPageRows(S.contents), seq)
       .catch(() => {})
-      .finally(() => { if (seq === S.contentsSeq) S.contentsLinksPending = null; });
+      .finally(() => { if (S.contentsLinksPending === run) S.contentsLinksPending = null; });
+    S.contentsLinksPending = run;
     return true;
   } catch (e) {
     if (seq === S.contentsSeq) {
@@ -2528,7 +3351,9 @@ async function confirmCsvExport() {
     try { localStorage.setItem(CSV_FIELDS_KEY, JSON.stringify(keys)); } catch (e) {}
     state.busy = false;
     closeCsvExport();
-    if (capture) await loadContents();
+    // 截图会回写截图元数据，表格必须重画才能看到新图；但这是「重画」不是「换查询」，
+    // 不能把用户翻到的页码重置回第 1 页
+    if (capture) await loadContents({ keepPage: true });
     // 3 秒没补完就照常导出，但要告诉用户还有多少条视频号分享链接在后台继续补
     const stillPending = rows.filter(c => c.platform === 'channels' && !contentUrl(c.shareUrl)).length;
     toast(`已导出 ${rows.length} 条作品、${keys.length} 个字段${capture ? `，截图 ${rows.length - screenshotFailures} 条${screenshotFailures ? `，${screenshotFailures} 条未完成（原因见表格）` : ''}` : ''}${refresh ? '（已刷新）' : ''}${stillPending ? `；另有 ${stillPending} 条视频号分享链接仍在后台补齐` : ''}`, screenshotFailures || stillPending ? 'warn' : 'ok');
@@ -2585,14 +3410,57 @@ const DIST_STATUS = {
   paused: ['已暂停', 'pill-warn'],
   failed: ['失败', 'pill-bad'],
   skipped: ['已跳过', 'pill-gray'],
+  // 用户点刷新终止了这次分发：不是失败，是"先停在这儿"，还可以再分发一次
+  cancelled: ['已终止', 'pill-gray'],
 };
 
 // 平台侧终态（由发布引擎回查页面文案得出，不是本地推测）
 const PLATFORM_STATUS = {
-  success: ['已发布', 'pill-ok'],
+  // 旧词表：改造前的任务只可能是这四种，历史记录继续按它显示
+  // 旧 success 只代表"页面说发布成功"，证明不了公开可见 —— 不能再叫「已发布」，真正的已发布看新词表的 published
+  success: ['已提交', 'pill-run'],
   reviewing: ['审核中', 'pill-run'],
   rejected: ['被拒/失败', 'pill-bad'],
   unknown: ['未确认', 'pill-gray'],
+  // 新词表（lib/job-status.js PLATFORM_STATUSES）：填好未提交 / 结果未明 / 已提交 必须分开说
+  none: ['平台无记录', 'pill-gray'],
+  editor_ready: ['已填好未提交', 'pill-warn'],
+  draft_saved: ['草稿已保存', 'pill-ok'],
+  submit_unknown: ['结果未明', 'pill-bad'],
+  submitted: ['已提交', 'pill-run'],
+  scheduled: ['已定时', 'pill-run'],
+  published: ['已发布', 'pill-ok'],
+};
+
+/* ---- 新语义词表：目标 / 执行状态 / 自校验结论 ----
+ * 文案与后端 lib/job-status.js、lib/job-validation.js 对齐：
+ * 执行状态只回答"这次跑到哪"，平台状态回答"平台上有没有"，两者都不许合并成一句"成功"。 */
+const DIST_GOALS = ['upload', 'submit'];
+
+const GOAL_LABEL = {
+  preview: ['仅检查', 'pill-gray'],
+  upload: ['上传待确认', 'pill-run'],
+  submit: ['自动提交', 'pill-warn'],
+};
+
+const EXECUTION_STATUS = {
+  queued: ['排队中', 'pill-gray'],
+  running: ['执行中', 'pill-run'],
+  retry_wait: ['等待重试', 'pill-run'],
+  blocked: ['待处理', 'pill-warn'],
+  completed: ['已完成', 'pill-ok'],
+  failed: ['失败', 'pill-bad'],
+  cancelled: ['已取消', 'pill-gray'],
+};
+
+// pass/fail 是"查过了"；pending/unverified 是"没查完 / 平台没给证据"，都不能当通过
+const VALIDATION_STATUS = {
+  pass: ['通过', 'pill-ok'],
+  fail: ['未通过', 'pill-bad'],
+  pending: ['校验中', 'pill-run'],
+  unverified: ['有项未验证', 'pill-warn'],
+  skip: ['已跳过', 'pill-gray'],
+  empty: ['无记录', 'pill-gray'],
 };
 
 const JOB_STATUS = {
@@ -2604,7 +3472,54 @@ const JOB_STATUS = {
   finished: ['已完成', 'pill-ok'],
   done: ['已完成', 'pill-ok'],
   failed: ['失败', 'pill-bad'],
+  // 刷新终止：任务停在这儿，记录留着，随时可以重试
+  cancelled: ['已终止', 'pill-gray'],
+  canceled: ['已终止', 'pill-gray'],
 };
+
+function goalStatusOf(goal) {
+  return GOAL_LABEL[goal] || ['—', 'pill-gray'];
+}
+
+function executionStatusOf(status) {
+  return EXECUTION_STATUS[status] || null;
+}
+
+function validationStatusOf(status) {
+  return VALIDATION_STATUS[status] || VALIDATION_STATUS.empty;
+}
+
+/** 目标 → 旧 mode（服务端执行器仍按 mode 分支，兼容旧 mode 字段） */
+function goalToMode(goal) {
+  return goal === 'preview' ? 'preview' : goal === 'submit' ? 'submit' : 'fill';
+}
+
+/** 旧 mode → 目标：confirm/auto 是更早的词表，历史任务和草稿里都可能有 */
+function modeToGoal(mode) {
+  if (mode === 'preview') return 'preview';
+  if (mode === 'submit' || mode === 'auto') return 'submit';
+  return 'upload';
+}
+
+/** 目标 → 运行方式（服务端 /api/distribute/run 只认 virtual-display / headed）：
+ *  「后台全自动上传」跑在虚拟屏幕上，执行中可接管到前台；
+ *  「前台上传（自己确认）」就是要人看着办，用有头窗口。 */
+function distExecutionMode(goal) {
+  return goal === 'submit' ? 'virtual-display' : 'headed';
+}
+
+/** 切换执行目标并同步两张卡片：preview 是旧词表，历史草稿恢复时并入前台上传。 */
+function setDistGoal(goal) {
+  S.distGoal = goal === 'submit' ? 'submit' : 'upload';
+  S.distMode = goalToMode(S.distGoal);
+  $$('#distModes .mode-card').forEach((card) => {
+    const on = card.dataset.goal === S.distGoal;
+    card.classList.toggle('active', on);
+    const radio = card.querySelector('input');
+    if (radio) radio.checked = on;
+  });
+  syncDistGuard();
+}
 
 function distStatusOf(s) {
   return DIST_STATUS[s] || [s || '未知', 'pill-gray'];
@@ -2634,6 +3549,7 @@ function activeAccounts() {
 }
 
 /* ---- 按当前内容类型筛账号：不能发的平台不进目标账号列表 ---- */
+
 /**
  * 专有平台（platforms.js 里标了 proprietary 的，目前只有星车场）是否允许进分发列表。
  * 两道闸都在服务端 /api/proprietary：全局开关 + 平台勾选；前端只做镜像，
@@ -2650,7 +3566,8 @@ function distProprietaryAllows(platformId) {
 
 function distPublishableAccounts() {
   return activeAccounts().filter((a) =>
-    platformSupportsType(a.platform, S.distType) && distProprietaryAllows(a.platform));
+    platformSupportsType(a.platform, S.distType)
+    && distProprietaryAllows(a.platform));
 }
 
 /** 加载专有平台配置并把分发页开关同步成服务端的真实状态 */
@@ -2810,19 +3727,109 @@ function distAccountPlatformName(account) {
   return platformOf(account.platform).name || account.platformName || '未知平台';
 }
 
-function distAccountIsFiltered() {
-  return !!(S.distAccountQuery.trim() || S.distAccountPlatform || S.distAccountsPicked);
+function distAccountGroupName(account) {
+  return String((account && account.group) || '').trim() || UNGROUPED_NAME;
 }
 
+function distAccountIsFiltered() {
+  return !!(S.distAccountQuery.trim() || S.distAccountGroups.length || S.distAccountPlatforms.length || S.distAccountsPicked);
+}
+
+function distAccountKeyword(account) {
+  return [distAccountName(account), account.nickname, account.rawNickname, account.nameGroup, account.group, distAccountPlatformName(account), account.id]
+    .join(' ').normalize('NFC').toLocaleLowerCase();
+}
+
+/** 组别、平台两个维度取交集，再叠加搜索与「仅看已选」 */
 function filteredDistAccounts() {
   const query = S.distAccountQuery.trim().normalize('NFC').toLocaleLowerCase();
   const picked = new Set(S.distAccountIds);
+  const groups = new Set(S.distAccountGroups);
+  const platforms = new Set(S.distAccountPlatforms);
   return distPublishableAccounts().filter(a =>
-    (!S.distAccountPlatform || a.platform === S.distAccountPlatform) &&
+    (!platforms.size || platforms.has(a.platform)) &&
+    (!groups.size || groups.has(distAccountGroupName(a))) &&
     (!S.distAccountsPicked || picked.has(a.id)) &&
-    (!query || [distAccountName(a), a.nickname, a.rawNickname, a.group, distAccountPlatformName(a), a.id]
-      .join(' ').normalize('NFC').toLocaleLowerCase().includes(query)));
+    (!query || distAccountKeyword(a).includes(query)));
 }
+
+/** 组别选项：默认分组置顶、未分组置底，其余按账号数降序（与账号页同一口径） */
+function distAccountGroupOptions(list) {
+  const counts = new Map();
+  list.forEach(a => {
+    const name = distAccountGroupName(a);
+    counts.set(name, (counts.get(name) || 0) + 1);
+  });
+  const weight = (n) => (n === '默认分组' ? 0 : n === UNGROUPED_NAME ? 2 : 1);
+  return [...counts.entries()].map(([name, total]) => ({ name, total }))
+    .sort((a, b) => weight(a.name) - weight(b.name) || b.total - a.total || a.name.localeCompare(b.name, 'zh-Hans-CN'));
+}
+
+/** 平台选项：按平台清单顺序排列，只列当前内容类型能发的平台 */
+function distAccountPlatformOptions(list) {
+  const order = (S.meta ? S.meta.platforms : []).map(p => p.id);
+  const rank = pid => order.includes(pid) ? order.indexOf(pid) : order.length;
+  const counts = new Map();
+  list.forEach(a => counts.set(a.platform, (counts.get(a.platform) || 0) + 1));
+  return [...counts.entries()].map(([id, total]) => ({
+    id,
+    name: distAccountPlatformName(list.find(a => a.platform === id) || { platform: id }),
+    total,
+  })).sort((a, b) => rank(a.id) - rank(b.id) || String(a.id).localeCompare(String(b.id)));
+}
+
+/**
+ * 组别 × 平台双维筛选栏。两个维度都多选，跨维取交集；计数跟随搜索和另一个维度，
+ * 这样点一个组别就能看到组里各平台有多少账号。
+ */
+function renderDistAccountFilters(list) {
+  const query = S.distAccountQuery.trim().normalize('NFC').toLocaleLowerCase();
+  const bySearch = query ? list.filter(a => distAccountKeyword(a).includes(query)) : list;
+
+  const groupOptions = distAccountGroupOptions(list);
+  const platformOptions = distAccountPlatformOptions(list);
+  const groupNames = new Set(groupOptions.map(o => o.name));
+  const platformIds = new Set(platformOptions.map(o => o.id));
+  // 账号被删、改了分组或内容类型后，丢掉已不存在的筛选值，避免筛出空列表又找不到可取消的 chip
+  S.distAccountGroups = S.distAccountGroups.filter(name => groupNames.has(name));
+  S.distAccountPlatforms = S.distAccountPlatforms.filter(id => platformIds.has(id));
+  const groups = new Set(S.distAccountGroups);
+  const platforms = new Set(S.distAccountPlatforms);
+
+  const inPlatform = platforms.size ? bySearch.filter(a => platforms.has(a.platform)) : bySearch;
+  const inGroup = groups.size ? bySearch.filter(a => groups.has(distAccountGroupName(a))) : bySearch;
+  const groupCounts = new Map();
+  inPlatform.forEach(a => {
+    const name = distAccountGroupName(a);
+    groupCounts.set(name, (groupCounts.get(name) || 0) + 1);
+  });
+  const platformCounts = new Map();
+  inGroup.forEach(a => platformCounts.set(a.platform, (platformCounts.get(a.platform) || 0) + 1));
+
+  const allGroupsOn = !groups.size;
+  const groupChips = [
+    `<button type="button" class="chip ${allGroupsOn ? 'active' : ''}" data-dist-group="" aria-pressed="${allGroupsOn}" title="清空组别筛选，显示全部组别的账号">全部组别 <span class="chip-count">${inPlatform.length}</span></button>`,
+    ...groupOptions.map(({ name }) => {
+      const on = groups.has(name);
+      const count = groupCounts.get(name) || 0;
+      return `<button type="button" class="chip chip-group ${on ? 'active' : ''}" data-dist-group="${esc(name)}" aria-pressed="${on}" title="${esc(name)} · ${count} 个账号">${esc(name)} <span class="chip-count">${count}</span></button>`;
+    }),
+  ].join('');
+  const allPlatformsOn = !platforms.size;
+  const platformChips = [
+    `<button type="button" class="chip ${allPlatformsOn ? 'active' : ''}" data-dist-platform="" aria-pressed="${allPlatformsOn}" title="清空平台筛选，显示全部平台的账号">全部平台 <span class="chip-count">${inGroup.length}</span></button>`,
+    ...platformOptions.map(({ id, name }) => {
+      const on = platforms.has(id);
+      const count = platformCounts.get(id) || 0;
+      return `<button type="button" class="chip ${on ? 'active' : ''}" data-dist-platform="${esc(id)}" aria-pressed="${on}" title="${esc(name)} · ${count} 个账号">${platIcon(platformOf(id), 14)} ${esc(name)} <span class="chip-count">${count}</span></button>`;
+    }),
+  ].join('');
+  const groupBox = $('#distGroupChips');
+  if (groupBox.innerHTML !== groupChips) groupBox.innerHTML = groupChips;
+  const platformBox = $('#distPlatformChips');
+  if (platformBox.innerHTML !== platformChips) platformBox.innerHTML = platformChips;
+}
+
 
 function syncDistAccountSummary() {
   const list = distPublishableAccounts();
@@ -2837,10 +3844,19 @@ function syncDistAccountSummary() {
     ? ` · 已隐藏 ${blocked.length} 个不支持${label}的平台（${blocked.slice(0, 4).join('、')}${blocked.length > 4 ? ' 等' : ''}）`
     : '';
   $('#distAccountSelection').textContent = `已选 ${selected.length} 个 · ${new Set(selected.map(a => a.platform)).size} 个平台`;
+  const modeHint = S.distAccountMode === 'name'
+    ? '同名账号归组，组内按平台选择'
+    : S.distAccountMode === 'platform'
+      ? '同平台账号归组，可勾选整组'
+      : '同组别账号归组，可勾选整组';
   $('#distAccountFilterSummary').textContent = (distAccountIsFiltered()
     ? `显示 ${shown.length} / ${list.length} 个账号 · 结果内已选 ${shownPicked} 个${hiddenPicked ? ` · 筛选外仍选中 ${hiddenPicked} 个` : ''}`
-    : `共 ${list.length} 个账号 · ${S.distAccountMode === 'name' ? '同名账号归组，组内按平台选择' : '同平台账号归组，可勾选整组'}`) + blockedNote;
-  $('#distAccountFilterSummary').title = blocked.length ? `不支持${label}，已隐藏：${blocked.join('、')}` : '';
+    : `共 ${list.length} 个账号 · ${modeHint}`) + blockedNote;
+  const dimNotes = [];
+  if (S.distAccountGroups.length) dimNotes.push('组别：' + S.distAccountGroups.join('、'));
+  if (S.distAccountPlatforms.length) dimNotes.push('平台：' + S.distAccountPlatforms.map(id => platformOf(id).name).join('、'));
+  if (blocked.length) dimNotes.push(`不支持${label}，已隐藏：${blocked.join('、')}`);
+  $('#distAccountFilterSummary').title = dimNotes.join(' · ');
   $('#btnDistResetFilters').hidden = !distAccountIsFiltered();
   $('#btnDistAll').textContent = distAccountIsFiltered() ? '全选结果' : '全选';
   $('#btnDistAll').disabled = !shown.length || shown.every(a => picked.has(a.id));
@@ -2879,16 +3895,17 @@ function distAccountSelectionChanged() {
   syncDistGuard();
   revalidateMedia();
   notifyCoverGuidance();
+  renderArticleCoverPanel();
   scheduleAutoPreview();
   updateDistSyncPlan();
 }
 
 function resetDistAccountFilters() {
   S.distAccountQuery = '';
-  S.distAccountPlatform = '';
+  S.distAccountGroups = [];
+  S.distAccountPlatforms = [];
   S.distAccountsPicked = false;
   $('#distAccountSearch').value = '';
-  $('#distAccountPlatform').value = '';
   $('#distAccountsPicked').checked = false;
 }
 
@@ -2907,49 +3924,56 @@ function renderDistAccounts() {
 
   const order = (S.meta ? S.meta.platforms : []).map((p) => p.id);
   const rank = pid => order.includes(pid) ? order.indexOf(pid) : order.length;
-  const platforms = [...new Set(list.map(a => a.platform))].sort((a, b) => rank(a) - rank(b) || String(a).localeCompare(String(b)));
-  if (!platforms.includes(S.distAccountPlatform)) S.distAccountPlatform = '';
-  const options = '<option value="">全部平台</option>' + platforms.map(pid =>
-    `<option value="${esc(pid)}">${esc(distAccountPlatformName(list.find(a => a.platform === pid)))}</option>`).join('');
-  const platformSelect = $('#distAccountPlatform');
-  if (platformSelect.innerHTML !== options) platformSelect.innerHTML = options;
-  platformSelect.value = S.distAccountPlatform;
+  renderDistAccountFilters(list);
   $$('[data-dist-account-mode]').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.distAccountMode === S.distAccountMode));
   });
   const shown = filteredDistAccounts();
   const byName = S.distAccountMode === 'name';
+  const byPlatform = S.distAccountMode === 'platform';
+  const byGroup = !byName && !byPlatform;
   const nameGroups = window.AccountGroups.groupAccountsByName(list);
   const groupOf = new Map();
   nameGroups.forEach(group => group.accounts.forEach(a => groupOf.set(a.id, group)));
   const visible = new Set(shown.map(a => a.id));
   const groups = byName
     ? nameGroups.map(group => ({ ...group, accounts: group.accounts.filter(a => visible.has(a.id)) })).filter(group => group.accounts.length)
-    : platforms.map(pid => ({ key: 'platform:' + pid, name: distAccountPlatformName(list.find(a => a.platform === pid)), platform: pid, accounts: shown.filter(a => a.platform === pid) })).filter(group => group.accounts.length);
+    : byPlatform
+      ? distAccountPlatformOptions(list).map(({ id, name }) => ({ key: 'platform:' + id, name, platform: id, accounts: shown.filter(a => a.platform === id) })).filter(group => group.accounts.length)
+      : distAccountGroupOptions(list).map(({ name }) => ({ key: 'group:' + name, name, accounts: shown.filter(a => distAccountGroupName(a) === name) })).filter(group => group.accounts.length);
 
   box.innerHTML = groups.map(group => {
     const rows = group.accounts.slice().sort((a, b) => rank(a.platform) - rank(b.platform) || distAccountName(a).localeCompare(distAccountName(b), 'zh-CN') || String(a.id).localeCompare(String(b.id)));
     const groupName = group.name + (group.isUnknown ? ' · ' + String(rows[0].id).slice(-6) : '');
+    // 按组别分区时，组头顺带列出组里涉及的平台图标，一眼看出这组能发几个平台
+    const sectionPlatforms = byGroup ? [...new Set(group.accounts.map(a => a.platform))].sort((a, b) => rank(a) - rank(b)) : [];
     return `<section class="dist-acc-group" role="group" aria-label="${esc(groupName)}">
       <div class="dist-acc-group-head">
         <label class="dist-acc-group-select"><input type="checkbox" data-dist-group-select aria-label="选择当前结果中的整组：${esc(groupName)}" />
-          ${!byName ? platIcon(platformOf(group.platform), 14) : ''}<b title="${esc(groupName)}">${esc(groupName)}</b></label>
+          ${byPlatform ? platIcon(platformOf(group.platform), 14) : ''}<b title="${esc(groupName)}">${esc(groupName)}</b></label>
+        ${sectionPlatforms.length ? `<span class="dist-acc-group-platforms" aria-hidden="true">${sectionPlatforms.slice(0, 6).map(pid => platIcon(platformOf(pid), 13)).join('')}${sectionPlatforms.length > 6 ? `<span class="muted-sm">+${sectionPlatforms.length - 6}</span>` : ''}</span>` : ''}
         <span class="muted-sm" data-dist-group-count></span>
-        ${!byName ? `<button type="button" class="dist-acc-preview" data-platform-window="${esc(group.platform)}" title="打开${esc(group.name)}预览窗口" aria-label="预览${esc(group.name)}">预览 ↗</button>` : ''}
+        ${byPlatform ? `<button type="button" class="dist-acc-preview" data-platform-window="${esc(group.platform)}" title="打开${esc(group.name)}预览窗口" aria-label="预览${esc(group.name)}">预览 ↗</button>` : ''}
       </div>
       <div class="dist-acc-items">${rows.map(a => {
         const name = distAccountName(a);
         const platform = distAccountPlatformName(a);
-        const peers = groupOf.get(a.id).accounts.filter(peer => peer.platform === a.platform);
-        const suffix = peers.length > 1 || groupOf.get(a.id).isUnknown ? ' · ' + String(a.id).slice(-6) : '';
+        const nameGroup = groupOf.get(a.id) || { accounts: [], isUnknown: false };
+        // 同名同平台有多个账号时补 ID 尾号；按组别分区时以「同组同平台」为准
+        const peers = byGroup
+          ? group.accounts.filter(peer => peer.platform === a.platform)
+          : nameGroup.accounts.filter(peer => peer.platform === a.platform);
+        const suffix = peers.length > 1 || nameGroup.isUnknown ? ' · ' + String(a.id).slice(-6) : '';
         const identity = name + ' · ' + platform + suffix;
         const login = a.loginState === 'logged_out' ? '未登录' : a.loginState === 'logged_in' ? '' : '登录待检查';
-        return `<div class="dist-acc-row"><label class="dist-acc-item" title="${esc(identity + ' · ' + (a.group || UNGROUPED_NAME) + ' · ID: ' + a.id)}">
+        const small = byGroup ? platform : (a.group || UNGROUPED_NAME);
+        return `<div class="dist-acc-row"><label class="dist-acc-item" title="${esc(identity + ' · ' + distAccountGroupName(a) + ' · ID: ' + a.id)}">
           <input type="checkbox" data-acc="${esc(a.id)}" aria-label="${esc(identity)}" />
-          ${byName ? platIcon(platformOf(a.platform), 14) : ''}
-          <span class="dist-acc-copy"><span class="dist-acc-name">${esc((byName ? platform : name) + suffix)}</span><small>${esc(a.group || UNGROUPED_NAME)}${login && a.loginState !== 'logged_out' ? ' · ' + esc(login) : ''}</small></span>
+          ${byName || byGroup ? platIcon(platformOf(a.platform), 14) : ''}
+          <span class="dist-acc-copy"><span class="dist-acc-name">${esc((byName ? platform : name) + suffix)}</span><small>${esc(small)}${login && a.loginState !== 'logged_out' ? ' · ' + esc(login) : ''}</small></span>
+          ${coverReqBadge(a.platform)}
           ${a.loginState === 'logged_out' ? '<span class="dist-acc-login-warn">未登录</span>' : ''}
-        </label>${byName ? `<button type="button" class="dist-acc-preview" data-platform-window="${esc(a.platform)}" data-preview-account="${esc(a.id)}" title="预览：${esc(identity)}" aria-label="预览：${esc(identity)}">↗</button>` : ''}</div>`;
+        </label>${byPlatform ? '' : `<button type="button" class="dist-acc-preview" data-platform-window="${esc(a.platform)}" data-preview-account="${esc(a.id)}" title="预览：${esc(identity)}" aria-label="预览：${esc(identity)}">↗</button>`}</div>`;
       }).join('')}</div>
     </section>`;
   }).join('') || (list.length
@@ -3133,9 +4157,230 @@ function renderCoverPanel() {
     hint.textContent = hasP && hasL
       ? '操作台按平台展示位自动分配，可在下面手动对调'
       : hasP || hasL
-        ? `缺${hasP ? '横版' : '竖版'}封面：点「${hasP ? '竖版裁出横版' : '横版裁出竖版'}」现场裁一张`
+        ? `缺${hasP ? '横版' : '竖版'}：平台需要时会用这张自动裁出来（本地识图取景），也可点「${hasP ? '竖版裁出横版' : '横版裁出竖版'}」自己微调`
         : '两张都留空则由平台自动截帧';
   }
+  renderCoverRequirement();
+}
+
+/* ---- 只有一张封面时，自动裁出另一方向 ----
+ * 用户手上常常只有一张竖图（手机拍的），平台却要横版。以前是报"请补充横版封面"，
+ * 让人回去另找一张图；现在现场用本地识图取景裁出来（public/cover-focus.js：肤色/细节/
+ * 饱和度 + 三分法重要性，纯本地、不联网、不调 API），裁完直接落进目标槽，
+ * 用户不满意再点槽位进裁剪器微调，或直接换成自己的图。
+ *
+ * 判据用 coverPlan()，也就是"所选平台真的缺这个方向"：只发抖音（只要竖版）的任务
+ * 不该凭空多出一张横图。目标槽已有图时绝不覆盖 —— 用户自己准备的永远优先。 */
+let coverAutoFillLock = false;
+let coverAutoFillSeq = 0;
+let coverAutoFillKey = '';
+
+/** 同一张源图 + 同一个缺向诉求只自动试一次：用户删掉自动裁出来的图，不该被立刻塞回去 */
+function coverFillKey(plan, source) {
+  const v = S.videoMeta ? S.videoMeta.width + 'x' + S.videoMeta.height : '-';
+  const f = source ? source.name + ':' + source.size + ':' + source.lastModified : '-';
+  return plan.state + '|' + f + '|' + v;
+}
+
+async function autoFillMissingCover() {
+  if (coverAutoFillLock || S.distType !== 'video') return null;
+  const plan = coverPlan();
+  if (!plan) return null;
+  if (plan.state !== 'missing-landscape' && plan.state !== 'missing-portrait') return null;
+  const target = plan.state === 'missing-landscape' ? 'landscape' : 'portrait';
+  const sourceSlot = target === 'landscape' ? 'portrait' : 'landscape';
+  const targetInput = coverInput(target);
+  if (!targetInput || (targetInput.files && targetInput.files[0])) return null;
+  const source = otherCoverFile(target);
+  const studio = window.CoverStudio;
+  if (!source || !studio || typeof studio.autoCrop !== 'function') return null;
+  // 用户正开着裁剪器自己调：别抢他手上的活
+  if (typeof studio.isOpen === 'function' && studio.isOpen()) return null;
+  const key = coverFillKey(plan, source);
+  if (key === coverAutoFillKey) return null;
+  coverAutoFillKey = key;
+  const api = window.CoverResolve;
+  const ratio = api ? api.SLOT_META[target].ratio : target === 'portrait' ? '9:16' : '16:9';
+  coverAutoFillLock = true;
+  const seq = ++coverAutoFillSeq;
+  try {
+    const made = await studio.autoCrop(source, ratio);
+    if (!made || seq !== coverAutoFillSeq) return null;
+    if (targetInput.files && targetInput.files[0]) return null; // 这期间用户自己放了图
+    setCoverFile(target, made.file);
+    const focusText = made.focus && made.focus.improved && window.CoverFocus
+      ? '（' + window.CoverFocus.describe(made.focus) + '）'
+      : '';
+    toast(`已用${coverSlotName(sourceSlot)}自动裁出${coverSlotName(target)} ${made.plan.outW}×${made.plan.outH}${focusText}，不满意可点封面框调整`, 'ok');
+    return made;
+  } catch (e) {
+    return null;
+  } finally {
+    coverAutoFillLock = false;
+  }
+}
+
+/* ---- 封面方向需求：分发前就把"哪些平台要横版/竖版、我缺哪张、会怎样"说清楚 ----
+ * 数据源是 CoverGuidance.selection → media-spec-core.SPECS（执行端同一份），
+ * 这里只负责文案与定位，不在前端另写平台比例表。
+ */
+function coverPlan() {
+  const api = window.CoverGuidance;
+  if (!api || typeof api.selection !== 'function' || S.distType !== 'video') return null;
+  const rows = mediaPlatformRows();
+  if (!rows.length) return null;
+  const covers = S.coversMeta || {};
+  if (!S.videoMeta && !covers.portrait && !covers.landscape) return null;
+  // 微博这类平台的封面框跟视频画幅走，所以计划要带上本次视频方向（否则竖屏视频会被报"缺竖版封面"却又不显示在哪）
+  return api.selection(rows, { portrait: covers.portrait, landscape: covers.landscape }, S.coverRoute, S.videoMeta);
+}
+
+/** 账号行的小标签：这个平台封面默认要哪个方向（未知平台不显示） */
+function coverReqBadge(platformId) {
+  const api = window.CoverGuidance;
+  if (!api || typeof api.requirement !== 'function' || S.distType !== 'video') return '';
+  const req = api.requirement(platformId, S.videoMeta);
+  if (!req.known) return '';
+  // 双槽平台（百家号/汽车之家 16:9 + 3:4）要一次显示全，不能只写主比例
+  const label = (req.slots && req.slots.length
+    ? req.slots.map((s) => (s.direction === 'portrait' ? '竖版' : '横版') + ' ' + s.ratio)
+    : [(req.direction === 'portrait' ? '竖版' : '横版') + ' ' + req.primary]).join(' · ');
+  const title = `${req.name}：平台实际封面 ${req.ratioText}（media-spec-core 规格，执行端按此上传）`;
+  return `<span class="dist-acc-cover ${req.direction}" title="${esc(title)}">${esc(label)}</span>`;
+}
+
+function coverReqNames(rows, max = 6) {
+  const names = rows.map((r) => r.name);
+  return names.length > max ? names.slice(0, max).join('、') + ` 等 ${names.length} 个` : names.join('、');
+}
+
+/** 某方向缺失平台的期望比例（双槽平台按该方向的真实槽位比例，不拿主比例凑） */
+function coverReqRatios(rows, slot) {
+  const seen = [];
+  rows.forEach((r) => {
+    const hit = (r.need && Array.isArray(r.need.slots) ? r.need.slots : [])
+      .find((s) => (slot === 'portrait' ? s.direction === 'portrait' : s.direction !== 'portrait'));
+    const ratio = (hit && hit.ratio) || r.primary;
+    if (ratio && seen.indexOf(ratio) < 0) seen.push(ratio);
+  });
+  return seen.join(' / ');
+}
+
+/**
+ * 用"当前仅有的那张封面"算它被兜底裁成缺失方向时的损失。
+ * targetSlot 是缺的方向：缺横版时看现有竖版被裁成 16:9 会损失多少，反之亦然。
+ */
+function coverReqCropText(targetSlot, rows) {
+  const cover = targetSlot === 'landscape' ? S.coversMeta.portrait : S.coversMeta.landscape;
+  const first = rows[0];
+  const hit = first && first.need && Array.isArray(first.need.slots)
+    ? first.need.slots.find((s) => (targetSlot === 'landscape' ? s.direction !== 'portrait' : s.direction === 'portrait'))
+    : null;
+  const ratio = (hit && hit.ratio) || (first && first.primary);
+  if (!cover || !ratio || !(cover.width > 0) || !(cover.height > 0)) return '';
+  const crop = window.CoverGuidance.cropFor(cover.width, cover.height, ratio);
+  // 智能取景只决定"窗口落在哪里"，取景范围（损失多少画面）由比例决定，所以百分比照旧
+  return crop
+    ? `按 ${ratio} 裁切会裁掉${crop.axis}约 ${crop.percent}%，自动取景会把主体挪到窗口中间`
+    : '';
+}
+
+/** 分发面板里的常驻提示条（点"开始分发"之前就能看到；无缺失时变成绿色确认） */
+function renderCoverRequirement() {
+  const box = $('#distCoverReq');
+  if (!box) return;
+  const plan = coverPlan();
+  if (!plan || plan.state === 'hidden' || !plan.known.length) {
+    box.hidden = true;
+    return;
+  }
+  const titleEl = $('#distCoverReqTitle');
+  const textEl = $('#distCoverReqText');
+  const platsEl = $('#distCoverReqPlats');
+  const iconEl = $('#distCoverReqIcon');
+  const fix = $('#btnDistCoverFix');
+  const needL = plan.needsLandscape;
+  const needP = plan.needsPortrait;
+  const missL = plan.missingLandscape;
+  const missP = plan.missingPortrait;
+  let title = '';
+  let text = '';
+  let target = 'landscape';
+  let plats = '';
+  const chip = (r, slot) => `<span class="cover-req-plat" title="${esc(r.name + '：平台实际封面 ' + r.need.ratioText)}"><b>${esc(r.name)}</b><i>${esc(coverReqRatios([r], slot))}</i></span>`;
+  const chipsOf = (rows, slot) => rows.slice(0, 10).map((r) => chip(r, slot)).join('') + (rows.length > 10 ? `<span class="cover-req-more">等 ${rows.length} 个</span>` : '');
+  const group = (label, rows, slot) => (rows.length ? `<span class="cover-req-group"><em>${label} ${rows.length}</em>${chipsOf(rows, slot)}</span>` : '');
+
+  if (plan.state === 'empty') {
+    title = '还没选封面：将由平台自动截帧';
+    const bits = [];
+    if (needL.length) bits.push(`${needL.length} 个要横版 ${coverReqRatios(needL, 'landscape')}`);
+    if (needP.length) bits.push(`${needP.length} 个要竖版 ${coverReqRatios(needP, 'portrait')}`);
+    text = `所选 ${plan.known.length} 个平台里，${bits.join('，')}封面。不补封面时平台会从视频里截一帧，横版展示位可能只剩中间一条${needL.length ? '，部分平台会要求重新选择封面' : ''}。`;
+    plats = group('横版', needL, 'landscape') + group('竖版', needP, 'portrait');
+    target = needL.length >= needP.length ? 'landscape' : 'portrait';
+  } else if (plan.state === 'missing-landscape') {
+    title = '需要横版封面，当前只有竖版';
+    const crop = coverReqCropText('landscape', missL);
+    text = `所选 ${missL.length} 个平台要横版 ${coverReqRatios(missL, 'landscape')} 封面（${coverReqNames(missL)}）。`
+      + '当前只有竖版封面，执行时会自动裁出横版（本地识图取景'
+      + (crop ? `，${crop}` : '')
+      + '），也可以现在手动裁一张。';
+    plats = group('横版', missL, 'landscape');
+    target = 'landscape';
+  } else if (plan.state === 'missing-portrait') {
+    title = '需要竖版封面，当前只有横版';
+    const crop = coverReqCropText('portrait', missP);
+    text = `所选 ${missP.length} 个平台要竖版 ${coverReqRatios(missP, 'portrait')} 封面（${coverReqNames(missP)}）。`
+      + '当前只有横版封面，执行时会自动裁出竖版（本地识图取景'
+      + (crop ? `，${crop}` : '')
+      + '），也可以现在手动裁一张。';
+    plats = group('竖版', missP, 'portrait');
+    target = 'portrait';
+  } else {
+    title = '封面方向齐备';
+    const bits = [];
+    if (needL.length) bits.push(`${needL.length} 个要横版`);
+    if (needP.length) bits.push(`${needP.length} 个要竖版`);
+    text = `所选 ${plan.known.length} 个平台：${bits.join('、')}，对应封面都已就位。`;
+    const flipped = plan.rows.filter((r) => r.fallback).length;
+    if (flipped) text += ` 另有 ${flipped} 个平台按当前路由使用另一方向的封面。`;
+  }
+
+  box.dataset.state = plan.state;
+  box.hidden = false;
+  if (titleEl) titleEl.textContent = title;
+  if (textEl) textEl.textContent = text;
+  if (platsEl) platsEl.innerHTML = plats;
+  if (iconEl) iconEl.textContent = plan.state === 'ready' ? '✓' : '!';
+  if (fix) {
+    fix.hidden = plan.state === 'ready';
+    fix.dataset.coverFixSlot = target;
+    fix.textContent = target === 'portrait' ? '现场裁出竖版' : '现场裁出横版';
+  }
+  // 用户可能先放封面、后勾平台：等需求真的冒出来时再补一张（同一张图只试一次）
+  if (plan.state === 'missing-landscape' || plan.state === 'missing-portrait') {
+    autoFillMissingCover();
+  }
+}
+
+/** 一键把用户带到要补的那个封面槽（滚动 + 闪一下 + 聚焦） */
+function locateCoverSlot(slot) {
+  const target = slot === 'portrait' ? 'portrait' : 'landscape';
+  const panel = $('#distCoverPanel');
+  if (panel) {
+    panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    panel.classList.remove('cover-req-flash');
+    // 读一次 offsetWidth 强制重启 CSS 动画，连点也能再次闪
+    void panel.offsetWidth;
+    panel.classList.add('cover-req-flash');
+    setTimeout(() => panel.classList.remove('cover-req-flash'), 1800);
+  }
+  const frame = document.querySelector(`#distCoverSlots [data-cover-frame="${target}"]`);
+  if (frame) {
+    try { frame.focus({ preventScroll: true }); } catch (e) { frame.focus(); }
+  }
+  toast(`已定位到${target === 'portrait' ? '竖版' : '横版'}封面：点一下选框或把图片拖进来`, 'warn');
 }
 
 /**
@@ -3160,20 +4405,34 @@ function renderCoverRoute() {
     return;
   }
   const chips = rows.map((p) => {
-    const r = api.resolve(presence, p.id, S.coverRoute);
+    // 带上视频方向：微博/知乎竖版视频的封面位是竖版，这里必须和真正上传时取同一张
+    const r = api.resolve(presence, p.id, S.coverRoute, S.videoMeta);
     const cls = !r.slot ? 'empty' : r.fallback ? 'fallback' : r.slot;
-    const label = r.slot ? api.SLOT_META[r.slot].name : '未设置';
+    const label = r.slot ? api.SLOT_META[r.slot].name : '缺少' + api.SLOT_META[r.wanted].name;
     const title = r.slot
       ? `${p.name} 默认要${api.SLOT_META[r.wanted].name}${r.fallback ? '，当前用' + api.SLOT_META[r.slot].name + '兜底' : ''}；点击对调`
-      : `${p.name} 暂无封面（平台自动截帧）`;
-    return `<button type="button" class="cover-route-chip ${cls}" data-cover-flip="${esc(p.id)}" data-plat-count="${p.count || 1}" title="${esc(title)}">
-      <b>${esc(p.name)}</b>${p.count > 1 ? `<i>×${p.count}</i>` : ''}<span>${esc(label)}${r.slot ? ' ' + api.SLOT_META[r.slot].ratio : ''}</span>
-    </button>`;
+      : `${p.name} 缺少${api.SLOT_META[r.wanted].name}，执行时会用现有的另一方向自动裁出；也可以点右边单独裁一张`;
+    const target = api.autoSlot(p.id, S.videoMeta);
+    // 平台自己的封面槽位：知乎/微博随视频画幅（竖版视频 9:16），其余按平台主比例。
+    // 比例沿用槽位画布（9:16 / 16:9），平台展示位比例由服务端发布时再预裁，
+    // 避免把 3:4 这种展示比例写进共享槽位、反而让知乎等 9:16 平台再裁一次。
+    const ratio = api.SLOT_META[target].ratio;
+    const cropTitle = `为${p.name}单独裁一张${api.SLOT_META[target].name}（${ratio}），写回该槽位`;
+    return `<span class="cover-route-item">
+      <button type="button" class="cover-route-chip ${cls}" data-cover-flip="${esc(p.id)}" data-plat-count="${p.count || 1}" title="${esc(title)}">
+        <b>${esc(p.name)}</b>${p.count > 1 ? `<i>×${p.count}</i>` : ''}<span>${esc(label)}${r.slot ? ' ' + api.SLOT_META[r.slot].ratio : ''}</span>
+      </button>
+      <button type="button" class="cover-route-crop" data-cover-crop-plat="${esc(p.id)}" title="${esc(cropTitle)}" aria-label="${esc(cropTitle)}">裁<span>${esc(ratio)}</span></button>
+    </span>`;
   }).join('');
-  const fallbacks = rows.filter((p) => api.resolve(presence, p.id, S.coverRoute).fallback).length;
+  const fallbacks = rows.filter((p) => !api.resolve(presence, p.id, S.coverRoute, S.videoMeta).cover).length;
+  const haveAny = !!(presence.portrait || presence.landscape);
+  const warnText = haveAny
+    ? `${fallbacks} 个平台缺目标方向，执行时会自动裁出`
+    : `${fallbacks} 个平台未设封面，将由平台截帧`;
   box.innerHTML =
     `<span class="cover-route-label">封面分发</span>${chips}` +
-    (fallbacks ? `<span class="cover-route-warn">${fallbacks} 个平台在用另一方向的封面兜底，建议补一张</span>` : '');
+    (fallbacks ? `<span class="cover-route-warn">${warnText}</span>` : '');
 }
 
 function setupDistMediaPreviews() {
@@ -3197,11 +4456,17 @@ function setupDistMediaPreviews() {
       if (view) return openDistCoverPreview(view.dataset.coverView);
       const clear = e.target.closest('[data-cover-clear]');
       if (clear) return clearCoverSlot(clear.dataset.coverClear);
+      // 每槽一个显式的「选择图片」：槽里已经有图时点空白框会去裁剪器，这条始终直达系统文件框
+      const pickSlot = e.target.closest('[data-cover-pick]');
+      if (pickSlot) {
+        const slot = pickSlot.dataset.coverPick;
+        return openFilePicker(coverInput(slot), { label: coverSlotName(slot) });
+      }
       const frame = e.target.closest('[data-cover-frame]');
       if (frame) {
         const slot = frame.dataset.coverFrame;
         if (coverInput(slot).files[0]) openCoverStudio(slot);
-        else coverInput(slot).click();
+        else openFilePicker(coverInput(slot), { label: coverSlotName(slot) });
       }
     });
     slots.addEventListener('keydown', (e) => {
@@ -3221,9 +4486,14 @@ function setupDistMediaPreviews() {
   $('#btnDistCoverClearAll')?.addEventListener('click', () => {
     COVER_SLOTS.forEach(clearCoverSlot);
   });
+  $('#btnDistCoverFix')?.addEventListener('click', (e) => {
+    locateCoverSlot(e.currentTarget.dataset.coverFixSlot || 'landscape');
+  });
   const route = $('#distCoverRoute');
   if (route) {
     route.addEventListener('click', (e) => {
+      const crop = e.target.closest('[data-cover-crop-plat]');
+      if (crop) return cropCoverForPlatform(crop.dataset.coverCropPlat);
       const chip = e.target.closest('[data-cover-flip]');
       if (!chip) return;
       flipCoverRoute(chip.dataset.coverFlip);
@@ -3238,9 +4508,10 @@ function setupDistMediaPreviews() {
 function flipCoverRoute(platformId) {
   const api = window.CoverResolve;
   if (!api || !platformId) return;
-  const cur = api.resolve(S.coversMeta, platformId, S.coverRoute).slot;
+  // 带上视频方向：微博竖版视频的默认槽就是竖版，对调/回默认都要按同一套判定
+  const cur = api.resolve(S.coversMeta, platformId, S.coverRoute, S.videoMeta).slot;
   const next = cur === 'portrait' ? 'landscape' : 'portrait';
-  const auto = api.autoSlot(platformId);
+  const auto = api.autoSlot(platformId, S.videoMeta);
   if (next === auto) delete S.coverRoute[platformId];
   else S.coverRoute[platformId] = next;
   renderCoverRoute();
@@ -3248,6 +4519,36 @@ function flipCoverRoute(platformId) {
   const name = api.SLOT_META[next].name;
   const row = mediaPlatformRows().find((p) => p.id === platformId);
   toast(`${(row && row.name) || platformId} 改用${name}${next === auto ? '（平台默认）' : ''}`, 'ok');
+}
+
+/**
+ * 按某个平台本次真正要的封面比例单独裁一张（知乎/微博随视频画幅，其余平台按主比例）。
+ * 不再替平台决定"横版还是竖版"：知乎竖版视频该拿 9:16 就用 9:16 取景，
+ * 裁完写回该平台的默认槽位并把路由钉到这张，避免裁完仍被别的槽位覆盖。
+ */
+async function cropCoverForPlatform(platformId) {
+  const api = window.CoverResolve;
+  const studio = window.CoverStudio;
+  if (!api || !platformId) return;
+  if (!studio) return toast('裁剪器未加载，刷新页面再试', 'err');
+  const row = mediaPlatformRows().find((p) => p.id === platformId);
+  const name = (row && row.name) || platformOf(platformId).name || platformId;
+  const slot = api.autoSlot(platformId, S.videoMeta);
+  const slotName = api.SLOT_META[slot].name;
+  const ratio = api.SLOT_META[slot].ratio;
+  const source = (coverInput(slot) && coverInput(slot).files[0]) || otherCoverFile(slot);
+  if (!source) return toast(`先往任一封面框里放一张图，再为${name}裁 ${ratio} 封面`, 'warn');
+  const file = await studio.open({
+    file: source,
+    ratio,
+    title: `为${name}裁切封面（${ratio}）`,
+  });
+  if (!file) return;
+  setCoverFile(slot, file);
+  // 这张就是给该平台默认方向用的：清掉手动对调，让平台重新按视频画幅/主比例取这张
+  delete S.coverRoute[platformId];
+  renderCoverRoute();
+  toast(`已为${name}生成 ${ratio} 封面并写入${slotName}：${file.name}`, 'ok');
 }
 
 function clearCoverSlot(slot) {
@@ -3458,7 +4759,7 @@ function coverReminderText() {
   }
   const reminders = selected.map(p => {
     // 每个平台用的可能是不同那张封面，提示也必须跟着换（否则会拿竖图去对 B 站的比例）
-    const picked = resolve ? resolve.resolve(presence, p.id, S.coverRoute).cover : anyCover;
+    const picked = resolve ? resolve.resolve(presence, p.id, S.coverRoute, S.videoMeta).cover : anyCover;
     const crops = api.assess(p.id, S.videoMeta, picked).slots.filter(s => s.crop);
     if (!crops.length) return '';
     return `${p.name}：${crops.map(s => `${s.ratio} 可能裁${s.crop.axis}约 ${s.crop.percent}%`).join('、')}`;
@@ -3510,6 +4811,7 @@ function renderMediaReport() {
     filesEl.innerHTML = '';
     errEl.hidden = true;
     errEl.innerHTML = '';
+    renderCoverRequirement();
     return;
   }
 
@@ -3523,11 +4825,17 @@ function renderMediaReport() {
   const coverSet = rejectedCovers && (rejectedCovers.portrait || rejectedCovers.landscape)
     ? rejectedCovers
     : S.coversMeta;
+  // 素材区芯片与顶部分发提示同源：说"几个平台需要这张"，避免出现"没选封面却全绿"
+  const plan = coverPlan();
+  // 双槽平台两个方向的 chip 都要标需求，所以按 needs* 计数而不是主槽位
+  const needCount = (slot) => (plan ? plan.rows.filter((r) => (slot === 'portrait' ? r.need.needsPortrait : r.need.needsLandscape)).length : 0);
 
-  const fileChip = (role, meta, title) => {
+  const fileChip = (role, meta, title, opts = {}) => {
     const label = title || (role === 'video' ? '视频' : '封面');
+    const needN = opts.needCount || 0;
     if (!meta) {
-      return `<div class="media-chip empty"><b>${label}</b><span>未选择</span></div>`;
+      const cls = needN ? 'media-chip empty missing-need' : 'media-chip empty';
+      return `<div class="${cls}"><b>${label}</b><span>未选择${needN ? ` · ${needN} 个平台需要` : ''}</span></div>`;
     }
     const dims = meta.width && meta.height ? `${meta.width}×${meta.height}` : '尺寸未知';
     const extra = [
@@ -3541,14 +4849,15 @@ function renderMediaReport() {
       <b>${label}</b>
       <span class="media-chip-name" title="${esc(meta.fileName || '')}">${esc(meta.fileName || '')}</span>
       <span class="media-chip-meta">${esc(dims)}${extra.length ? ' · ' + esc(extra.join(' · ')) : ''}</span>
+      ${needN && !bad ? `<span class="media-chip-need">${needN} 个平台需要</span>` : ''}
     </div>`;
   };
 
   /* 封面按槽位分开显示：一眼看出缺的是竖版还是横版，而不是"封面未选择" */
   filesEl.innerHTML =
     fileChip('video', video) +
-    fileChip('cover', coverSet && coverSet.portrait, '竖版封面') +
-    fileChip('cover', coverSet && coverSet.landscape, '横版封面');
+    fileChip('cover', coverSet && coverSet.portrait, '竖版封面', { needCount: needCount('portrait') }) +
+    fileChip('cover', coverSet && coverSet.landscape, '横版封面', { needCount: needCount('landscape') });
 
   if (errors.length) {
     badge.className = 'pill pill-bad';
@@ -3584,6 +4893,7 @@ function renderMediaReport() {
         </div>`
       )
       .join('');
+  renderCoverRequirement();
 }
 
 /** 服务端返回的规格错误（预览/发送任一环节）→ 统一落到报告面板 */
@@ -3622,8 +4932,17 @@ function distGuardReasons(forPublishing = false) {
     }
   }
   if (forPublishing) {
-    if (distSyncController?.state.loading) reasons.push('等待同步关系核对完成');
-    if (distSyncController?.state.plan?.conflicts?.length) reasons.push('在平台调整冲突的同步路径后重新查询');
+    if (S.distType === 'article' && window.ArticleCover) {
+      const covers = ArticleCover.summarize(mediaPlatformRows(), distArticleCovers);
+      if (covers.missingRequired.length) {
+        const first = covers.missingRequired[0];
+        reasons.push(`准备${first.platformName}的${first.label}`);
+      }
+      for (const row of covers.rows) for (const slot of row.slots) {
+        if (['oversize', 'undersize', 'unreadable', 'unsupported'].includes(slot.state)) reasons.push(`修正${row.name}的${slot.label}尺寸或格式`);
+      }
+    }
+    if (distSyncController?.state.loading) reasons.push('等待同步计划计算完成');
     const scheduleError = SchedulePicker.getError();
     if (scheduleError) reasons.push(scheduleError);
   }
@@ -3642,14 +4961,14 @@ function syncDistGuard() {
     ? '当前任务正在执行，结束后可再次分发'
     : reasons.length
       ? '还需要：' + reasons.join('、')
-      : `已就绪：${n} 个账号 · ${DIST_MODES[S.distMode]}`;
+      : `已就绪：${n} 个账号 · ${goalStatusOf(S.distGoal)[0]}`;
   $('#distAccSummary').textContent = `已选 ${n} / ${total} 个账号`;
   const t = $('#distTitle').value.trim();
   $('#distTitleCount').textContent = t.length + ' 字';
   $('#distContentSummary').textContent = t ? `标题「${t.slice(0, 12)}${t.length > 12 ? '…' : ''}」` : '尚未填写内容';
 }
 
-function buildDistForm(withMode, accountIds = S.distAccountIds, mode = S.distMode) {
+function buildDistForm(withMode, accountIds = S.distAccountIds, mode = goalToMode(S.distGoal)) {
   const fd = new FormData();
   const article = S.distType === 'article' && typeof distArticleEditor !== 'undefined' && distArticleEditor ? distArticleEditor.snapshot() : null;
   const video = $('#distVideo').files[0];
@@ -3681,20 +5000,29 @@ function buildDistForm(withMode, accountIds = S.distAccountIds, mode = S.distMod
   fd.append('title', $('#distTitle').value.trim());
   fd.append('desc', article ? article.text : $('#distDesc').value);
   if (S.distType === 'article' && article) fd.append('articleBlocks', JSON.stringify(article.blocks));
+  if (S.distType === 'article') {
+    const platforms = new Set(accountIds.map(id => S.accounts.find(acc => acc.id === id)?.platform).filter(Boolean));
+    for (const platform of platforms) for (const [slot, cover] of Object.entries(distArticleCovers[platform] || {})) {
+      if (['main', 'portrait'].includes(slot) && cover.file) fd.append('articleCover_' + platform + '_' + slot, cover.file);
+    }
+  }
   fd.append('topics', $('#distTopics').value.trim());
-  // 创作声明：留空就如实上报空值。服务端不会补默认值，发布链会把「未填」当阻断条件，
-  // 这样不会出现工具替用户勾「无需声明 / 原创」的虚假声明。
+  // 用户指定默认「无需声明 / 原创」，仍允许逐条调整。
   const declEl = $('#distDeclaration');
   if (declEl) fd.append('declaration', declEl.value || '');
+  const copyrightEl = $('#distCopyright');
+  if (copyrightEl) fd.append('copyright', copyrightEl.value || '原创');
   fd.append('accountIds', JSON.stringify(accountIds));
   fd.append('overrides', JSON.stringify(S.distOverrides || {}));
   const when = $('#distSchedule').value;
   if (when) fd.append('scheduledAt', SchedulePicker.toISO(when));
-  if (withMode) fd.append('mode', mode);
-  /* 断点只在"真的开始分发"这一个入口上报，且只对 fill/submit 有意义：
-   * 预览只会走到"探测表单"就返回，在那里停一下没有任何意义，反而会把一次巡检变成 paused。
-   * 默认空串 → 连这个字段都不出现，后端走的完全是改动前那条路径。 */
-  if (withMode && mode !== 'preview' && S.distBreakAt) fd.append('breakAt', S.distBreakAt);
+  if (withMode) {
+    /* goal 是这一趟的目标（preview/upload/submit），mode 是执行器内部的分支（仍要传，服务端按它跑）；
+     * 后台执行使用 Virtual Display Driver 上的有头浏览器。 */
+    fd.append('mode', mode);
+    fd.append('goal', S.distGoal);
+    fd.append('executionMode', distExecutionMode(S.distGoal));
+  }
   return fd;
 }
 
@@ -3783,7 +5111,7 @@ function renderDistPreview() {
       if (coverApi && S.distType === 'video') {
         // 该平台实际会收到的是哪张封面：预览里必须和真正执行时一致
         const presence = { portrait: S.coversMeta.portrait, landscape: S.coversMeta.landscape };
-        const picked = resolveApi ? resolveApi.resolve(presence, it.platform, S.coverRoute) : { slot: '', cover: S.coverMeta, meta: null };
+        const picked = resolveApi ? resolveApi.resolve(presence, it.platform, S.coverRoute, S.videoMeta) : { slot: '', cover: S.coverMeta, meta: null };
         const plan = coverApi.assess(it.platform, S.videoMeta, picked.cover);
         const using = picked.slot ? `${resolveApi.SLOT_META[picked.slot].name} ${resolveApi.SLOT_META[picked.slot].ratio}` : '平台自动截帧';
         coverText = using + ' · ' + plan.slots.map(s => s.ratio + ' ' + s.label + (s.crop ? '（需裁' + s.crop.axis + '）' : '')).join(' / ') + '；详见上方封面提醒';
@@ -3933,7 +5261,6 @@ async function previewDistribute(silent) {
      * 不复制一份顺序 —— 两边错位就会出现"选了第 7 步、实际停在第 5 步"。 */
     if (Array.isArray(r.stages) && r.stages.length) {
       S.distStages = r.stages;
-      renderDistBreakStages();
     }
     if (r.syncPlan) acceptDistSyncPlan(r.syncPlan, JSON.parse(body.accountIds || '[]'), body.contentType || S.distType);
     /* 服务端探针是权威口径：浏览器解不出元数据时（webm / HEVC / 加密 mp4）用它补全，
@@ -3990,15 +5317,50 @@ async function previewDistribute(silent) {
 }
 
 /* ---- 执行与轮询 ---- */
+
+/**
+ * 能力提示汇总成一条。
+ * 服务端只是告知"这个账号不走无头浏览器上传，但仍按它的通道执行"，不拦任务，
+ * 所以不逐条弹，也别写成"失败"。
+ */
+function notifyCapabilityWarnings(list) {
+  const rows = Array.isArray(list) ? list.filter(Boolean) : [];
+  if (!rows.length) return;
+  const accounts = new Set(rows.map((w) => w.accountId || w.accountName || '')).size || rows.length;
+  const platforms = [...new Set(rows.map((w) => w.platformName || w.platform || '').filter(Boolean))];
+  const reasons = [...new Set(rows.map((w) => String(w.reason || w.message || '').trim()).filter(Boolean))];
+  // 有平台的说明就用它（通常已经点了平台名），没有才自己补平台列表
+  const head = `${accounts} 个账号使用平台接口通道` + (!reasons.length && platforms.length ? `（${platforms.join('、')}）` : '');
+  const tail = reasons.length ? '：' + reasons[0] : '，已按各自可用通道处理';
+  toast(head + tail, 'warn', 6500);
+}
+
+/**
+ * 轮询节奏：有活干就快，全在等人就慢。
+ * 有 running/queued → 2 秒；剩下全是 retry_wait/blocked → 8 秒；
+ * 其余情况（旧任务没有 executionStatus、或任务已收口但还在等分享链接/自动核验）保持原来的 2 秒。
+ */
+function distPollInterval(job) {
+  const items = (job && job.items) || [];
+  if (!items.length) return 2000;
+  const exec = (it) => String(it.executionStatus || '');
+  const busy = items.some((it) => ['running', 'queued'].includes(exec(it)) || ['running', 'pending'].includes(it.status));
+  if (busy) return 2000;
+  const idle = items.every((it) => ['retry_wait', 'blocked'].includes(exec(it)));
+  return idle ? 8000 : 2000;
+}
+
+
 async function runDistribute() {
   if (S.distBusy || isDistJobRunning()) return;
   const reasons = distGuardReasons(true);
   if (reasons.length) return toast('还不能开始：请' + reasons.join('、'), 'warn');
   const coverReminder = coverReminderText();
   const syncReminder = distSyncController && window.PlatformSync ? PlatformSync.describe(distSyncController.state, distSyncManager.getAccounts()).join('\n') : '';
-  if (S.distMode === 'submit' && !confirm('「自动提交」会按当前同步计划发送；已覆盖的账号由源平台同步，发布后无法撤回。\n\n' +
+  // 后台全自动流程沿用提交前的确认。
+  if (S.distGoal === 'submit' && !confirm('「后台全自动上传」会在虚拟屏幕中上传、填写并在自校验通过后自动发布；已覆盖的账号由源平台同步。执行中可接管到前台。\n\n' +
       (syncReminder ? syncReminder + '\n\n' : '') + (coverReminder ? coverReminder + '\n\n' : '') + '确认继续？')) return;
-  if (S.distMode !== 'submit') notifyCoverGuidance(true);
+  if (S.distGoal !== 'submit') notifyCoverGuidance(true);
 
   S.distBusy = true;
   syncDistGuard();
@@ -4008,11 +5370,6 @@ async function runDistribute() {
     if (r.syncPlan) acceptDistSyncPlan(r.syncPlan, requestedIds, requestedType);
     S.distJobId = r.jobId;
     S.distJob = { id: r.jobId, status: r.scheduledAt ? 'scheduled' : 'pending', items: [] };
-    // 这条是从收件箱同步过来的：任务建好后才回写状态，并自动载入下一条待确认内容
-    if (distBasketItem()) {
-      await markBasketSubmitted(r);
-      await advanceBasket();
-    }
     if (r.scheduledAt) {
       // 定时任务：不进轮询，提示即可，到点由后台调度器执行
       toast('已加入定时队列：' + SchedulePicker.format(r.scheduledAt) + ' 自动执行', 'ok');
@@ -4021,9 +5378,11 @@ async function runDistribute() {
       await loadSchedulerBadge();
       return;
     }
-    toast(S.distType === 'video'
-      ? '任务已创建，不同平台并行处理，同平台排队执行…'
-      : '任务已创建，不同平台并行发布，同平台依次执行…', 'ok');
+    toast(S.distGoal === 'submit'
+      ? '后台全自动任务已创建，可在任务中接管到前台'
+      : '前台上传任务已创建，上传和校验完成后由你确认发布', 'ok');
+    // 能力受限只汇总一条，别一个账号弹一次把操作台刷满
+    notifyCapabilityWarnings(r.capabilityWarnings);
     startDistPoll(r.jobId);
   } catch (e) {
     // 422 = 服务端规格校验拒收：把逐条错误摆到操作台上，而不是只弹一句 toast
@@ -4065,13 +5424,36 @@ function startDistPoll(jobId) {
   let completionAnnounced = false;
   let autoSettled = false;
   let errors = 0;
+  let lastJob = null; // 最近一次拿到的任务：用来决定下一次多久后再拉
+  // 渲染出错只往控制台报一次：它和服务端连接无关，不能拿「连接中断」反复弹给用户
+  let renderErrorLogged = false;
+  const logRenderError = (e) => {
+    if (renderErrorLogged) return;
+    renderErrorLogged = true;
+    console.error('[dist] 渲染任务状态失败（与服务端连接无关，轮询继续）', e);
+  };
+  let rendering = false; // 本轮是否已进入渲染阶段：用来区分「渲染炸了」和「请求失败」
   const tick = async () => {
     if (!current()) return;
+    rendering = false;
     try {
-      const r = await api('/api/jobs/' + jobId, { signal: AbortSignal.timeout(15000) });
+      /* 只有「这次请求本身失败」才算连接问题。以前把渲染也包在同一个 try 里：
+       * 任何前端渲染异常都会被当成断线，每 2 秒弹一次「任务状态连接中断」，
+       * 真正的报错反而被这句提示盖住（stageLabelOf 未定义就是这么藏了半天）。 */
+      let r = null;
+      try {
+        r = await api('/api/jobs/' + jobId, { signal: AbortSignal.timeout(15000) });
+      } catch (e) {
+        if (!current()) return;
+        errors += 1;
+        if (errors === 1) toast('任务状态连接中断，正在自动重连…', 'warn');
+        return; // 排下一次由下面的 finally 按退避时间来做
+      }
       if (!current()) return;
       errors = 0;
+      lastJob = r.job;
       S.distJob = r.job;
+      rendering = true;
       if (typeof updateDistributionPreviewJob === 'function') updateDistributionPreviewJob(r.job);
       syncShotsFromJob(r.job);
       renderDistJob(r.job);
@@ -4109,11 +5491,20 @@ function startDistPoll(jobId) {
       }
     } catch (e) {
       if (!current()) return;
+      if (rendering) {
+        // 渲染出错只记一次控制台：它和服务端连接无关，绝不能冒充「连接中断」
+        logRenderError(e);
+        return;
+      }
       errors += 1;
       if (errors === 1) toast('任务状态连接中断，正在自动重连…', 'warn');
     } finally {
       // 等本次请求完成再安排下一次，防止慢请求重叠或旧任务覆盖当前任务。
-      if (current()) S.distPollTimer = setTimeout(tick, Math.min(15000, 2000 * Math.pow(2, Math.min(errors, 3))));
+      // 出错时保留原来的退避（2s 起翻倍，封顶 15s）；正常时按任务节奏走。
+      const delay = errors
+        ? Math.min(15000, 2000 * Math.pow(2, Math.min(errors, 3)))
+        : distPollInterval(lastJob || S.distJob);
+      if (current()) S.distPollTimer = setTimeout(tick, delay);
     }
   };
   tick();
@@ -4124,6 +5515,55 @@ function stopDistPoll() {
   if (S.distPollTimer) {
     clearTimeout(S.distPollTimer);
     S.distPollTimer = null;
+  }
+}
+
+/**
+ * 自校验摘要（表格里那一列）。
+ * pass/fail 才给分数：分数统一是「通过项 / 总项」，别把 6/7 读成"6 项没通过"。
+ * pending / unverified 只说状态，不能拿数字冒充结论。
+ */
+function validationSummaryOf(v) {
+  const st = (v && v.status) || 'empty';
+  const counts = (v && v.counts) || {};
+  const total = Number(counts.total) || 0;
+  const pass = Number(counts.pass) || 0;
+  const fail = Number(counts.fail) || 0;
+  if (st === 'pass' && total > pass) {
+    const remaining = [
+      [fail, '不符'], [Number(counts.pending) || 0, '待校验'],
+      [Number(counts.unverified) || 0, '未验证'], [Number(counts.skip) || 0, '不适用'],
+    ].filter(([n]) => n > 0).map(([n, label]) => `${n} 项${label}`).join('、');
+    const onlySkipped = Number(counts.skip) === total - pass;
+    return { text: onlySkipped ? `${pass} 项通过 · ${total - pass} 项不适用` : `部分通过 ${pass}/${total}`,
+      cls: onlySkipped ? 'pill-ok' : 'pill-warn',
+      title: `必需检查项通过；全部 ${total} 项中 ${pass} 项通过，${remaining || '其余项未通过'}。这不是文件上传进度，也不表示已发布成功` };
+  }
+  if (st === 'pass') return { text: total ? `${pass}/${total} 通过` : '通过', cls: 'pill-ok', title: total ? `${total} 项全部通过` : '必需项全部通过' };
+  if (st === 'fail') return { text: total ? `${pass}/${total} 未通过` : '未通过', cls: 'pill-bad', title: total ? `${total} 项中 ${pass} 项通过、${fail} 项不符` : '有检查项不符' };
+  if (st === 'pending') return { text: '校验中', cls: 'pill-run', title: '自校验还没跑完' };
+  if (st === 'unverified') return { text: '有项未验证', cls: 'pill-warn', title: '必需项缺少平台证据，不能算通过' };
+  return { text: '—', cls: 'pill-gray', title: v ? '没有校验记录' : '尚未校验' };
+}
+
+/** 阶段 id → 中文名。
+ *  阶段定义的唯一数据源是服务端 lib/publish-stages.js（/api/distribute/stages），
+ *  这里拿不到就退回 id 本身 —— 绝不能因为缺一张名字表把整个任务表渲染炸掉：
+ *  这个函数曾经在改版时被删掉，调用点却留着，于是每次轮询渲染都抛
+ *  ReferenceError，被轮询的 catch 误报成「任务状态连接中断」，一直弹。 */
+function stageLabelOf(id) {
+  const defs = Array.isArray(S.distStages) ? S.distStages : [];
+  const hit = defs.find((d) => d.id === id);
+  return hit ? hit.label : String(id == null ? '' : id);
+}
+
+/** 启动时把阶段定义取回来：刷新页面后没有 preview 响应，历史任务也要显示中文阶段名 */
+async function refreshStageDefs() {
+  try {
+    const r = await api('/api/distribute/stages');
+    if (Array.isArray(r.stages) && r.stages.length) S.distStages = r.stages;
+  } catch (e) {
+    // 老服务端没有这个接口：保持用 id 兜底，不影响任务渲染
   }
 }
 
@@ -4161,12 +5601,18 @@ function renderDistJob(job, prefix = 'dist') {
   const confirmN = hasItems ? countOf('need_confirm') : c.need_confirm || 0;
   const skippedN = hasItems ? countOf('skipped') : 0;
   const pausedN = hasItems ? countOf('paused') : 0;
+  // 刷新终止掉的条目：既不是失败也不是跳过，单独数，免得用户以为这一批出错了
+  const cancelledN = hasItems ? countOf('cancelled') : 0;
   const runningN = countOf('running') + countOf('pending');
   const autoN = hasItems ? autoPendingItems(job).filter(item => !item.syncFromAccountId).length : 0;
   const syncPendingN = items.filter(item => item.syncFromAccountId && item.status === 'need_confirm').length;
   const manualConfirmN = Math.max(0, confirmN - autoN - syncPendingN);
 
-  $('#' + prefix + 'JobSub').textContent = `${job.title || (job.content && job.content.title) || '未命名任务'} · ${DIST_MODES[job.mode] || job.mode || '—'} · 创建于 ${fmtDate(job.createdAt, true)}${job.finishedAt ? ' · 结束于 ' + fmtDate(job.finishedAt, true) : ''}`;
+  // 任务级目标：新任务读 goal，旧任务只能按 mode 折算（与后端 effectiveGoal 同口径）
+  const jobGoal = job.goal ? job.goal : job.mode ? modeToGoal(job.mode) : '';
+  const jobGoalText = jobGoal ? goalStatusOf(jobGoal)[0] : '—';
+
+  $('#' + prefix + 'JobSub').textContent = `${job.title || (job.content && job.content.title) || '未命名任务'} · ${jobGoalText} · 创建于 ${fmtDate(job.createdAt, true)}${job.finishedAt ? ' · 结束于 ' + fmtDate(job.finishedAt, true) : ''}`;
 
   countsBox.innerHTML = [
     `<span class="pill pill-gray">共 ${fmtNum(total)} 个账号</span>`,
@@ -4177,11 +5623,12 @@ function renderDistJob(job, prefix = 'dist') {
     autoN ? `<span class="pill pill-run" title="后台正在核对平台作品列表，命中后自动记为成功，无需手动点击">自动核验中 ${fmtNum(autoN)}</span>` : '',
     skippedN ? `<span class="pill pill-gray">跳过 ${fmtNum(skippedN)}</span>` : '',
     pausedN ? `<span class="pill pill-warn" title="停在分步断点上等人确认：窗口已保留，点「继续」会跑完剩下的步骤">已暂停 ${fmtNum(pausedN)}</span>` : '',
+    cancelledN ? `<span class="pill pill-gray" title="刷新时被终止的账号，没有向平台提交；需要继续时点「重试」重新跑">已终止 ${fmtNum(cancelledN)}</span>` : '',
     runningN ? `<span class="pill pill-run">进行中 ${fmtNum(runningN)}</span>` : '',
   ].join('');
 
   // 进度条：已处理 / 总数 + 当前正在跑的账号
-  const done = success + failed + confirmN + skippedN + pausedN;
+  const done = success + failed + confirmN + skippedN + pausedN + cancelledN;
   const pct = total ? Math.round((done / total) * 100) : 0;
   const runningItems = items.filter((i) => i.status === 'running');
   $('#' + prefix + 'Progress').classList.remove('hidden');
@@ -4189,7 +5636,8 @@ function renderDistJob(job, prefix = 'dist') {
   $('#' + prefix + 'ProgressText').textContent =
     (syncChecking ? '正在核对同步关系，核对首发账号与平台同步目标后开始上传 · ' : '') + `${done}/${total} 已处理（${pct}%）` +
     (runningItems.length ? ` · ${runningItems.length > 1 ? '并行处理中 ' + runningItems.length + ' 个账号：' : '正在执行 '}${runningItems.map(i => i.accountName || i.accountId).join('、')}` : '') +
-    (job.status === 'finished' ? ' · 任务结束' : '');
+    (job.status === 'finished' ? ' · 任务结束' : '') +
+    (job.status === 'cancelled' || job.status === 'canceled' ? ' · 已终止，视频与文案保留在表单里' : '');
 
   if (!items.length) {
     box.innerHTML = `<div class="empty"><b>${syncChecking ? '正在核对同步关系' : '任务已创建，等待执行'}</b>${job.error ? esc(job.error) : syncChecking ? '正在核对首发账号与平台同步目标，完成后开始处理素材。' : '每个账号的执行结果会逐个出现在这里'}</div>`;
@@ -4198,17 +5646,23 @@ function renderDistJob(job, prefix = 'dist') {
 
   box.innerHTML = `<table class="job-table">
     <thead><tr>
-      <th style="width:22%">账号</th><th style="width:12%">平台</th><th style="width:10%">状态</th>
-      <th style="width:10%">平台终态</th><th>说明</th><th style="width:110px">步骤</th>
+      <th style="width:19%">账号</th><th style="width:10%">平台</th><th style="width:9%">状态</th>
+      <th style="width:9%">平台终态</th><th style="width:11%">目标 / 运行</th><th style="width:10%">自校验</th>
+      <th>说明</th><th style="width:96px">步骤</th>
     </tr></thead>
     <tbody>${items
     .map((it, i) => {
       const p = platformOf(it.platform);
       const syncPending = !!it.syncFromAccountId && it.status === 'need_confirm';
-      const st = syncPending ? ['等待平台同步核验', 'pill-warn'] : distStatusOf(it.status);
+      const st = syncPending ? ['等待平台同步核验', 'pill-warn']
+        : it.status === 'need_confirm' && it.readyForPublish === true ? ['已就绪，待发布', 'pill-ok']
+        : it.status === 'need_confirm' && it.readyForPublish === false ? ['需补齐或人工处理', 'pill-warn']
+        : distStatusOf(it.status);
       const steps = it.steps || [];
       const bad = it.status === 'failed';
       const paused = it.status === 'paused';
+      // 刷新时被终止的账号：没向平台提交过，重试是安全的，给它「重新分发」入口
+      const cancelledItem = it.status === 'cancelled';
       const trace = Array.isArray(it.stageTrace) ? it.stageTrace : [];
       const syncCoveredItem = !!it.syncFromAccountId;
       const rowId = prefix + '-steps-' + i;
@@ -4217,6 +5671,26 @@ function renderDistJob(job, prefix = 'dist') {
       const ac = it.autoConfirm || null;
       const autoOn = !syncCoveredItem && it.status === 'need_confirm' && !!ac && ac.status === 'pending';
       const autoDead = !syncCoveredItem && it.status === 'need_confirm' && !!ac && ac.status === 'exhausted';
+      // 新语义：目标 / 运行方式 / 自校验。旧条目没有这些字段，一律按"没有"渲染，不猜。
+      const goalInfo = goalStatusOf(it.goal || jobGoal);
+      const actual = it.actualMode === 'headed' && it.windowPlacement?.kind === 'virtual'
+        ? ['虚拟屏幕', 'pill-run', '本次使用 Virtual Display Driver 上的有头浏览器']
+        : it.actualMode === 'headless' ? ['无头', 'pill-run', '历史任务使用无头浏览器执行']
+        : it.actualMode === 'headed' ? ['前台窗口', 'pill-warn', '本次浏览器窗口位于主屏幕']
+        : null;
+      const val = it.validation || null;
+      const valSum = validationSummaryOf(val);
+      const requiredMissing = (val && Array.isArray(val.requiredMissing)) ? val.requiredMissing : [];
+      const execRaw = String(it.executionStatus || '');
+      // blocked = 卡住等人，不是"已完成"：不再默认给一键确认，先看原因
+      const isBlocked = execRaw === 'blocked';
+      const waitRecheck = execRaw === 'retry_wait';
+      const valFailed = !!(val && val.status === 'fail');
+      const platformUnknown = it.platformStatus === 'submit_unknown';
+      // 兜底的人工收口只留给"确实需要人去看一眼"的两类：自校验没过、或点过发布但结果不明
+      const showManualConfirm = valFailed || platformUnknown;
+      // 其余 old-style 待确认条目（含旧任务）保留原来的「确认已完成」，别一刀切掉
+      const showConfirmComplete = !isBlocked && !showManualConfirm && (bad || paused || it.status === 'need_confirm');
       return `<tr>
         <td><div class="job-acc">
           <b>${esc(it.accountName || it.accountId)}</b>
@@ -4225,18 +5699,34 @@ function renderDistJob(job, prefix = 'dist') {
         <td><span class="plat-badge">${platIcon(p, 14)}${esc(it.platformName || p.name)}</span></td>
         <td><span class="pill ${st[1]}">${esc(st[0])}</span></td>
         <td>${ps ? `<span class="pill ${ps[1]}">${esc(ps[0])}</span>` : '<span class="muted-sm">—</span>'}</td>
+        <td><div class="job-goal-cell">
+          <span class="pill ${goalInfo[1]}" title="本次目标">${esc(goalInfo[0])}</span>
+          ${actual ? `<span class="pill ${actual[1]}" title="${esc(actual[2])}">${esc(actual[0])}</span>` : '<span class="muted-sm">—</span>'}
+        </div></td>
+        <td><button type="button" class="pill job-val-badge ${valSum.cls}" data-validation="${esc(it.accountId)}" title="${esc(valSum.title)}">${esc(valSum.text)}</button></td>
         <td>
+          <div class="job-cell-actions"><button type="button" class="btn btn-sm btn-primary" data-takeover="${esc(it.accountId)}" data-takeover-job="${esc(job.id)}" ${p.engine === 'xccqc-api' ? 'disabled title="接口发布平台，没有可接管的浏览器"' : 'title="停止该账号的自动操作，将原窗口调到前台并保留上传和编辑状态"'}>${it.manualTakeover?.state === 'active' ? '打开接管窗口' : '接管到前台'}</button></div>
+          ${it.status === 'running' && it.currentStep ? `<div class="muted-sm">正在${esc(it.currentStep)}${it.heartbeatAt ? ' · 最近响应 ' + esc(fmtDate(it.heartbeatAt, true)) : ''}</div>` : ''}
           <div class="job-msg ${bad ? 'fail' : ''}">${esc(syncPending ? '等待平台同步核验；源账号：' + (S.accounts.find(account => account.id === it.syncFromAccountId)?.nickname || it.syncFromAccountId) : displayItemMessage(it))}</div>
+          ${valFailed && requiredMissing.length
+            ? `<div class="job-msg fail">未通过：${esc(requiredMissing.map((m) => m.label || m.key || '').filter(Boolean).join('、'))}</div>`
+            : ''}
           ${it.shareUrl ? `<a class="link-cell" href="${esc(it.shareUrl)}" target="_blank" rel="noopener">分享链接已保存 · 打开</a>`
             : it.shareLink ? `<div class="muted-sm">${it.shareLink.status === 'manual' ? '已停止自动获取分享链接，请在平台手动复制并保存' : it.shareLink.status === 'failed' ? '分享链接获取失败：' + esc(it.shareLink.error) : '正在后台自动获取分享链接' + (it.shareLink.error ? '：' + esc(it.shareLink.error) : '')}</div>` : ''}
           ${trace.length
             ? `<div class="stage-trace">${trace.map((t) => `<span class="pill ${t.ok ? 'pill-ok' : 'pill-bad'}" title="${esc(t.detail || '')}">${esc(stageLabelOf(t.id))}${t.ok ? ' ✓' : ' ✕'}</span>`).join('<span class="stage-sep">·</span>')}</div>`
             : ''}
           ${autoOn ? `<div class="muted-sm auto-hint" title="${esc(ac.error || '后台正在核对平台作品列表，命中会自动记为成功')}">自动核验中${ac.attempts ? ' · 第 ' + fmtNum(ac.attempts) + ' 次' : ''}${ac.error ? '：' + esc(ac.error) : ''}</div>` : ''}
-          ${!syncCoveredItem && (bad || paused || it.status === 'need_confirm')
-            ? `<div class="job-cell-actions">${bad || paused
-              ? `<button class="btn btn-sm btn-ghost" data-retry="${esc(it.accountId)}" title="${paused ? '重新派发这条，跑到结束（不会在同一个断点上再停一次）' : '重新派发这条账号'}">${paused ? '继续' : '重试该账号'}</button>`
-              : ''}<button class="btn btn-sm ${bad || paused || autoOn || autoDead ? 'btn-ghost' : 'btn-primary'}" data-confirm="${esc(it.accountId)}" title="${autoOn ? '自动核验会自动完成，通常无需点击；确认确实没发出去要急用时再点' : paused ? '在保留的窗口里已经点过发布了？点这里把状态收口为成功' : '在保留的平台窗口里已经手动传完视频 / 点完发布？点这里把状态收口为成功'}">${autoOn || autoDead ? '手动确认' : '确认已完成'}</button></div>`
+          ${!syncCoveredItem
+            ? `<div class="job-cell-actions">${bad || paused || cancelledItem
+              ? `<button class="btn btn-sm btn-ghost" data-retry="${esc(it.accountId)}" title="${cancelledItem ? '刷新时被终止，还没向平台提交过：重新派发这条账号' : paused ? '重新派发这条，跑到结束（不会在同一个断点上再停一次）' : '重新派发这条账号'}">${cancelledItem ? '重新分发' : paused ? '继续' : '重试该账号'}</button>`
+              : ''}${waitRecheck
+              ? `<button class="btn btn-sm btn-ghost" data-recheck="${esc(it.accountId)}" title="现在去平台回查一次结果（只读，不会重传素材，也不会再点发布）">立即回查</button>`
+              : ''}${showManualConfirm
+              ? `<button class="btn btn-sm btn-ghost" data-confirm="${esc(it.accountId)}" title="仅在你已亲眼确认平台结果后使用：确认后这条记为「成功」，不会再次分发或重传">手动确认</button>`
+              : ''}${showConfirmComplete
+              ? `<button class="btn btn-sm ${bad || paused || autoOn || autoDead ? 'btn-ghost' : 'btn-primary'}" data-confirm="${esc(it.accountId)}" title="${autoOn ? '自动核验会自动完成，通常无需点击；确认确实没发出去要急用时再点' : paused ? '在保留的窗口里已经点过发布了？点这里把状态收口为成功' : '在保留的平台窗口里已经手动传完视频 / 点完发布？点这里把状态收口为成功'}">${autoOn || autoDead ? '手动确认' : '确认已完成'}</button>`
+              : ''}<button class="btn btn-sm ${isBlocked && !showManualConfirm ? 'btn-primary' : 'btn-ghost'}" data-validation="${esc(it.accountId)}" title="${isBlocked ? '这条卡住了：先看校验报告里缺什么、平台现在是什么状态' : '打开这条账号的自校验明细'}">${isBlocked ? '查看原因' : '查看报告'}</button></div>`
             : ''}
         </td>
         <td>${steps.length
@@ -4244,7 +5734,7 @@ function renderDistJob(job, prefix = 'dist') {
             : '<span class="muted-sm">—</span>'}</td>
       </tr>
       ${steps.length
-          ? `<tr class="job-steps-row hidden" id="${rowId}"><td colspan="6">
+          ? `<tr class="job-steps-row hidden" id="${rowId}"><td colspan="8">
               <ul class="step-list">${steps
                 .map(
                   (s) => `<li class="step-row">
@@ -4300,13 +5790,61 @@ function loadDistJob(jobId, resume, focusDetail = false) {
     });
 }
 
+/**
+ * /retry 会把目标条目分流成三类：重跑（count）、只读回查（rechecked）、禁止重试（forbidden）。
+ * count 只数重跑的那部分，所以 count===0 既可能是"全转成回查了"，也可能是"全被禁止了"，
+ * 一律当失败提示就会把已经做完的回查说成没做。
+ */
+function retryResultToast(r) {
+  const res = r || {};
+  const count = Number(res.count) || 0;
+  const rechecked = Array.isArray(res.rechecked) ? res.rechecked : [];
+  const forbidden = Array.isArray(res.forbidden) ? res.forbidden : [];
+  if (count > 0) return { text: `已重新发起 ${count} 个账号`, type: 'ok' };
+  if (rechecked.length && forbidden.length) {
+    return { text: `回查 ${rechecked.length} 个 / 禁止 ${forbidden.length} 个`, type: 'warn' };
+  }
+  if (rechecked.length) {
+    return { text: `${rechecked.length} 个账号已转入只读回查（点过发布但结果未明，不会重发）`, type: 'ok' };
+  }
+  if (forbidden.length) {
+    return { text: '不能自动重试：' + (forbidden[0].reason || ''), type: 'warn' };
+  }
+  return { text: '没有可重试的账号', type: 'warn' };
+}
+
+async function takeoverDistItem(button) {
+  const jobId = button.dataset.takeoverJob, accountId = button.dataset.takeover;
+  if (!jobId || !accountId || button.disabled) return;
+  const previousText = button.textContent;
+  let opened = false;
+  button.disabled = true; button.textContent = '正在打开…';
+  try {
+    const result = await api(`/api/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(accountId)}/takeover`, {
+      method: 'POST', body: '{}', signal: AbortSignal.timeout(120000),
+    });
+    opened = true;
+    toast(result.detail || '接管窗口已打开，请核对页面后继续操作', result.skipped ? 'warn' : 'ok');
+    const updated = await api('/api/jobs/' + encodeURIComponent(jobId));
+    if (S.distJobId === jobId) {
+      S.distJob = updated.job;
+      if (typeof updateDistributionPreviewJob === 'function') updateDistributionPreviewJob(updated.job);
+      renderDistJob(updated.job);
+    }
+  } catch (e) { toast(e.message || '打开接管窗口失败', 'bad'); }
+  finally { button.disabled = false; button.textContent = opened ? '打开接管窗口' : previousText; }
+}
+
 async function retryDistItem(accountId) {
   if (!S.distJobId) return;
   if (accountId && (S.distJob?.items || []).some(item => item.accountId === accountId && item.syncFromAccountId)) return toast('该账号由源平台同步，请先核对同步结果，避免重复发布。', 'warn');
   try {
-    await api('/api/jobs/' + S.distJobId + '/retry', { method: 'POST', body: JSON.stringify(accountId ? { accountId } : {}) });
-    toast(accountId ? '已提交该账号的重试' : '已提交重试', 'ok');
-    startDistPoll(S.distJobId);
+    const r = await api('/api/jobs/' + S.distJobId + '/retry', { method: 'POST', body: JSON.stringify(accountId ? { accountId } : {}) });
+    const t = retryResultToast(r);
+    toast(t.text, t.type);
+    // 点过发布但结果不明的条目会走只读回查：任务里的条目状态已经被回查结果改写过，必须重新拉一次
+    loadDistJob(S.distJobId, true);
+    loadDistHistory();
   } catch (e) {
     toast('重试失败：' + e.message, 'err');
   }
@@ -4322,17 +5860,149 @@ async function confirmDistItem(accountId) {
   const job = S.distJob || {};
   const item = (job.items || []).find((i) => i.accountId === accountId) || {};
   const name = item.accountName || accountId;
-  if (!confirm(`确认「${name}」已经在平台窗口里处理完（视频已上传 / 已点发布）？\n\n确认后这条记为「成功」，不会再次分发或重传视频。`)) return;
+  // 点过发布但结果不明：本地"这次执行成功"证明不了作品真的公开可见，
+  // 前端不能替人下结论 —— 文案先让人去平台后台看一眼，再显式带上 ack 交给后端。
+  const platformUnknown = item.platformStatus === 'submit_unknown';
+  const ask = platformUnknown
+    ? `「${name}」上一次发布的结果没有确认。请先去平台后台确认这条内容是否真的发出去了。\n\n确认已经发出去了才点确定——这会把条目记为成功，但平台状态仍会显示「结果未明」。`
+    : `确认「${name}」已经在平台窗口里处理完（视频已上传 / 已点发布）？\n\n确认后这条记为「成功」，不会再次分发或重传视频。`;
+  if (!confirm(ask)) return;
   try {
     await api('/api/jobs/' + S.distJobId + '/items/' + encodeURIComponent(accountId) + '/confirm', {
       method: 'POST',
-      body: JSON.stringify({}),
+      /* 只在本地确认是"结果未明"时才带这个表态。无条件带 true 会让后端的拦截形同虚设：
+       * 前端 S.distJob 一旦过期（本地不是 unknown、后端已经是），就会绕过 409 直接收口，
+       * 而且连那段风险文案都不会弹。宁可让后端拒一次、把话说明白。 */
+      body: JSON.stringify({ acknowledgeUnknown: platformUnknown }),
     });
     toast(`已把「${name}」收口为成功`, 'ok');
     await loadDistJob(S.distJobId, false);
     loadDistHistory();
   } catch (e) {
-    toast('确认失败：' + e.message, 'err');
+    // 平台状态未明时后端会 409 拒绝：那句 error 是写给人看的完整说明，原样弹，别再包一层"确认失败"
+    const raw = (e.payload && e.payload.error) || e.message;
+    if (e.status === 409) toast(raw, 'warn');
+    else toast('确认失败：' + raw, 'err');
+  }
+}
+
+/* ---- 条目自校验报告 ---- */
+
+/** 报告头部：账号 · 平台 · 目标 · 结论。结论要等接口回来才知道，先占位。 */
+function validationHeadHtml(item, accountId) {
+  const p = platformOf(item.platform);
+  const job = S.distJob || {};
+  const goal = item.goal || job.goal || (job.mode ? modeToGoal(job.mode) : '');
+  const g = goalStatusOf(goal);
+  return `<div class="val-head">
+    <b class="val-acc">${esc(item.accountName || accountId)}</b>
+    <span class="plat-badge">${platIcon(p, 14)}${esc(item.platformName || p.name)}</span>
+    <span class="pill ${g[1]}" title="本次目标">${esc(g[0])}</span>
+    <span class="pill pill-gray" id="valVerdict">读取中…</span>
+  </div>`;
+}
+
+/** 单条检查项：状态 / 名称 / 来源 / 期望 / 实际 / 细节 / 证据（长文本折叠）/ 时间 */
+function validationCheckHtml(c) {
+  const vs = validationStatusOf(c.status);
+  const evidence = String(c.evidence || '').trim();
+  const detail = String(c.detail || '').trim();
+  const expected = c.expected == null ? '' : String(c.expected);
+  const actual = c.actual == null ? '' : String(c.actual);
+  return `<div class="val-row">
+    <div class="val-row-head">
+      <span class="pill ${vs[1]}">${esc(vs[0])}</span>
+      <b class="val-check-label">${esc(c.label || c.key || '')}${c.required ? '<i class="val-req">必需</i>' : ''}</b>
+      <span class="val-source">${esc(c.source || '')}</span>
+      <span class="val-time">${esc(c.at ? fmtDate(c.at, true) : '')}</span>
+    </div>
+    <div class="val-kv"><span>期望 <b>${esc(expected || '—')}</b></span><span>实际 <b>${esc(actual || '—')}</b></span></div>
+    ${detail ? `<div class="val-detail">${esc(detail)}</div>` : ''}
+    ${evidence ? `<details class="val-evidence"><summary>证据</summary><pre>${esc(evidence)}</pre></details>` : ''}
+  </div>`;
+}
+
+function validationReportHtml(r) {
+  const report = (r && r.report) || {};
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  if (!checks.length) {
+    return `<div class="empty"><b>该条目还没有校验记录</b>等这一条跑到自校验，或者点下方「重新自检」回查平台（只读，不会重传或再点发布）</div>`;
+  }
+  const n = report.counts || {};
+  const parts = [`共 ${fmtNum(n.total != null ? n.total : checks.length)} 项`];
+  if (n.pass) parts.push(`通过 ${fmtNum(n.pass)}`);
+  if (n.fail) parts.push(`未通过 ${fmtNum(n.fail)}`);
+  if (n.pending) parts.push(`待校验 ${fmtNum(n.pending)}`);
+  if (n.unverified) parts.push(`未验证 ${fmtNum(n.unverified)}`);
+  if (n.skip) parts.push(`跳过 ${fmtNum(n.skip)}`);
+  return `<div class="val-summary">${esc(parts.join(' · '))}${report.finishedAt ? ` · 完成于 ${esc(fmtDate(report.finishedAt, true))}` : ''}</div>
+    ${report.note ? `<p class="val-note">${esc(report.note)}</p>` : ''}
+    <div class="val-rows">${checks.map(validationCheckHtml).join('')}</div>`;
+}
+
+/** 打开报告（只读接口：不上传、不提交） */
+async function openValidationReport(accountId) {
+  const jobId = S.distJobId;
+  if (!jobId || !accountId) return;
+  const seq = ++S.validationSeq;
+  const current = () => seq === S.validationSeq;
+  S.validationAccountId = accountId;
+  const item = ((S.distJob && S.distJob.items) || []).find((i) => i.accountId === accountId) || {};
+  const head = validationHeadHtml(item, accountId);
+  const body = $('#validationBody');
+  const recheckBtn = $('#btnValidationRecheck');
+  if (recheckBtn) {
+    recheckBtn.disabled = true;
+    recheckBtn.dataset.validationAccount = accountId;
+    recheckBtn.textContent = '重新自检';
+  }
+  body.innerHTML = head + '<div class="empty">正在读取校验记录…</div>';
+  $('#validationMask').classList.remove('hidden');
+  try {
+    const r = await api(`/api/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(accountId)}/validation`);
+    if (!current()) return;
+    body.innerHTML = head + validationReportHtml(r);
+    const verdict = $('#valVerdict');
+    if (verdict) {
+      const vs = validationStatusOf((r.validation && r.validation.status) || (r.report && r.report.status));
+      verdict.className = 'pill ' + vs[1];
+      verdict.textContent = vs[0];
+    }
+    if (recheckBtn) recheckBtn.disabled = false;
+  } catch (e) {
+    if (!current()) return;
+    body.innerHTML = head + `<div class="empty"><b>读取校验记录失败</b>${esc(e.message)}</div>`;
+  }
+}
+
+function closeValidation() {
+  // 关闭即作废进行中的请求，迟到的响应不再往隐藏的弹层里写
+  S.validationSeq++;
+  S.validationAccountId = null;
+  $('#validationMask').classList.add('hidden');
+}
+
+/**
+ * 立即回查 / 重新自检：调 recheck 让服务端只读回查平台事实。
+ * 409 的三种拒绝（禁查 / 正在查 / 环境被占）都带 error 文案，原样提示，别自己编一句"失败"。
+ */
+async function recheckDistItem(accountId, btn) {
+  const jobId = S.distJobId;
+  if (!jobId || !accountId) return;
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '正在回查平台…'; }
+  const tally = { confirmed: ['ok', '已确认'], pending: ['warn', '仍未确认'], blocked: ['err', '未能回查'], done: ['ok', '无需复核'] };
+  try {
+    const r = await api(`/api/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(accountId)}/recheck`, { method: 'POST', body: '{}' });
+    const tone = (tally[r.action] || ['warn'])[0];
+    toast(r.message || (tally[r.action] || [''])[1] || '已回查平台', tone, 6500);
+    await loadDistJob(jobId, true);
+    // 弹层还开着就顺手把报告刷成最新的
+    if (!$('#validationMask').classList.contains('hidden') && S.validationAccountId === accountId) openValidationReport(accountId);
+  } catch (e) {
+    toast(e.message || '回查失败', 'err', 7000);
+  } finally {
+    if (btn && document.body.contains(btn)) { btn.disabled = false; btn.textContent = oldText; }
   }
 }
 
@@ -4362,7 +6032,7 @@ async function loadDistHistory() {
           <span class="pill ${js[1]}">${esc(js[0])}</span>
           <span class="job-row-title" title="${esc(title + video)}">${esc(title)}${esc(video)}</span>
           <span class="job-row-counts">${fmtNum(total)} 个账号 · 成功 ${fmtNum(c.success)}${c.failed ? ` · <i>失败 ${fmtNum(c.failed)}</i>` : ''}${manualN ? ` · 待确认 ${fmtNum(manualN)}` : ''}${autoN ? ` · 核验中 ${fmtNum(autoN)}` : ''}</span>
-          <span class="job-row-meta">${esc(DIST_MODES[j.mode] || j.mode || '—')} · ${fmtDate(j.createdAt, true)}</span>
+          <span class="job-row-meta">${esc(j.goal ? goalStatusOf(j.goal)[0] : (DIST_MODES[j.mode] || j.mode || '—'))} · ${fmtDate(j.createdAt, true)}</span>
           <button type="button" class="job-row-del" data-job-del="${esc(j.id)}" title="删除这条任务记录（不影响账号与已发布作品）" aria-label="删除任务：${esc(title)}">✕</button>
         </div>`;
       })
@@ -4489,7 +6159,7 @@ async function purgeVoidJobs(btn) {
   }
 }
 
-async function loadDistributeView() {
+async function loadDistributeView(opts = {}) {
   // 专有平台开关必须和账号列表一起回来：否则列表会先按旧状态渲染一遍再收敛，
   // 用户会看到星车场"忽隐忽现"。两个请求互不依赖，并发即可。
   await Promise.all([
@@ -4499,14 +6169,10 @@ async function loadDistributeView() {
       .catch(() => {}),
   ]);
   renderDistAccounts();
-  applyDistType(S.distType);
+  /* 刷新走的是同一个入口，但它的意思是"把任务停下来"而不是"换内容类型"：
+   * opts.keepPreview 透传下去，别把用户点开的分发预览顺手作废掉。 */
+  applyDistType(S.distType, { keepPreview: !!opts.keepPreview });
   renderCoverPanel(); // 两个封面槽 + 平台分发清单的初始态
-  // 首次进入恢复未发布的草稿（只恢复一次，避免覆盖用户正在改的内容；
-  // 从收件箱同步过来的内容优先，绝不能被旧草稿盖掉）
-  if (!S.distDraftRestored && !S.distBasket.length) {
-    S.distDraftRestored = true;
-    restoreDraft();
-  }
   loadSchedulerBadge();
   if (S.distJobId) loadDistJob(S.distJobId, true);
 }
@@ -4516,6 +6182,382 @@ let distImagePreviewUrls = [];
 let distArticleEditor = null;
 let distArticleImportBusy = false;
 let distArticleModeDraft = null;
+let distArticleCovers = {};
+let distArticleCoverPending = null;
+let distArticleCoverSeq = 0;
+// 正文配图快照：{index, file, name, width, height, mimeType, sizeMB}，供封面面板和选题图弹窗共用
+let distArticleImageFiles = [];
+let distArticleImageRows = [];
+// 每张配图的探测结果按 File 缓存，避免每次重画面板都重新解码一遍
+const distArticleImageMeta = new WeakMap();
+// 选题图弹窗里的缩略图 objectURL，关窗必须全部撤销
+let distArticlePickerUrls = [];
+
+function articleCoverChanged() {
+  renderArticleCoverPanel();
+  syncDistGuard();
+  scheduleAutoPreview();
+}
+
+function renderArticleCoverPanel() {
+  const panel = $('#distArticleCoverPanel');
+  if (!panel) return;
+  panel.classList.toggle('hidden', S.distType !== 'article');
+  if (S.distType !== 'article' || !window.ArticleCover) return;
+  syncArticleImageRows();
+  ArticleCover.render(panel, {
+    platforms: mediaPlatformRows(), covers: distArticleCovers,
+    articleImages: distArticleImageRows,
+    onChoose: chooseArticleCover,
+    onCrop: cropArticleCover,
+    onClear: (platform, slot) => {
+      ++distArticleCoverSeq;
+      if (distArticleCovers[platform]) delete distArticleCovers[platform][slot];
+      articleCoverChanged();
+    },
+    onPickArticle: openArticleImagePicker,
+  });
+}
+
+function chooseArticleCover(platform, slot, crop = false) {
+  const input = $('#distArticleCoverFile');
+  if (!input || !['main', 'portrait'].includes(slot)) return;
+  distArticleCoverPending = { platform, slot, crop, seq: ++distArticleCoverSeq };
+  input.value = '';
+  input.onchange = async () => {
+    const pending = distArticleCoverPending, file = input.files[0];
+    distArticleCoverPending = null;
+    if (!file || !pending) return;
+    try {
+      const prepared = await shrinkOversizeImage(file);
+      if (pending.seq !== distArticleCoverSeq) return;
+      if (prepared.reason) throw new Error(prepared.reason);
+      const meta = await probeImageFile(prepared.file);
+      if (!meta?.width || !meta?.height) throw new Error('无法读取封面图片，请选择 JPG、PNG 或 WebP 图片');
+      if (pending.seq !== distArticleCoverSeq) return;
+      (distArticleCovers[pending.platform] ||= {})[pending.slot] = { file: prepared.file, meta };
+      articleCoverChanged();
+      if (pending.crop) await cropArticleCover(pending.platform, pending.slot);
+    } catch (error) { toast('封面未更新：' + error.message, 'err'); }
+  };
+  openFilePicker(input, { label: '文章封面图片' });
+}
+
+async function cropArticleCover(platform, slot) {
+  const rule = window.ArticleCover?.getRule(platform)?.slots?.find(row => row.id === slot);
+  const source = distArticleCovers[platform]?.[slot]?.file || $('#distImages').files[0];
+  if (!source) return chooseArticleCover(platform, slot, true);
+  if (!window.CoverStudio) return toast('裁剪器未加载，请刷新页面', 'err');
+  // Unknown platform rules still permit a manual crop, with no platform ratio
+  // claimed. Start at the source ratio when a matching preset is available.
+  const sourceMeta = distArticleCovers[platform]?.[slot]?.meta || await probeImageFile(source);
+  const sourceRatio = CoverStudio.RATIOS.find(row => sourceMeta?.width > 0 && Math.abs(sourceMeta.width / sourceMeta.height - row.w / row.h) < 0.02)?.id;
+  const ratio = rule?.ratio || sourceRatio || '1:1';
+  const seq = ++distArticleCoverSeq;
+  const file = await CoverStudio.open({ file: source, ratio, title: rule?.ratio
+    ? `${platformOf(platform).name} · ${rule.label || '文章封面'}（${rule.ratio}）`
+    : `${platformOf(platform).name} · 手动裁剪（请按发布页选择比例）` });
+  if (!file || seq !== distArticleCoverSeq) return;
+  const meta = await probeImageFile(file);
+  if (seq !== distArticleCoverSeq || !meta?.width) return;
+  // 保留来源标注：裁剪出来的仍是"从正文第 N 张来的"封面，卡片上要如实显示。
+  // 槽位本来是空的、直接拿正文配图裁的情况也要标上，否则可追溯性会断在这里。
+  let keptSource = distArticleCovers[platform]?.[slot]?.source;
+  if (!keptSource && source) {
+    const bodyIndex = articleImageFiles().indexOf(source);
+    // key 一起带上：覆盖判定按文件身份，缺了 key 会让"同一张图"永远判不成同一个
+    if (bodyIndex >= 0) keptSource = { kind: 'article', index: bodyIndex, name: source.name, key: articleImageKey(source) };
+  }
+  // cropped：这张已经单独裁过。全局重新套用同一张正文图时必须算「会被覆盖」，
+  // 否则用户的裁剪结果会被静默换回原图（同一张图不裁的话重套得到的是同一个结果，才不用确认）。
+  (distArticleCovers[platform] ||= {})[slot] = { file, meta, cropped: true, ...(keptSource ? { source: keptSource } : {}) };
+  articleCoverChanged();
+  toast('已保存该平台的封面裁剪', 'ok');
+}
+
+/* ---- 从正文配图选题图 ---- */
+
+/** 带缓存的配图探测：同一批 File 反复画面板时不再重新解码 */
+async function probeArticleImage(file) {
+  const cached = distArticleImageMeta.get(file);
+  if (cached) return cached;
+  const meta = await probeImageFile(file);
+  if (meta) distArticleImageMeta.set(file, meta);
+  return meta;
+}
+
+function articleImageFiles() { return Array.from($('#distImages')?.files || []); }
+
+function sameArticleImageFiles(a, b) {
+  return a.length === b.length && a.every((file, index) => file === b[index]);
+}
+
+/** 把 #distImages 的 File 列表探成 rankSlots 能吃的行；顺序与正文 imageIndex 一致 */
+async function articleImageRows(files) {
+  const list = files || articleImageFiles();
+  return Promise.all(list.map(async (file, index) => {
+    const meta = await probeArticleImage(file);
+    return {
+      index, file, name: file.name,
+      width: Number(meta?.width) || 0, height: Number(meta?.height) || 0,
+      // 精确字节一起带上：判定体积上限时不能用四舍五入后的 MB，否则会和 assess 说反
+      sizeBytes: file.size,
+      mimeType: String(file.type || '').toLowerCase(), sizeMB: fileSizeMB(file),
+    };
+  }));
+}
+
+/** 面板用的配图快照：先放占位行让张数立刻正确，探测完再换成带尺寸的行 */
+function syncArticleImageRows() {
+  const files = articleImageFiles();
+  if (sameArticleImageFiles(files, distArticleImageFiles)) return;
+  distArticleImageFiles = files;
+  distArticleImageRows = files.map((file, index) => ({
+    index, file, name: file.name, width: 0, height: 0, sizeBytes: file.size,
+    mimeType: String(file.type || '').toLowerCase(), sizeMB: fileSizeMB(file),
+  }));
+  if (!files.length) return;
+  articleImageRows(files).then((rows) => {
+    if (!sameArticleImageFiles(files, distArticleImageFiles)) return; // 期间换了配图，这次结果作废
+    distArticleImageRows = rows;
+    renderArticleCoverPanel();
+  });
+}
+
+/** 所有已选平台的槽位摊平（带平台信息），交给 rankSlots 一次算完 */
+function articleCoverSlots() {
+  const slots = [];
+  for (const row of mediaPlatformRows()) {
+    const rule = window.ArticleCover.getRule(row.id);
+    // verified 要一起带上：推荐只能建立在已核实且真有约束的槽位上（未知规则平台没有约束）
+    for (const slot of rule.slots) {
+      slots.push({ ...slot, platform: row.id, platformName: row.name, verified: rule.verified });
+    }
+  }
+  return slots;
+}
+
+/**
+ * 套用时真正生效的压缩上限（字节）：所有目标槽位 maxMB 的最小值，再和浏览器压缩上限取小。
+ * 压缩只按一个上限跑、不看槽位，弹窗的判定和实际产物必须是同一个数，否则 18MB 图会被
+ * 说成"推荐"、却在点选时被静默重编码。maxExclusive 的槽位要求严格小于，再减 1 字节，
+ * 不然产物恰好等于上限仍会被 assess 判成 oversize。
+ */
+function articleCoverShrinkCap(slots) {
+  let capBytes = COVER_MAX_BYTES;
+  for (const slot of Array.isArray(slots) ? slots : []) {
+    const maxMB = Number(slot && slot.maxMB);
+    if (!(maxMB > 0)) continue;
+    capBytes = Math.min(capBytes, Math.round(maxMB * 1024 * 1024) - (slot.maxExclusive ? 1 : 0));
+  }
+  return capBytes;
+}
+
+/** 正文配图的文件身份：删掉前面的图后下标会整体平移，只有身份不变，覆盖判定只能用它 */
+function articleImageKey(file) {
+  return file ? [file.name || '', file.size || 0, file.lastModified || 0].join('|') : '';
+}
+
+/** 快捷裁剪的目标槽位：优先第一个真的带比例的平台（知乎这类自由比例平台没有可裁的目标） */
+function articleCoverCropTarget(slots) {
+  const list = slots || articleCoverSlots();
+  return list.find((slot) => slot.ratio) || list[0] || null;
+}
+
+function revokeArticlePickerUrls() {
+  distArticlePickerUrls.forEach((url) => { try { URL.revokeObjectURL(url); } catch (e) {} });
+  distArticlePickerUrls = [];
+}
+
+function articleImageHint(entry) {
+  const direct = entry.readyCount - (entry.unverifiedCount || 0);
+  const parts = [];
+  if (direct) parts.push(direct + ' 个槽位可直接用');
+  // 未知规则平台没有可核实的比例：照实说"待确认"，不并进"可直接用"
+  if (entry.unverifiedCount) parts.push(entry.unverifiedCount + ' 个平台比例待确认');
+  if (entry.shrinkCount) parts.push(entry.shrinkCount + ' 个选后尝试自动压缩体积');
+  if (entry.cropCount) parts.push(entry.cropCount + ' 个需轻裁');
+  if (entry.heavyCropCount) parts.push(entry.heavyCropCount + ' 个裁剪幅度偏大');
+  if (entry.failedCount) parts.push(entry.failedCount + ' 个尺寸或格式不符');
+  return parts.join(' · ') || '没有可用槽位';
+}
+
+/** 悬停提示：逐槽说明这张图对每个平台是什么结论，避免网格里只给一个笼统标签 */
+function articleImageSlotTitle(entry) {
+  const text = { ready: '可直接用', unverified: '比例待平台确认', crop: '需裁剪', undersize: '尺寸偏小',
+    oversize: '文件过大', unsupported: '格式不符', unreadable: '尺寸读不到', shrink: '体积超限，选后自动压缩' };
+  return entry.slots.map((row) => {
+    const detail = row.state === 'crop' && row.crop ? '需裁剪' + row.crop.axis + '约' + row.crop.percent + '%' : (text[row.state] || row.state);
+    return (row.platform ? row.platform + ' ' : '') + (row.label || row.id) + '：' + detail;
+  }).join('\n');
+}
+
+function closeArticleImagePicker() {
+  const dialog = $('#distArticleImagePicker'), grid = $('#distArticleImagePickerGrid');
+  if (dialog?.open) dialog.close();
+  // 只撤销 URL 不够：DOM 里的 <img src="blob:…"> 仍然持有已解码的图（最多 20 张），要连内容一起清掉
+  if (grid) grid.innerHTML = '';
+  revokeArticlePickerUrls();
+}
+
+async function openArticleImagePicker() {
+  const dialog = $('#distArticleImagePicker'), grid = $('#distArticleImagePickerGrid');
+  if (!dialog || !grid || !window.ArticleCover) return toast('选题图功能未加载，请刷新页面', 'err');
+  const slots = articleCoverSlots();
+  if (!slots.length) return toast('先勾选至少一个目标账号，再选题图', 'warn');
+  const rows = await articleImageRows();
+  if (!rows.length) return toast('正文还没有配图，先在下方添加配图或导入 Word', 'warn');
+  // willShrink：套用前会跑 shrinkOversizeImage，判定必须知道这件事，
+  // 否则 >10MB 的图弹窗说"文件过大不可用"、套用后卡片说"已准备"，两边说反话。
+  // shrinkCapMB：压缩产物的真实上限（与套用时传给 shrinkOversizeImage 的 capBytes 同源），
+  // 18MB 的图对 20MB 的头条槽位不超限，但产物上限是 10MB，它照样会被重编码，标签必须说这件事。
+  const shrinkCapBytes = articleCoverShrinkCap(slots);
+  const ranking = ArticleCover.rankSlots(slots, rows,
+    { willShrink: true, shrinkCapMB: shrinkCapBytes / (1024 * 1024) });
+  const byIndex = new Map(ranking.images.map((entry) => [entry.index, entry]));
+  // 快捷裁剪只对一个目标槽位生效（见 articleCoverCropTarget），其它槽位按原图套用后各自显示裁剪提示
+  const primary = articleCoverCropTarget(slots);
+  // 按钮上必须写明按哪个平台的比例裁：primary 往往不是用户正在看的那个平台，只写比例等于让用户猜
+  const primaryName = primary && (primary.platformName || platformOf(primary.platform).name || primary.platform);
+  const cropLabel = primary && primary.ratio ? '选它并按 ' + primaryName + ' ' + primary.ratio + ' 裁剪' : '选它并裁剪';
+  // 文案必须和真实行为一致：无比例平台点了确实会打开手动裁剪器（不是"按原图套用"）
+  const cropTitle = primary && primary.ratio
+    ? '只对 ' + primaryName + ' 按 ' + primary.ratio + ' 裁剪，其余平台需在各自卡片上单独裁剪'
+    : '目标槽位没有固定比例，选后会打开手动裁剪器；取消则保留原图套用';
+  revokeArticlePickerUrls();
+  grid.innerHTML = rows.map((row) => {
+    const entry = byIndex.get(row.index);
+    if (!entry) return '';
+    const url = URL.createObjectURL(row.file);
+    distArticlePickerUrls.push(url);
+    const position = row.index + 1;
+    const label = ArticleCover.imageLabel(entry);
+    return '<figure class="article-image-pick' + (entry.best ? ' best' : '') + (row.width ? '' : ' unreadable') + '"' +
+      ' data-article-image-index="' + row.index + '" title="' + esc(articleImageSlotTitle(entry)) + '">' +
+      '<img src="' + esc(url) + '" alt="正文第 ' + position + ' 张配图：' + esc(row.name) + '">' +
+      '<figcaption class="article-image-pick-meta"><span class="article-image-pick-no">第 ' + position + ' 张</span>' +
+      '<span class="article-image-pick-size">' + (row.width ? row.width + '×' + row.height : '尺寸读不到') + '</span>' +
+      '<span class="article-image-pick-tag' + (entry.best ? ' best' : '') + '" data-article-image-tag>' + esc(label) + '</span></figcaption>' +
+      '<p class="muted-sm article-image-pick-hint">' + esc(articleImageHint(entry)) + '</p>' +
+      '<div class="article-image-pick-actions">' +
+      '<button type="button" class="btn btn-sm btn-soft" data-pick-article-image="' + row.index + '">选它</button>' +
+      '<button type="button" class="btn btn-sm btn-ghost" title="' + esc(cropTitle) + '" data-pick-article-image-crop="' + row.index + '">' +
+      esc(cropLabel) + '</button></div></figure>';
+  }).join('');
+  const hint = $('#distArticleImagePickerHint');
+  if (hint) hint.textContent = '共 ' + rows.length + ' 张正文配图。选一张会套用到 ' + new Set(slots.map((slot) => slot.platform)).size +
+    ' 个平台的 ' + slots.length + ' 个封面槽位；每个槽位仍按各自平台的规则单独校验，不合适时发布前会被拦住。' +
+    // 没有推荐时必须说明原因，别让用户以为第一张就是"推荐"。
+    // 「一张都不合格」和「多张并列」是两个不同原因，不能都用同一句话打发
+    (!ranking.best ? (ranking.constrainedSlotCount
+      ? (ranking.topScore > 0
+        ? '多张配图在已核实的槽位上得分相同，无法给出推荐，请按原图自行判断。'
+        : '当前没有一张配图满足已核实的硬性要求，请按原图自行判断。')
+      : '各平台比例待确认，无法给出推荐，请按原图自行判断。') : '');
+  if (!dialog.open) dialog.showModal();
+  // 默认聚焦推荐图，没有推荐时聚焦"最接近"的那张：只高亮，不替用户写槽位
+  const focusTarget = (ranking.best || ranking.nearest) && grid.querySelector(
+    '[data-article-image-index="' + (ranking.best || ranking.nearest).index + '"] [data-pick-article-image]');
+  if (focusTarget) focusTarget.focus();
+}
+
+/**
+ * 全局套用会盖掉哪些"已经准备好的槽位"：distArticleCovers 里已有 file、
+ * 且不是「同一张正文图且没再单独裁过」的槽位——那种情况重跑一次得到的是同一个结果，不算覆盖。
+ * "同一张图"按文件身份（name+size+lastModified）判，不按正文下标：删掉正文前面的图后
+ * 下标会整体平移，[A,B] 删掉 A 后 B 变成第 0 张，按下标判会把「换成另一张图」当成同一个结果。
+ * 裁过的必须算：裁剪后的槽位仍带着同一张图的 source，但 file 已经是裁剪产物，重套会把它换回原图。
+ */
+function articleCoverOverwriteList(image) {
+  const list = [], key = articleImageKey(image && image.file);
+  for (const row of mediaPlatformRows()) {
+    const selected = distArticleCovers[row.id] || {};
+    for (const rule of window.ArticleCover.getRule(row.id).slots) {
+      const cover = selected[rule.id];
+      if (!cover || !cover.file) continue;
+      const from = cover.source;
+      if (from && from.kind === 'article' && from.key === key && !cover.cropped) continue;
+      list.push({ platform: row.id, platformName: row.name || platformOf(row.id).name,
+        slot: rule.id, label: rule.label || rule.id });
+    }
+  }
+  return list;
+}
+
+/** 把某张正文配图套用到所有已选平台的每个封面槽位（槽位各自 assess，不做任何"自动修正"） */
+async function applyArticleImageToCovers(image, { crop = false, platform = '', slot = 'main' } = {}) {
+  if (!mediaPlatformRows().length) return toast('先勾选至少一个目标账号，再选题图', 'warn');
+  // 覆盖已裁好的封面必须先确认：全局套用会盖掉各平台独立裁剪的结果，且不可恢复。
+  // 没有可覆盖的槽位时不弹确认，别把常规操作变成两步。
+  const overwritten = articleCoverOverwriteList(image);
+  if (overwritten.length) {
+    const detail = overwritten.map((row) => '· ' + row.platformName + ' · ' + row.label + '（' + row.slot + '）').join('\n');
+    const go = confirm(`这次套用会覆盖 ${overwritten.length} 个已经准备好的封面槽位：\n\n${detail}\n\n` +
+      '覆盖后原来的裁剪结果无法恢复。继续套用？');
+    if (!go) return toast('已取消套用，原有封面保持不变', 'warn');
+  }
+  const seq = ++distArticleCoverSeq;
+  try {
+    // 压缩上限必须和弹窗判定用的是同一个数：按当前目标槽位的 maxMB 取小，再受 10MB 全局上限约束
+    const prepared = await shrinkOversizeImage(image.file, articleCoverShrinkCap(articleCoverSlots()));
+    if (prepared.reason) throw new Error(prepared.reason);
+    const meta = await probeImageFile(prepared.file);
+    if (!meta?.width || !meta?.height) throw new Error('无法读取这张配图，请换一张 JPG、PNG 或 WebP 图片');
+    if (seq !== distArticleCoverSeq) return; // 期间用户换了封面或清空了素材，这次写入作废
+    // 压缩/探测要几秒，期间账号勾选可能变了：这里重新取一次平台，别往已取消的平台里写封面
+    const rows = mediaPlatformRows();
+    if (!rows.length) return;
+    // key 是覆盖判定用的文件身份；index 只用来显示「来自正文第 N 张」
+    const source = { kind: 'article', index: image.index, name: image.name, key: articleImageKey(image.file) };
+    let count = 0;
+    for (const row of rows) {
+      for (const rule of window.ArticleCover.getRule(row.id).slots) {
+        (distArticleCovers[row.id] ||= {})[rule.id] = { file: prepared.file, meta, source };
+        count += 1;
+      }
+    }
+    articleCoverChanged();
+    // 重编码过的图不再是原文件：prepared.note 没有内容（JPEG 分支）时也必须说出来，不能静默降质
+    const recodeNote = prepared.shrunk && !prepared.note
+      ? '；已重编码为 ' + (/^image\/png$/i.test(prepared.file.type || '') ? 'PNG' : 'JPEG') +
+        '（原 ' + (prepared.fromBytes / 1048576).toFixed(1) + 'MB）'
+      : '';
+    toast(`已把正文第 ${image.index + 1} 张套用到 ${count} 个封面槽位` +
+      (overwritten.length ? `，覆盖了 ${overwritten.length} 个已准备槽位` : '') +
+      (crop ? '，接着裁剪当前平台的封面' : '，其余槽位可在卡片上单独裁剪') +
+      (prepared.note ? '；' + prepared.note : recodeNote), 'ok');
+    if (crop && platform) await cropArticleCover(platform, slot);
+  } catch (error) { toast('封面未更新：' + error.message, 'err'); }
+}
+
+function setupArticleImagePicker() {
+  const dialog = $('#distArticleImagePicker'), grid = $('#distArticleImagePickerGrid');
+  if (!dialog || !grid) return;
+  $('#distArticleImagePickerClose')?.addEventListener('click', closeArticleImagePicker);
+  // ESC / 点击遮罩关闭时同样要撤销缩略图 URL，否则会一直占着内存
+  dialog.addEventListener('close', revokeArticlePickerUrls);
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeArticleImagePicker();
+  });
+  grid.addEventListener('click', async (event) => {
+    const plain = event.target.closest('[data-pick-article-image]');
+    const withCrop = event.target.closest('[data-pick-article-image-crop]');
+    const button = plain || withCrop;
+    if (!button) return;
+    const index = Number(button.dataset.pickArticleImage || button.dataset.pickArticleImageCrop);
+    const primary = articleCoverCropTarget();
+    const rows = await articleImageRows();
+    const image = rows[index];
+    if (!image) return;
+    // 先关窗（撤销缩略图 URL），再写槽位；写入的是 File 本身，不依赖 objectURL
+    closeArticleImagePicker();
+    await applyArticleImageToCovers(image, {
+      crop: !!withCrop, platform: primary?.platform || '', slot: primary?.id || 'main',
+    });
+  });
+}
 function ensureDistArticleEditor() {
   if (!distArticleEditor && window.ArticleImport) distArticleEditor = ArticleImport.createEditor({
     textarea: $('#distDesc'), preview: $('#distArticlePreview'), toolbar: $('#distArticleFormatTools'),
@@ -4554,7 +6596,7 @@ async function insertArticleImport(result, selection) {
     ensureDistArticleEditor().insert(result, selection);
   }
   articleImportNotice(`已识别 ${result.text.length} 字、${result.images.length} 张图片。${(result.messages || []).join(' ')}`);
-  saveDraft(); syncDistGuard(); scheduleAutoPreview();
+  syncDistGuard(); scheduleAutoPreview();
 }
 async function importArticleWord(file) {
   if (!file || distArticleImportBusy) return;
@@ -4601,6 +6643,7 @@ function applyDistType(type, opts = {}) {
   if (vb) vb.classList.toggle('hidden', isImg || isArt);
   if (ib) ib.classList.toggle('hidden', !isImg && !isArt);
   if (cb) cb.classList.toggle('hidden', isImg || isArt);
+  renderArticleCoverPanel();
   $('#distArticleTools')?.classList.toggle('hidden', !isImg && !isArt);
   $('#distArticlePreviewWrap')?.classList.toggle('hidden', !isArt);
   $('#distDesc')?.classList.toggle('hidden', isArt);
@@ -4653,9 +6696,14 @@ function applyDistType(type, opts = {}) {
   const removed = pruneDistAccountsForType();
   if (removed.length && !opts.silent) reportPrunedDistAccounts(removed);
   if (S.accounts.length) renderDistAccounts();
-  // 类型变了，上一份预览（可能还带着刚被取消的平台）不再成立，直接作废
-  if (S.distPreview) {
+  renderArticleCoverPanel();
+  // 类型变了，上一份预览（可能还带着刚被取消的平台）不再成立，直接作废。
+  // 例外：只刷新、类型没变时留着它（keepPreview）—— 刷新是"把任务停下来"，不该顺手
+  // 把用户点开的分发预览关掉，那看起来像把填好的内容弄丢了。
+  if (S.distPreview && !opts.keepPreview) {
     S.distPreview = null;
+    renderDistPreview();
+  } else if (S.distPreview && opts.keepPreview) {
     renderDistPreview();
   }
   syncDistGuard();
@@ -4666,517 +6714,40 @@ function applyDistType(type, opts = {}) {
   refreshMediaCheck();
 }
 
-/* ================= 收件箱 → 一键分发（待确认篮子） =================
-   收件箱里点「同步到一键分发」不再直接建任务，而是把选中的内容带进分发表单：
-   标题 / 文案 / 话题 / 目标账号 / 视频与封面逐条预填，执行模式固定落在「填好待确认」。
-   只有人在这里核对完点「开始分发」才会真正建任务；任务建好后回写收件箱状态并载入下一条。
-   素材文件按需取回：只有当前正在看的那一条才下载成 File，避免多条大视频同时占内存。 */
-
-const BASKET_CONTENT_TYPES = ['video', 'imageText', 'article'];
-
-function guessMime(name, fallback) {
-  const ext = String(name || '').split('.').pop().toLowerCase();
-  const map = {
-    mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm',
-    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
-  };
-  return map[ext] || fallback || 'application/octet-stream';
-}
-
-/** 把收件箱里的 /uploads/xxx 取回来变成可放进 <input type=file> 的 File */
-async function basketMediaFile(meta, fallbackType) {
-  const res = await fetch(meta.url);
-  if (!res.ok) throw new Error('素材取回失败（' + res.status + '）：' + meta.url);
-  const blob = await res.blob();
-  const name = meta.name || 'file';
-  return new File([blob], name, { type: blob.type || guessMime(name, fallbackType) });
-}
-
-/** 清空文件输入框和上一次的校验结论，避免上一条的素材串到下一条 */
-function clearDistMedia() {
-  S.mediaSeq += 1; // 让还在跑的旧探测结果作废
-  coverPickSeq += 1; // 同理：还在跑的封面压缩结果也作废，别把清空的封面又写回来
-  ['#distVideo', '#distCoverPortrait', '#distCoverLandscape', '#distImages'].forEach((sel) => {
-    const el = $(sel);
-    if (!el) return;
-    try { el.value = ''; } catch (e) {}
-  });
-  distImageFiles = [];
-  distArticleModeDraft = null;
-  distArticleEditor?.clear();
-  refreshDistImagesPreview();
-  $('#distVideoName').textContent = '';
-  $('#distImagesName').textContent = '';
-  refreshDistMediaPreview('video');
-  COVER_SLOTS.forEach((slot) => refreshDistMediaPreview(slot));
-  S.videoMeta = null;
-  S.coverMeta = null;
-  S.coversMeta = { portrait: null, landscape: null };
-  S.coverRoute = {};
-  S.mediaCheck = null;
-  S.mediaRejected = null;
-  renderCoverPanel();
-  renderMediaReport();
-}
-
-/**
- * 「停在哪一步」下拉：选项来自服务端下发的 STAGE_DEFS。
- * 第一项固定是"不自动停"（value=""）—— 默认选中它，此时 buildDistForm 不会带 breakAt，
- * 后端走的就是改动前那条路径。
- */
-function renderDistBreakStages() {
-  const sel = $('#distBreakAt');
-  if (!sel) return;
-  const defs = Array.isArray(S.distStages) ? S.distStages : [];
-  if (!defs.length) return; // 还没拿到阶段定义：保持只有"不自动停"这一项
-  const options = ['<option value="">不自动停（一直跑到结束）</option>']
-    .concat(defs.map((d, i) => `<option value="${esc(d.id)}">第 ${i + 1} 步 · ${esc(d.label)}（${esc(d.desc || '')}）</option>`));
-  sel.innerHTML = options.join('');
-  // 选中的阶段如果已经不在列表里（服务端改了阶段），退回默认值，避免传一个后端会忽略的脏值
-  sel.value = defs.some((d) => d.id === S.distBreakAt) ? S.distBreakAt : '';
-  S.distBreakAt = sel.value;
-  sel.title = '选中的环节执行完就停下等人确认：浏览器窗口会保留，页面停在那一步不再往下走';
-}
-
-/** 阶段 id → 中文名（服务端下发过 STAGE_DEFS 就用它，没下发就退回 id 本身） */
-function stageLabelOf(id) {
-  const defs = Array.isArray(S.distStages) ? S.distStages : [];
-  const hit = defs.find((d) => d.id === id);
-  return hit ? hit.label : String(id || '');
-}
-
-/** 执行模式：收件箱同步进来的一律先停在「填好待确认」，要不要自动提交由人自己改 */
-function setDistMode(mode) {
-  S.distMode = ['preview', 'fill', 'submit'].includes(mode) ? mode : 'fill';
-  $$('#distModes .mode-card').forEach((card) => {
-    const on = card.dataset.mode === S.distMode;
-    card.classList.toggle('active', on);
-    const radio = card.querySelector('input');
-    if (radio) radio.checked = on;
-  });
-  syncDistGuard();
-}
-
-function distBasketItem() {
-  return S.distBasket[S.distBasketIndex] || null;
-}
-
-function renderDistBasket() {
-  const box = $('#distBasket');
-  if (!box) return;
-  const rows = S.distBasket || [];
-  box.classList.toggle('hidden', !rows.length);
-  const list = $('#distBasketList');
-  if (!rows.length) {
-    if (list) list.innerHTML = '';
-    return;
-  }
-  const cur = Math.min(S.distBasketIndex, rows.length - 1);
-  const done = rows.filter((r) => r.submitted).length;
-  const titleEl = $('#distBasketTitle');
-  if (titleEl) titleEl.textContent = (rows[cur] && (rows[cur].title || rows[cur].fallbackTitle)) || '未命名内容';
-  const progressEl = $('#distBasketProgress');
-  if (progressEl) progressEl.textContent = `${cur + 1} / ${rows.length}${done ? ` · 已提交 ${done}` : ''}`;
-  if (list) {
-    list.innerHTML = rows
-      .map((r, i) => `<button type="button" class="dist-basket-chip ${i === cur ? 'active' : ''} ${r.submitted ? 'done' : ''}" data-basket="${i}" title="${esc(r.title || r.fallbackTitle || '')}">${i + 1}. ${esc(String(r.title || r.fallbackTitle || '未命名').slice(0, 12))}${r.submitted ? ' ✓' : ''}</button>`)
-      .join('');
-  }
-  const prev = $('#btnBasketPrev');
-  const next = $('#btnBasketNext');
-  if (prev) prev.disabled = cur <= 0;
-  if (next) next.disabled = cur >= rows.length - 1;
-}
-
-/** 账号列表可能还没加载（直接从收件箱跳过来），先补齐再按 ID 勾选 */
-async function ensureDistAccounts() {
-  if (S.accounts.length) return;
-  try {
-    const r = await api('/api/accounts');
-    S.accounts = (r.accounts || []).map(normalizeAccountIdentity);
-  } catch (e) {}
-}
-
-/** 把一条收件箱内容填进分发表单（不提交、不建任务） */
-async function fillDistFromBasket(row) {
-  const type = BASKET_CONTENT_TYPES.includes(row.contentType) ? row.contentType : 'video';
-  // 静默切换：这条内容的账号马上会整体替换，先不报"已取消"以免误导
-  applyDistType(type, { silent: true });
-  $('#distTitle').value = row.title || '';
-  $('#distDesc').value = row.desc || '';
-  $('#distTopics').value = (row.topics || []).join(' ');
-  setDistMode('fill');
-
-  // 只勾选这条内容在收件箱里选好的人账号；空的就留空，让守卫提示"勾选至少一个目标账号"
-  S.distAccountsReady = true;
-  S.distAccountIds = (row.accountIds || []).slice();
-  // 收件箱里的账号是之前选的，可能和当前内容类型不兼容（图文 + 视频号）：同样自动去掉
-  reportPrunedDistAccounts(pruneDistAccountsForType());
-  resetDistAccountFilters();
-  if (S.accounts.length) renderDistAccounts();
-  else syncDistGuard();
-
-  clearDistMedia();
-  const media = row.media || {};
-  if (type === 'video') {
-    if (media.video && media.video.url) {
-      const f = await basketMediaFile(media.video, 'video/mp4');
-      setInputFiles('#distVideo', [f]);
-    }
-    if (media.cover && media.cover.url) {
-      const f = await basketMediaFile(media.cover, 'image/jpeg');
-      // 收件箱只有一张封面：按它的实际方向自动落槽，缺的另一张用户再裁
-      await placeCoverByOrientation(f);
-    }
-  } else if (type === 'imageText' || type === 'article') {
-    const files = [];
-    for (const img of (media.images || []).slice(0, 20)) {
-      if (!img || !img.url) continue;
-      try { files.push(await basketMediaFile(img, 'image/jpeg')); } catch (e) { if (type === 'article') throw e; /* 图文保持已有的单张跳过行为 */ }
-    }
-    if (files.length) setInputFiles('#distImages', files);
-    if (type === 'article') ensureDistArticleEditor()?.reset({ text: row.desc || '', blocks: row.articleBlocks, files });
-  }
-
-  syncDistGuard();
-  await refreshMediaCheck();
-  scheduleAutoPreview();
-}
-
-/** 切到第 i 条：重新预填表单（含重新取回该条自己的素材） */
-async function openBasketIndex(i, silent) {
-  const rows = S.distBasket;
-  if (!rows.length || S.distBasketBusy) return;
-  const idx = Math.max(0, Math.min(Number(i) || 0, rows.length - 1));
-  S.distBasketIndex = idx;
-  renderDistBasket();
-  S.distBasketBusy = true;
-  const msgEl = $('#distGuard');
-  const before = msgEl ? msgEl.textContent : '';
-  if (msgEl) msgEl.textContent = '正在取回收件箱素材…';
-  try {
-    await fillDistFromBasket(rows[idx]);
-    if (!silent) toast(`已载入第 ${idx + 1} 条：${(rows[idx].title || '未命名').slice(0, 20)}`, 'ok');
-  } catch (e) {
-    toast('载入收件箱内容失败：' + e.message, 'err');
-    if (msgEl) msgEl.textContent = before;
-  } finally {
-    S.distBasketBusy = false;
-    renderDistBasket();
-    syncDistGuard();
-  }
-}
-
-function clearDistBasket() {
-  S.distBasket = [];
-  S.distBasketIndex = 0;
-  renderDistBasket();
-}
-
-/* ================= 素材箱 → 一键分发 =================
-   收件箱的「素材箱」（materials.js）和分发页这个抽屉共用同一份素材表（window.AccountHubMaterials），
-   拖拽只传一个素材 key（application/x-accounthub-material），落点决定它变成什么：
-   封面区 → 封面，视频框 → 视频，图片区 → 追加图片，其余按素材类型自动判断。
-   跨页也能拖：拖瓦片时侧栏「一键分发」会亮起来，松手即跳转到本页并填入。 */
-
-const DIST_MATERIAL_LABELS = { article: '文章', image: '图片', video: '视频' };
-const DIST_MATERIAL_MIME_FALLBACK = 'application/x-accounthub-material';
-
-function materialApi() {
-  return window.AccountHubMaterials || null;
-}
-
-function materialMime() {
-  const api = materialApi();
-  return (api && api.MIME) || DIST_MATERIAL_MIME_FALLBACK;
-}
-
-/** 这次拖拽里是否带着素材 key（不是文件，也不是普通文本） */
-function hasMaterialPayload(dataTransfer) {
-  if (!dataTransfer) return false;
-  const types = Array.from(dataTransfer.types || []);
-  return types.includes(materialMime());
-}
-
-/** 落点决定用途：竖版封面槽 / 横版封面槽 / 封面区（按图自动落槽）/ 视频 / 图片区 / 按类型自动 */
-function distMaterialTarget(el) {
-  if (!el || !el.closest) return 'auto';
-  const slotEl = el.closest('[data-cover-slot]');
-  if (slotEl) return slotEl.dataset.coverSlot;
-  if (el.closest('#distCoverPanel')) return 'cover';
-  if (el.closest('#distVideoBox')) return 'video';
-  if (el.closest('#distImageBox')) return 'images';
-  return 'auto';
-}
-
-function distMaterialTile(a) {
-  const label = DIST_MATERIAL_LABELS[a.kind] || '素材';
-  let thumb;
-  if (a.kind === 'image') {
-    thumb = `<img src="${esc(a.previewUrl || a.url)}" alt="" loading="lazy" draggable="false">`;
-  } else if (a.kind === 'video') {
-    thumb = a.poster
-      ? `<img src="${esc(a.poster)}" alt="" loading="lazy" draggable="false"><span class="material-play" aria-hidden="true">▶</span>`
-      : `<video src="${esc(a.url)}#t=0.1" muted preload="metadata"></video><span class="material-play" aria-hidden="true">▶</span>`;
-  } else {
-    thumb = `<div class="material-text-preview"><p>${esc((a.desc || a.title || '').slice(0, 160))}</p></div>`;
-  }
-  return `<div class="material-tile dist-material-tile" data-dist-material="${esc(a.key)}" draggable="true" tabindex="0" role="button" aria-label="填入${esc(label)}：${esc(a.title)}">
-    <div class="material-tile-preview">${thumb}<span class="material-kind">${esc(label)}</span></div>
-    <div class="material-tile-caption"><b title="${esc(a.title)}">${esc(a.title)}</b><small>${esc(a.source || '')}</small></div>
-  </div>`;
-}
-
-function renderDistMaterialGrid() {
-  const grid = $('#distMaterialGrid');
-  if (!grid) return;
-  const api = materialApi();
-  const all = api ? api.list() : [];
-  const query = (($('#distMaterialSearch') || {}).value || '').trim().toLowerCase();
-  const kind = ($('#distMaterialType') || {}).value || 'all';
-  const rows = all.filter(a =>
-    (kind === 'all' || a.kind === kind) &&
-    (!query || [a.title, a.desc, a.name, a.source].join(' ').toLowerCase().includes(query)));
-  grid.innerHTML = rows.length
-    ? rows.map(distMaterialTile).join('')
-    : `<div class="material-grid-empty">${all.length ? '没有匹配的素材，换个关键词或类型试试' : '素材箱还是空的：先在「待发布收件箱」采集或添加素材'}</div>`;
-  const hint = $('#distMaterialHint');
-  if (hint) {
-    hint.textContent = rows.length
-      ? `共 ${rows.length} 项 · 拖到视频 / 封面 / 图片框，或点一下直接填入`
-      : '没有可用素材';
-  }
-}
-
-async function refreshDistMaterial() {
-  const api = materialApi();
-  const grid = $('#distMaterialGrid');
-  if (!api || !grid) return;
-  try {
-    await api.ensure();
-  } catch (e) {
-    grid.innerHTML = `<div class="material-grid-empty">素材加载失败：${esc(e.message)}</div>`;
-    return;
-  }
-  renderDistMaterialGrid();
-}
-
-/** 开关分发页的素材箱抽屉；open 省略时按当前状态取反 */
-async function toggleDistMaterialBox(open) {
-  const box = $('#distMaterialBox');
-  if (!box) return;
-  const willOpen = open == null ? box.classList.contains('hidden') : !!open;
-  box.classList.toggle('hidden', !willOpen);
-  const btn = $('#btnDistMaterial');
-  if (btn) btn.setAttribute('aria-expanded', String(willOpen));
-  if (willOpen) await refreshDistMaterial();
-}
-
-/** 填进去的那块闪一下，别让人找不着东西放哪了 */
-function flashDistField(sel) {
-  const el = $(sel === '#distDesc' && S.distType === 'article' ? '#distArticlePreviewWrap' : sel);
-  if (!el) return;
-  el.classList.remove('is-material-filled');
-  void el.offsetWidth;
-  el.classList.add('is-material-filled');
-  setTimeout(() => el.classList.remove('is-material-filled'), 1000);
-  el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-}
-
-/**
- * 把素材的标题 / 文案 / 话题带进表单。
- * 只在「字段为空」或「还是上一次素材填进去的原值」时覆盖 —— 人自己改过的文案绝不无声盖掉。
- */
-function fillDistCopyFromMaterial(asset) {
-  const rawTitle = (asset.title || '').trim();
-  const usableTitle = rawTitle && !/^未命名/.test(rawTitle) &&
-    !/\.(jpe?g|png|webp|gif|bmp|mp4|mov|m4v|webm|mkv)$/i.test(rawTitle) ? rawTitle : '';
-  const values = {
-    '#distTitle': usableTitle,
-    '#distDesc': (asset.desc || '').trim(),
-    '#distTopics': (asset.topics || []).join(' ').trim(),
-  };
-  let wrote = false;
-  for (const [sel, next] of Object.entries(values)) {
-    if (!next) continue;
-    const el = $(sel);
-    if (!el) continue;
-    const cur = String(el.value || '').trim();
-    const prev = String((S.distMaterialFilled || {})[sel] || '').trim();
-    if (cur === next) { wrote = true; continue; }
-    if (cur && cur !== prev) continue; // 人改过：保留他的版本
-    el.value = next;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    S.distMaterialFilled[sel] = next;
-    wrote = true;
-  }
-  if (wrote) {
-    syncDistGuard();
-    saveDraft();
-    scheduleAutoPreview();
-  }
-  return wrote;
-}
-
-/**
- * 把一条素材放进分发表单。
- * @param {string} key 素材 key（materials.js 的 key）
- * @param {'auto'|'video'|'cover'|'images'} target 落点
- */
-async function fillDistFromMaterial(key, target = 'auto') {
-  const api = materialApi();
-  const asset = api && api.get(key);
-  if (!asset) return toast('这条素材已经不可用了，请在素材箱里刷新后重试', 'warn');
-  if (asset.pending) return toast('素材还在落盘，稍后再拖一次', 'warn');
-  const kind = asset.kind;
-  const isCoverTarget = target === 'cover' || target === 'portrait' || target === 'landscape';
-  if (isCoverTarget && kind !== 'image') return toast('封面区只能放图片素材', 'warn');
-  if (target === 'video' && kind !== 'video') return toast('视频框只能放视频素材；图片请拖到封面或图片区', 'warn');
-  if (target === 'images' && kind !== 'image') return toast('图片区只接受图片素材', 'warn');
-
-  // 文章素材只有文字，没有文件可取；视频/图片才需要回取原文件
-  let file = null;
-  if (kind !== 'article') {
+/* 手机发布取用「一键分发」操作台当前内容：只读快照，不改表单、不提交、不建任务。
+ * 手机发布页通过这个出口读同一份 DOM/内存状态，避免两边各存一份草稿。 */
+window.DistWorkbench = {
+  snapshot() {
     try {
-      file = await api.file(asset);
-    } catch (e) {
-      return toast('取回素材失败：' + e.message, 'err');
+      let article = null;
+      if (S.distType === 'article') {
+        try {
+          article = typeof distArticleEditor !== 'undefined' && distArticleEditor ? distArticleEditor.snapshot() : null;
+        } catch (_) { article = null; }
+      }
+      const video = ($('#distVideo') && $('#distVideo').files && $('#distVideo').files[0]) || null;
+      const imageList = article && Array.isArray(article.images) ? article.images : Array.from(($('#distImages') && $('#distImages').files) || []);
+      const images = imageList.slice(0, 20);
+      const covers = {};
+      COVER_SLOTS.forEach((slot) => {
+        const file = coverInput(slot) && coverInput(slot).files ? coverInput(slot).files[0] : null;
+        if (file) covers[slot] = file;
+      });
+      return {
+        type: S.distType,
+        title: String(($('#distTitle') && $('#distTitle').value) || '').trim(),
+        desc: String((article ? article.text : ($('#distDesc') && $('#distDesc').value)) || ''),
+        topics: String(($('#distTopics') && $('#distTopics').value) || '').trim(),
+        overrides: JSON.parse(JSON.stringify(S.distOverrides || {})),
+        video,
+        images,
+        covers,
+        mediaCount: (video ? 1 : 0) + images.length,
+      };
+    } catch (error) {
+      return null;
     }
-  }
-
-  if (target === 'cover' || target === 'portrait' || target === 'landscape') {
-    if (S.distType !== 'video') applyDistType('video');
-    let slot;
-    if (target === 'cover') {
-      // 丢在整块封面区：按图片本来是横是竖自动落槽
-      slot = await placeCoverByOrientation(file);
-    } else {
-      setCoverFile(target, file);
-      slot = target;
-    }
-    flashDistField('#distCoverPanel');
-    return toast(`已放到${coverSlotName(slot)}：` + (asset.title || asset.name), 'ok');
-  }
-
-  if (kind === 'video') {
-    applyDistType('video');
-    setInputFiles('#distVideo', [file]);
-    const wrote = fillDistCopyFromMaterial(asset);
-    // 素材箱里的视频自带封面首帧：两个槽都空着就顺手带过去，省得再拖一次
-    if (asset.poster && !COVER_SLOTS.some((slot) => (coverInput(slot).files || []).length)) {
-      try {
-        const cover = await api.file({ key: 'poster:' + asset.key, url: asset.poster, name: 'cover.jpg' });
-        await placeCoverByOrientation(cover);
-      } catch (e) { /* 封面拿不到不影响视频本身 */ }
-    }
-    flashDistField('#distVideoBox');
-    return toast('已放入视频：' + (asset.name || asset.title) + (wrote ? '，并带上了素材的标题/文案' : ''), 'ok');
-  }
-
-  if (kind === 'image') {
-    // 文章模式下追加文章配图，其他模式按图文处理；封面仍以指定落点为准。
-    const cur = Array.from($('#distImages').files || []);
-    if (cur.length >= 20) return toast('每篇最多 20 张图片', 'warn');
-    if (S.distType !== 'imageText' && S.distType !== 'article') applyDistType('imageText');
-    setInputFiles('#distImages', cur.concat(file).slice(0, 20));
-    fillDistCopyFromMaterial(asset);
-    flashDistField('#distImageBox');
-    return toast(`已加入图片（${Math.min(cur.length + 1, 20)}/20）：` + (asset.title || asset.name), 'ok');
-  }
-
-  // 文章素材保留已选配图。
-  applyDistType('article');
-  const wrote = fillDistCopyFromMaterial(asset);
-  flashDistField('#distDesc');
-  toast(wrote ? '已填入文章标题与正文' : '已切到文章；文案是你自己改过的，没有覆盖', wrote ? 'ok' : 'warn');
-}
-
-/**
- * 收件箱点「同步到一键分发」：把选中的条目放进篮子并切到分发页
- * 同一条重复同步只保留一份，避免连点两下出现两条一模一样的待确认
- */
-async function stageInboxItems(items) {
-  const rows = (items || []).filter((it) => it && it.id);
-  if (!rows.length) return { ok: false, error: '没有选中任何内容' };
-  const incoming = rows.map((it) => ({
-    inboxId: it.id,
-    title: it.title || '',
-    fallbackTitle: it.messageText ? String(it.messageText).slice(0, 24) : '收件箱内容',
-    desc: it.desc || '',
-    topics: Array.isArray(it.topics) ? it.topics.slice() : [],
-    contentType: BASKET_CONTENT_TYPES.includes(it.contentType) ? it.contentType : 'video',
-    articleBlocks: Array.isArray(it.articleBlocks) ? it.articleBlocks.map(block => ({ ...block })) : undefined,
-    accountIds: (it.accountIds || []).slice(),
-    media: {
-      video: it.video && it.video.url ? { url: it.video.url, name: it.video.name || 'video.mp4' } : null,
-      cover: it.cover && it.cover.url ? { url: it.cover.url, name: it.cover.name || 'cover.jpg' } : null,
-      images: (it.images || []).filter((f) => f && f.url).map((f) => ({ url: f.url, name: f.name || 'image.jpg' })),
-    },
-    submitted: false,
-  }));
-  const keep = (S.distBasket || []).filter((row) => !incoming.some((x) => x.inboxId === row.inboxId));
-  S.distBasket = keep.concat(incoming);
-  S.distBasketIndex = keep.length;
-  // 不再恢复 localStorage 里的旧草稿：这次表单的初值就是收件箱内容
-  S.distDraftRestored = true;
-  setView('distribute');
-  renderDistBasket();
-  await ensureDistAccounts();
-  await openBasketIndex(S.distBasketIndex, true);
-  toast(`已同步 ${incoming.length} 条到一键分发，核对后点「开始分发」`, 'ok');
-  return { ok: true, count: incoming.length };
-}
-
-/** 本条任务建好之后回写收件箱：状态 + jobId + 最终发出去的文案 */
-async function markBasketSubmitted(r) {
-  const row = distBasketItem();
-  if (!row || !row.inboxId) return null;
-  const jobId = (r && (r.jobId || (r.job && r.job.id))) || null;
-  const article = S.distType === 'article' && distArticleEditor ? distArticleEditor.snapshot() : null;
-  const payload = {
-    status: 'submitted',
-    jobId,
-    title: $('#distTitle').value.trim(),
-    desc: article ? article.text : $('#distDesc').value,
-    ...(article ? { articleBlocks: article.blocks } : {}),
-    topics: $('#distTopics').value.trim(),
-    accountIds: S.distAccountIds.slice(),
-  };
-  try {
-    await api('/api/inbox/' + encodeURIComponent(row.inboxId), {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
-  } catch (e) {
-    // 回写失败不影响已经建好的任务；收件箱里最多显示成"编辑中"
-    toast('任务已创建，但收件箱状态回写失败：' + e.message, 'warn');
-  }
-  row.submitted = true;
-  row.jobId = jobId;
-  renderDistBasket();
-  return jobId;
-}
-
-/** 提交完自动载入下一条；全部提交完就收起篮子（表单内容保留，方便对照） */
-async function advanceBasket() {
-  const next = S.distBasket.findIndex((row) => !row.submitted);
-  if (next < 0) {
-    clearDistBasket();
-    toast('收件箱同步的内容已全部提交', 'ok');
-    return false;
-  }
-  await openBasketIndex(next, true);
-  return true;
-}
-
-// inbox.js 是独立 IIFE，通过这个出口调用：只负责"把内容放进篮子并切页"，不替用户发布
-window.DistPrefill = {
-  stage: stageInboxItems,
-  clear: clearDistBasket,
-  count: () => (S.distBasket || []).length,
-  /* 已同步到分发页、还没提交的收件箱条目 id：收件箱清理冗余素材时必须保护它们，
-   * 否则把文件删了，篮子里的这条一点「开始分发」就会报素材不存在。 */
-  pendingIds: () => (S.distBasket || []).filter((row) => row && !row.submitted && row.inboxId).map((row) => row.inboxId),
+  },
 };
 
 /* ---- 拖拽上传 ---- */
@@ -5188,6 +6759,76 @@ function setInputFiles(sel, files) {
   el.files = dt.files;
   if (sel === '#distImages') distImageFiles = files.slice();
   el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+/* ---- 打开文件选择器：全站唯一入口 -----------------------------------------
+   为什么不能到处直接 input.click()：Chromium 遇到下面几种情况会**静默**放弃这次
+   请求——不弹窗、不报错、控制台也没声音，表现就是「点了没反应，文件管理器不出来」：
+     1) 同一个页面上的选择框还挂着没关（连点两下、或上一次请求还没结束）；
+     2) 调用栈里已经没有用户激活了（在 await 之后才 click）；
+     3) 点的是已经被重建/摘掉的旧节点（列表重绘、面板重渲之后）；
+     4) 页面不在前台，原生对话框被系统创建到浏览器窗口后面，用户以为"没弹"；
+     5) 浏览器策略直接拒绝（某些内嵌 webview / 无激活场景）。
+   所以统一走这里：重入保护（change/cancel 才释放）+ 节点与禁用态检查 +
+   先把窗口提到前台 + 优先 showPicker()（失败会同步抛错，能提示用户而不是干等）+
+   失败回落到 click()。任何新增的「选择文件」都必须调它，不要再写裸 click()。 */
+const PICKER_REENTRY_MS = 1500; // 同一页面里连续两次请求的静默窗口
+let pickerBusyAt = 0; // 上一次真正发起请求的时间戳（0 = 空闲）
+const pickerReleases = new WeakMap(); // input → 释放函数，用于 change/cancel 时解锁
+
+/** 浏览器是否在 1.5s 内刚弹过一次选择框（此时再弹会被浏览器吞掉） */
+function pickerBusy() {
+  return pickerBusyAt > 0 && Date.now() - pickerBusyAt < PICKER_REENTRY_MS;
+}
+
+/**
+ * 打开系统文件选择器。
+ * @param {string|HTMLInputElement} target 文件输入框（选择器或元素）
+ * @param {{ label?: string, quiet?: boolean }} [opts] label 用于提示文案；quiet=true 时重复点击不打扰
+ * @returns {boolean} 是否真的发起了请求
+ */
+function openFilePicker(target, opts = {}) {
+  const input = typeof target === 'string' ? $(target) : target;
+  if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return false;
+  const label = opts.label || input.getAttribute('aria-label') || '文件';
+  // 节点被重建/摘掉时，浏览器不会给任何反馈，最容易被当成"点了没反应"
+  if (!input.isConnected) {
+    if (!opts.quiet) toast(`「${label}」控件刚被刷新，请再点一次`, 'warn');
+    return false;
+  }
+  if (input.disabled) {
+    if (!opts.quiet) toast(`「${label}」当前不可用，请稍后再试`, 'warn');
+    return false;
+  }
+  // 重入保护：既不重复弹（浏览器会吞掉第二次），也不打乱 change 的归属
+  if (pickerBusy()) {
+    if (!opts.quiet) toast('文件选择框已经打开了，请先在里面选好文件', 'warn');
+    return false;
+  }
+  pickerBusyAt = Date.now();
+  const release = () => {
+    if (pickerBusyAt) pickerBusyAt = 0;
+    pickerReleases.delete(input);
+    clearTimeout(timer);
+  };
+  // change = 用户选完；cancel = 用户点了取消/按了 Esc（Chrome 113+）。两者都要解锁，
+  // 否则下一次点击会被上面的重入保护挡掉，看起来就是"第二次点没反应"。
+  input.addEventListener('change', release, { once: true });
+  input.addEventListener('cancel', release, { once: true });
+  const timer = setTimeout(release, 60000); // 兜底：万一两个事件都没来
+  pickerReleases.set(input, release);
+  try { window.focus(); } catch (_) {} // 让系统把对话框挂到前台窗口上
+  if (typeof input.showPicker === 'function') {
+    try {
+      input.showPicker();
+      return true;
+    } catch (error) {
+      // 未渲染（display:none 的隐藏输入）或无激活时这里会抛；不吞掉，回落到 click()
+      console.warn('[picker] showPicker 被拒绝，改用 click():', input.id || label, error && error.message);
+    }
+  }
+  try { input.click(); } catch (_) { return false; }
+  return true;
 }
 
 /* ---- 封面超大自动压缩（纯前端 canvas，>10MB 时压到 10MB 以内） ---- */
@@ -5290,6 +6931,8 @@ async function shrinkOversizeImage(file, maxBytes = COVER_MAX_BYTES) {
   }
 
   const fromWH = [decoded.width, decoded.height];
+  // 文案里的上限必须跟着 maxBytes 走：正文配图会传更小的 cap，写死 10MB 就是错的承诺
+  const capMB = Math.round(maxBytes / (1024 * 1024) * 10) / 10;
   const isPng = /^image\/png$/i.test(file.type || '') || /\.png$/i.test(file.name || '');
   const isGif = /^image\/gif$/i.test(file.type || '') || /\.gif$/i.test(file.name || '');
   // 输出格式策略：PNG 先试无损；其余（JPEG/BMP/GIF/WebP）统一转 JPEG（GIF 只取首帧）
@@ -5301,7 +6944,7 @@ async function shrinkOversizeImage(file, maxBytes = COVER_MAX_BYTES) {
           ext: 'jpg',
           qualities: [0.9, 0.8, 0.7, 0.6, 0.5],
           rounds: 6,
-          note: 'PNG 无损压缩后仍超过 10MB，已转 JPEG（透明区域会变成白底）',
+          note: 'PNG 无损压缩后仍超过 ' + capMB + 'MB，已转 JPEG（透明区域会变成白底）',
         },
       ]
     : [
@@ -5375,7 +7018,7 @@ async function shrinkOversizeImage(file, maxBytes = COVER_MAX_BYTES) {
   }
 
   return Object.assign(asIs, {
-    reason: lastBlob ? '已压到最小（' + fmtSize(lastBlob.size) + '）仍超过 10MB' : '浏览器无法编码该图片',
+    reason: lastBlob ? '已压到最小（' + fmtSize(lastBlob.size) + '）仍超过 ' + capMB + 'MB' : '浏览器无法编码该图片',
   });
 }
 
@@ -5507,52 +7150,6 @@ function scheduleAutoPreview() {
   }, 900);
 }
 
-const DRAFT_KEY = 'ah_dist_draft_v1';
-
-function saveDraft() {
-  try {
-    const article = S.distType === 'article' && distArticleEditor ? distArticleEditor.snapshot() : null;
-    localStorage.setItem(
-      DRAFT_KEY,
-      JSON.stringify({
-        type: S.distType,
-        title: $('#distTitle').value,
-        desc: article ? article.text : $('#distDesc').value,
-        articleBlocks: article ? article.blocks.filter(block => block.type === 'text') : undefined,
-        articleImageCount: article ? article.images.length : 0,
-        topics: $('#distTopics').value,
-        declaration: ($('#distDeclaration') || {}).value || '',
-        overrides: S.distOverrides || {},
-        mode: S.distMode,
-        scheduledAt: $('#distSchedule').value,
-        at: new Date().toISOString(),
-      })
-    );
-  } catch (e) {}
-}
-
-function restoreDraft() {
-  try {
-    const raw = localStorage.getItem(DRAFT_KEY);
-    if (!raw) return false;
-    const d = JSON.parse(raw);
-    if (!d || (!d.title && !d.desc)) return false;
-    if (d.title) $('#distTitle').value = d.title;
-    if (d.desc) $('#distDesc').value = d.desc;
-    if (d.topics) $('#distTopics').value = d.topics;
-    if (d.declaration && $('#distDeclaration')) $('#distDeclaration').value = d.declaration;
-    if (d.overrides && typeof d.overrides === 'object') S.distOverrides = d.overrides;
-    SchedulePicker.setValue(d.scheduledAt || '');
-    applyDistType(d.type || 'video');
-    if (d.type === 'article' && Array.isArray(d.articleBlocks)) ensureDistArticleEditor()?.reset({ text: d.desc || '', blocks: d.articleBlocks, files: [] });
-    syncDistGuard();
-    toast('已恢复上次未发布的内容草稿' + (d.articleImageCount ? '，请重新选择本地配图' : ''), 'ok');
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
 function setupDistDrop() {
   const zone = $('#distContent');
   if (!zone || zone.dataset.dropReady) return;
@@ -5578,14 +7175,6 @@ function setupDistDrop() {
     e.preventDefault();
     depth = 0;
     zone.classList.remove('dropping');
-    // 素材箱的瓦片又落回素材箱本身：不当作填入，避免手抖把表单改成别的东西
-    if (e.target && e.target.closest && e.target.closest('#distMaterialBox')) return;
-    // 先认素材 key（来自收件箱素材箱或本页抽屉），再认真实文件
-    const materialKey = hasMaterialPayload(e.dataTransfer) ? e.dataTransfer.getData(materialMime()) : '';
-    if (materialKey) {
-      await fillDistFromMaterial(materialKey, distMaterialTarget(e.target));
-      return;
-    }
     const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
     if (!files.length) return;
     await handleDroppedFiles(files);
@@ -5643,15 +7232,8 @@ function setupCoverDrop() {
     e.stopPropagation();
     depth = 0;
     setDropping(false, e.target);
-    if (e.target && e.target.closest && e.target.closest('#distMaterialBox')) return;
 
     const slot = slotAt(e.target);
-    // 素材箱拖过来的图片同样可以直接当封面
-    const materialKey = hasMaterialPayload(e.dataTransfer) ? e.dataTransfer.getData(materialMime()) : '';
-    if (materialKey) {
-      fillDistFromMaterial(materialKey, slot || 'cover');
-      return;
-    }
     const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
     if (!files.length) return;
     const img = pickImage(files);
@@ -5670,10 +7252,48 @@ function setupCoverDrop() {
   });
 }
 
-function refreshDistribute() {
-  loadDistributeView();
+/* 「一键分发」右上角的刷新 = 终止这次分发，但控制台里已经填好的东西原样留着。
+ *
+ * 点刷新的人，十有八九是这批任务卡住了、跑歪了，想重来一遍。所以这里做两件事：
+ *   1) 把手上的活停掉 —— 后端会中断正在跑的浏览器动作，把还没向平台提交的账号标成
+ *      「已终止」，任务收敛到「已终止」（记录保留，随时能重试）；
+ *   2) 重新拉账号与任务列表。
+ *
+ * 反过来，视频、文案、封面、图片、已选账号、定时时间一概不碰：刷新是"停"，不是"清空"。
+ * 填了半天的内容因为点了一下刷新就没了，那才是真正让人火大的 bug。
+ */
+async function refreshDistribute() {
+  if (S.distRefreshBusy) return;
+  S.distRefreshBusy = true;
+  const btn = $('#btnDistRefresh');
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '正在终止…'; }
+  let count = 0;
+  let scheduled = 0;
+  try {
+    /* 批量队列先就地停住：它是一条条自己打 /api/distribute/run 的，
+     * 不先停就会在取消之后继续开出新任务，等于白取消。 */
+    if (window.DistBatch && typeof window.DistBatch.stopHard === 'function') window.DistBatch.stopHard();
+    const r = await api('/api/jobs/cancel', { method: 'POST', body: JSON.stringify({ reason: '刷新已终止本次分发' }) });
+    count = r.count || 0;
+    scheduled = r.scheduled || 0;
+  } catch (e) {
+    toast('终止分发失败：' + e.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = label || '刷新'; }
+    S.distRefreshBusy = false;
+  }
+  /* 顺序不能反：先终止再拉列表。反过来的话，刚拉到的"进行中"会被随后的取消盖成旧视图。 */
+  await loadDistributeView({ keepPreview: true });
   if (S.distJobId) loadDistJob(S.distJobId, false);
-  toast('已刷新账号与任务列表', 'ok');
+  syncDistGuard();
+  if (S.distPreview) renderDistPreview();
+  /* 定时任务默认不跟着刷新一起停（那是给未来排的队），但必须说清楚，
+   * 免得用户以为"所有任务都停了"而漏掉明天的稿子。 */
+  const kept = scheduled ? `（另有 ${scheduled} 个定时任务未动）` : '';
+  toast(count
+    ? `已终止 ${count} 个分发任务，视频与文案已保留${kept}`
+    : `已刷新账号与任务列表，视频与文案已保留${kept}`, 'ok');
 }
 
 /* ================= 设置 ================= */
@@ -5941,6 +7561,13 @@ async function openDrawer(accId) {
         <button class="btn btn-sm btn-soft" data-drawer="profile">${a.platformProfile && a.platformProfile.at ? '重新识别' : '识别身份'}</button>
       </div>
 
+      ${a.platform === 'qctt' ? `<div class="section-title">账号设置</div>
+      <form class="account-settings" data-account-settings="${esc(a.id)}">
+        <label>分组<input name="group" value="${esc(a.group || '')}" maxlength="100" /></label>
+        <label>备注<input name="note" value="${esc(a.note || '')}" placeholder="用于区分账号" maxlength="500" /></label>
+        <button class="btn btn-sm btn-soft" type="submit">保存设置</button>
+      </form><p class="muted-sm">${esc(p.note)}</p>` : ''}
+
       <div class="section-title">公开主页</div>
       <div class="home-link-box">
         ${homeInfo && homeInfo.url
@@ -5963,6 +7590,12 @@ async function openDrawer(accId) {
         <span class="pill ${a.dataSource === 'demo' ? 'pill-gray' : a.dataSource === 'live' ? 'pill-ok' : 'pill-gray'}">${a.dataSource === 'demo' ? '示例数据' : a.dataSource === 'live' ? '真实采集' : '无数据'}</span>
         <span class="pill pill-gray">最近采集 ${a.lastCollectAt ? ago(a.lastCollectAt) : '从未'}</span>
         <span class="pill pill-gray">最近打开 ${a.lastOpenedAt ? ago(a.lastOpenedAt) : '从未'}</span>
+        <span class="pill pill-gray">最近登录刷新 ${a.loginRefreshAt ? ago(a.loginRefreshAt) : '未记录'}</span>
+        ${a.loginExpiredAt
+          ? `<span class="pill pill-warn">已到期（${ago(a.loginExpiredAt)}），需重新扫码</span>`
+          : a.loginRefreshAt
+            ? `<span class="pill pill-gray">剩 ${ttlRemainText(a.loginRefreshAt)}</span>`
+            : '<span class="pill pill-gray">有效期 —</span>'}
       </div>
 
       <div class="section-title">操作</div>
@@ -5972,11 +7605,16 @@ async function openDrawer(accId) {
       </div>
       ${bitbrowserAccountPanel(a)}
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        ${a.running
+        ${p.proprietary
+          ? '<button class="btn btn-sm btn-primary" data-drawer="platform-settings">星车场管理</button>'
+          : a.running
           ? '<button class="btn btn-sm btn-ghost" data-drawer="close">关闭浏览器</button>'
           : '<button class="btn btn-sm btn-primary" data-drawer="open">打开浏览器</button>'}
-        <button class="btn btn-sm btn-soft" data-drawer="collect">采集数据</button>
-        <button class="btn btn-sm btn-ghost" data-drawer="probe">指纹自检</button>
+        ${a.platform === 'qctt' ? '<button class="btn btn-sm btn-primary" data-drawer="creator">发布 / 内容管理 ↗</button>' : ''}
+        ${a.platform === 'qctt' ? '<button class="btn btn-sm btn-ghost" data-drawer="login-page">打开登录页</button>' : ''}
+        ${p.proprietary ? '' : `<button class="btn btn-sm btn-soft" data-drawer="collect">采集数据</button>
+        <button class="btn btn-sm btn-soft" data-drawer="login-refresh" title="刚扫码登录成功、想立刻重新开始 24 小时计时时点这里">已重新登录</button>
+        <button class="btn btn-sm btn-ghost" data-drawer="probe">指纹自检</button>`}
         <button class="btn btn-sm btn-ghost" data-drawer="seed">载入示例数据</button>
         <button class="btn btn-sm btn-danger-ghost" data-drawer="delete">删除账号</button>
       </div>
@@ -6034,19 +7672,41 @@ function closeDrawer() {
 }
 
 /* ================= 操作 ================= */
-async function actOpen(accId) {
+/**
+ * 「为什么说它在线」的展示文案。
+ * 视频号这类平台 Cookie 分不出真假（掉线账号也有 sessionid / wxuin），
+ * 这种情况下后端会给 source:'ui'，界面上就必须说"看到的是创作者后台"，
+ * 而不是把 Cookie 名单当证据摆给用户看。
+ */
+function loginEvidence(login) {
+  if (!login) return '';
+  if (login.source === 'ui' && login.ui) {
+    return (login.ui.kind === 'console' ? '登录界面已进入创作者后台' : '登录界面停在二维码登录页')
+      + (login.profile && login.profile.name ? '（' + login.profile.name + '）' : '');
+  }
+  return (login.cookies || []).join(', ');
+}
+
+async function actOpen(accId, entry) {
+  if (S.busy.has(accId)) return;
   const manualIdentity = !canSyncAccountIdentity(S.accounts.find(a => a.id === accId));
   queueIdentitySync(accId);
   S.busy.add(accId);
   renderAccounts();
   try {
-    const r = await api('/api/accounts/' + accId + '/open', { method: 'POST', body: '{}' });
+    const r = await api('/api/accounts/' + accId + '/open', { method: 'POST', body: JSON.stringify(entry ? { entry } : {}) });
     const merged = handleAccountMergeResponse(r);
     if (!merged) {
-      toast(manualIdentity
+      let message = manualIdentity
         ? '账号窗口已打开，请在平台窗口手动确认登录；自动登录检测和昵称头像同步尚未接入'
-        : r.reused ? '浏览器已在运行，已切到前台' : '浏览器已启动，请在弹出的窗口完成扫码登录', 'ok');
-      if (!manualIdentity && r.login && r.login.state === 'logged_in') toast('检测到有效登录态：' + (r.login.cookies || []).join(', '), 'ok');
+        : r.reused ? '浏览器已在运行，已切到前台' : '浏览器已启动，请在弹出的窗口完成扫码登录';
+      if (entry === 'creator' && r.navigation) {
+        message = r.navigation.requiresLogin
+          ? '已打开汽车头条登录页，登录后再次点击「发布 / 内容管理」进入后台'
+          : '已打开汽车头条创作中心，请按平台提示继续操作';
+      }
+      toast(message, 'ok');
+      if (!manualIdentity && r.login && r.login.state === 'logged_in') toast('检测到有效登录态：' + loginEvidence(r.login), 'ok');
       // 已登录会话不该停在登录页：后台送进创作者界面，成功/被踢回都明确告诉用户
       if (r.home && r.home.ok) toast('已进入创作者后台：' + r.home.url, 'ok');
       else if (r.home && r.home.landedLogin) toast('登录态已失效，窗口停在登录页，请重新扫码', 'warn');
@@ -6077,7 +7737,7 @@ async function actLogin(accId) {
     const r = await api('/api/accounts/' + accId + '/login');
     const l = r.login;
     if (!handleAccountMergeResponse(r)) {
-      if (l.state === 'logged_in') toast('已登录：' + (l.cookies || []).join(', '), 'ok');
+      if (l.state === 'logged_in') toast('已登录：' + loginEvidence(l), 'ok');
       else if (l.state === 'logged_out') toast('未登录，请点击「打开浏览器」扫码', 'warn');
       else toast(l.reason || '无法判断', 'warn');
     }
@@ -6092,10 +7752,56 @@ function needsDouyinCollectorRestart(accounts) {
   const adapter = S.meta && (S.meta.adapters || []).find(a => a.platform === 'douyin');
   return accounts.some(a => a.platform === 'douyin') && Number(adapter && adapter.version || 1) < 2;
 }
+function collectEngineInfo() {
+  const info = S.meta && S.meta.collectEngine;
+  if (!info) return { engine: 'native', mediaCrawler: null };
+  return info;
+}
+function mediaCrawlerReady() {
+  const info = collectEngineInfo();
+  return info.engine === 'mediacrawler' && info.mediaCrawler && info.mediaCrawler.available;
+}
 function requireCurrentCollector(accounts) {
+  // MediaCrawler 自己带各平台实现，不依赖抖音页内适配器版本；切到它就不再拦。
+  if (mediaCrawlerReady()) return true;
   if (!needsDouyinCollectorRestart(accounts)) return true;
   toast('抖音采集修复已安装，请关闭原 AccountHub 服务窗口并重新启动控制台，再进行采集或平台搜索', 'warn');
   return false;
+}
+function syncContentCollectEngineUI() {
+  const select = $('#contentCollectEngine');
+  const hint = $('#contentCollectEngineHint');
+  if (!select) return;
+  const info = collectEngineInfo();
+  select.value = info.engine === 'mediacrawler' ? 'mediacrawler' : 'native';
+  if (!hint) return;
+  if (info.engine === 'mediacrawler') {
+    const mc = info.mediaCrawler || {};
+    hint.textContent = mc.available ? 'MediaCrawler 可用' : 'MediaCrawler 未就绪：' + ((mc.missing || []).join('、') || '组件缺失');
+    hint.style.color = mc.available ? '' : '#b26a00';
+  } else {
+    hint.textContent = '当前用平台适配器采集';
+    hint.style.color = '';
+  }
+}
+async function onCollectEngineChange(event) {
+  const engine = event.target.value === 'mediacrawler' ? 'mediacrawler' : 'native';
+  const select = event.target;
+  select.disabled = true;
+  try {
+    const r = await api('/api/collect-engine', {
+      method: 'POST',
+      body: JSON.stringify({ engine, by: 'content-toolbar' }),
+    });
+    S.meta.collectEngine = Object.assign({}, S.meta.collectEngine || {}, r);
+    syncContentCollectEngineUI();
+    toast(engine === 'mediacrawler' ? '采集引擎已切换为 MediaCrawler' : '采集引擎已切回平台适配器', 'ok');
+  } catch (error) {
+    syncContentCollectEngineUI();
+    toast('切换采集引擎失败：' + (error.payload && error.payload.error || error.message), 'err');
+  } finally {
+    select.disabled = false;
+  }
 }
 
 async function actCollect(accId) {
@@ -6114,6 +7820,20 @@ async function actCollect(accId) {
   }
   await refreshSilently();
   if (S.drawerId === accId) openDrawer(accId);
+}
+
+/* 刚扫码登录成功后手动重新开始 24 小时「登录有效期」计时 */
+async function actLoginRefresh(accId) {
+  try {
+    await api('/api/accounts/' + encodeURIComponent(accId) + '/login-refresh', { method: 'POST', body: '{}' });
+    // 只重开计时，登录态要等巡检 / 扫码轮询复核，别承诺"已恢复登录"
+    toast('已重新计时，登录态待下次巡检确认', 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+    return;
+  }
+  await refreshSilently();
+  if (S.drawerId === accId) await openDrawer(accId);
 }
 
 async function actProfile(accId) {
@@ -6191,7 +7911,7 @@ async function actDelete(accId) {
 
 async function refreshSilently() {
   try {
-    const distSignature = accounts => JSON.stringify(accounts.map(a => [a.id, a.platform, a.nickname, a.rawNickname, (a.platformProfile || {}).name, a.group, a.loginState, a.deleted, a.archived]));
+    const distSignature = accounts => JSON.stringify(accounts.map(a => [a.id, a.platform, a.nickname, a.rawNickname, (a.platformProfile || {}).name, a.nameGroup, a.group, a.loginState, a.deleted, a.archived]));
     const oldDistSignature = S.view === 'distribute' ? distSignature(S.accounts) : '';
     const r = await api('/api/accounts');
     S.accounts = (r.accounts || []).map(normalizeAccountIdentity);
@@ -6209,9 +7929,12 @@ async function refreshSilently() {
       if (S.contentsQuery !== contentQueryParams()) await loadContents();
       else if (!S.contentsLoading && S.contents.length) {
         const accountMap = new Map(S.accounts.map(a => [a.id, a]));
-        S.contents = S.contents.map(c => contentRecordIdentity(c, accountMap));
-        renderContentTable(S.contents);
-        updateContentSelection();
+        const next = S.contents.map(c => contentRecordIdentity(c, accountMap));
+        // 数据本身必须更新（否则状态陈旧），但没变化就别整表重画：轮询每 20s 一次，重建几千行会周期性卡死
+        const changed = contentRowsSignature(next) !== contentRowsSignature(S.contents);
+        S.contents = next;
+        // 轮询重画后面不会再跑补链：没链接的行必须直接写「未自动获取」，否则会被重新标成永远转圈的「正在自动获取」
+        if (changed) { renderContentTable(S.contents, { autoFilling: false }); updateContentSelection(); }
       }
     }
   } catch (e) {}
@@ -6609,67 +8332,23 @@ function bindRestartService() {
 /* ================= 事件绑定 ================= */
 function bind() {
   document.addEventListener('click', e => {
+    if (e.target.closest('[data-account-platform-settings]')) {
+      e.preventDefault();
+      showAccountPlatformSettings();
+    }
+  });
+  window.addEventListener('proprietarychange', async () => {
+    await loadProprietaryConfig();
+    await refreshSilently();
+    pruneDistAccountsForProprietary();
+    if (S.view === 'distribute') { renderDistAccounts(); syncDistGuard(); }
+  });
+  document.addEventListener('click', e => {
     const button = e.target.closest('[data-platform-window]');
     if (button) openPlatformWindow(button.dataset.platformWindow, button.dataset.previewAccount);
   });
   $$('.nav-item').forEach((b) => b.addEventListener('click', () => { if (b.dataset.view) setView(b.dataset.view); }));
 
-  // 素材箱 → 一键分发（跨页拖拽）：拖瓦片时侧栏「一键分发」亮起，松手即跳转并填入
-  const navDistribute = $('.nav-item[data-view="distribute"]');
-  if (navDistribute) {
-    navDistribute.addEventListener('dragover', (e) => {
-      if (!hasMaterialPayload(e.dataTransfer)) return;
-      e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-      navDistribute.classList.add('drop-material');
-    });
-    navDistribute.addEventListener('dragleave', () => navDistribute.classList.remove('drop-material'));
-    navDistribute.addEventListener('drop', async (e) => {
-      if (!hasMaterialPayload(e.dataTransfer)) return;
-      e.preventDefault();
-      navDistribute.classList.remove('drop-material');
-      document.body.classList.remove('is-dragging-material');
-      const key = e.dataTransfer.getData(materialMime());
-      if (!key) return;
-      // 这一次的初值就是拖进来的素材，别再拿 localStorage 里的旧草稿盖掉它
-      S.distDraftRestored = true;
-      setView('distribute');
-      await fillDistFromMaterial(key, 'auto');
-    });
-  }
-
-  // 分发页的素材箱抽屉：点/回车直接填入，拖出去按落点决定用途
-  $('#btnDistMaterial').addEventListener('click', () => toggleDistMaterialBox());
-  $('#btnDistMaterialRefresh').addEventListener('click', refreshDistMaterial);
-  $('#distMaterialSearch').addEventListener('input', renderDistMaterialGrid);
-  $('#distMaterialType').addEventListener('change', renderDistMaterialGrid);
-  const materialGrid = $('#distMaterialGrid');
-  materialGrid.addEventListener('click', (e) => {
-    const tile = e.target.closest('[data-dist-material]');
-    if (tile) fillDistFromMaterial(tile.dataset.distMaterial, 'auto');
-  });
-  materialGrid.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    const tile = e.target.closest('[data-dist-material]');
-    if (!tile) return;
-    e.preventDefault();
-    fillDistFromMaterial(tile.dataset.distMaterial, 'auto');
-  });
-  materialGrid.addEventListener('dragstart', (e) => {
-    const tile = e.target.closest('[data-dist-material]');
-    if (!tile || !e.dataTransfer) return e.preventDefault();
-    e.dataTransfer.setData(materialMime(), tile.dataset.distMaterial);
-    const title = tile.querySelector('.material-tile-caption b');
-    e.dataTransfer.setData('text/plain', title ? title.textContent : '');
-    e.dataTransfer.effectAllowed = 'copy';
-    document.body.classList.add('is-dragging-material');
-  });
-  materialGrid.addEventListener('dragend', () => document.body.classList.remove('is-dragging-material'));
-  // 收件箱那边采集/入库后，抽屉开着就跟着刷新，不用手动点刷新
-  document.addEventListener('accounthub:inbox-loaded', () => {
-    const box = $('#distMaterialBox');
-    if (box && !box.classList.contains('hidden')) refreshDistMaterial();
-  });
   $('#btnNewAccount').addEventListener('click', openModal);
   // 爆款内容：点击行展开详情
   $('#topTable').addEventListener('click', (e) => {
@@ -6760,7 +8439,8 @@ function bind() {
     const v = e.target.value;
     if (S.view === 'content') {
       $('#contentSearch').value = v;
-      loadContents();
+      // 内容页和 #contentSearch 走同一份 260ms debounce，别每敲一个字符就查一次几千条
+      scheduleContentSearch();
     } else {
       if (S.view !== 'accounts') setView('accounts');
       S.accountQuery = v;
@@ -6790,6 +8470,7 @@ function bind() {
   });
 
   // 同名跨平台分组：组头按钮 + 组内行内操作
+  bindAccountGroupDrag();
   $('#ipGroups').addEventListener('click', (e) => {
     const ipBtn = e.target.closest('[data-ipact]');
     if (ipBtn) {
@@ -6811,7 +8492,9 @@ function bind() {
     if (!b || !b.dataset.acc) return;
     const id = b.dataset.acc;
     const act = b.dataset.act;
+    if (act === 'platform-settings') showAccountPlatformSettings();
     if (act === 'open') actOpen(id);
+    if (act === 'creator') actOpen(id, 'creator');
     if (act === 'close') actClose(id);
     if (act === 'login') actLogin(id);
     if (act === 'collect') actCollect(id);
@@ -6836,8 +8519,18 @@ function bind() {
     if (e.target.closest('[data-watch-go]')) setView('accounts');
   });
 
-  // 平台同步关系：只有点这里才会查平台（发布链路不再查），一轮可能要几十分钟
-  $('#btnSyncRefresh')?.addEventListener('click', runSyncRefreshNow);
+  // 平台同步关联关系：手工维护「源账号 → 目标账号」，分发时据此跳过目标账号
+  $('#btnAssocAdd')?.addEventListener('click', addAssociation);
+  $('#assocList')?.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-assoc-row]');
+    if (!row) return;
+    if (e.target.closest('[data-assoc-delete]')) deleteAssociation(row.dataset.assocRow);
+  });
+  $('#assocList')?.addEventListener('change', (e) => {
+    const row = e.target.closest('[data-assoc-row]');
+    if (!row || !e.target.matches('[data-assoc-toggle]')) return;
+    toggleAssociation(row.dataset.assocRow, e.target.checked);
+  });
 
   // 勾选账号：导出主页链接/复制链接的输入来源
   $('#ipGroups').addEventListener('change', (e) => {
@@ -6851,14 +8544,22 @@ function bind() {
   $('#btnClearPick').addEventListener('click', clearAccountPick);
 
   // 抽屉内操作
+  $('#drawer').addEventListener('submit', e => {
+    const form = e.target.closest('[data-account-settings]');
+    if (form) { e.preventDefault(); saveAccountSettings(form); }
+  });
   $('#drawer').addEventListener('click', (e) => {
     const b = e.target.closest('[data-drawer]');
     if (!b || !S.drawerId) return;
     const act = b.dataset.drawer;
     const id = S.drawerId;
+    if (act === 'platform-settings') { closeDrawer(); showAccountPlatformSettings(); }
     if (act === 'open') actOpen(id);
+    if (act === 'creator') actOpen(id, 'creator');
+    if (act === 'login-page') actOpen(id, 'login');
     if (act === 'close') actClose(id);
     if (act === 'collect') actCollect(id);
+    if (act === 'login-refresh') actLoginRefresh(id);
     if (act === 'probe') actProbe(id);
     if (act === 'profile') actProfile(id);
     if (act === 'seed') actSeed(id);
@@ -6905,17 +8606,75 @@ function bind() {
   });
   $('#btnContentExport').addEventListener('click', () => exportContents(false));
   $('#btnContentExportSelected').addEventListener('click', () => exportContents(true));
+  $('#btnContentDeleteLinkless').addEventListener('click', () => deleteLinklessContents([...S.contentSelected]));
+  // 「清空勾选」在工具栏里、不在 #contentTable 内，所以委托绑在它的父容器上（只绑这一次）。
+  // 空结果时它是唯一的取消入口：分页条连同「取消全选」都不渲染，表格里也没有行可点
+  $('#contentSelectionHint').parentElement.addEventListener('click', e => {
+    if (!e.target.closest('[data-content-clear-selection]')) return;
+    S.contentSelected.clear();
+    updateContentSelection();
+  });
   $('#contentTable').addEventListener('change', e => {
+    if (e.target.matches('[data-content-page-size]')) {
+      // 每页条数：白名单校验后记忆，回到第 1 页（同一份结果，不重查接口）
+      const size = Number(e.target.value);
+      S.contentsPageSize = CONTENT_PAGE_SIZES.includes(size) ? size : CONTENT_PAGE_SIZE_DEFAULT;
+      S.contentsPage = 1;
+      try { localStorage.setItem(CONTENT_PAGE_SIZE_KEY, String(S.contentsPageSize)); } catch (err) { /* 隐私模式下忽略 */ }
+      reRenderContentPage();
+      // 新露出来的行还没补过分享链接：跟翻页一样补一次（内部有 S.contentsLinksPending 守卫，不会并发刷请求）
+      fillContentLinksForPage();
+      return;
+    }
     const row = e.target.closest('[data-content-select]');
     if (row) {
       if (row.checked) S.contentSelected.add(row.dataset.contentSelect); else S.contentSelected.delete(row.dataset.contentSelect);
     } else if (e.target.id === 'selectAllContents') {
-      S.contentSelected = e.target.checked ? new Set(S.contents.map(c => c.id)) : new Set();
-      $$('[data-content-select]', $('#contentTable')).forEach(input => { input.checked = e.target.checked; });
+      // 表头全选 = 本页全选：只影响当前页的行，全量勾选仍可通过逐页勾选累积
+      const pageIds = contentPageRows(S.contents).map(c => c.id);
+      if (e.target.checked) pageIds.forEach(id => S.contentSelected.add(id));
+      else pageIds.forEach(id => S.contentSelected.delete(id));
     } else return;
     updateContentSelection();
   });
   $('#contentTable').addEventListener('click', async e => {
+    // 全选 / 取消全选当前结果（跨页勾选的一次性入口；表头复选框仍只作用于本页）
+    const bulkBtn = e.target.closest('[data-content-select-all]');
+    if (bulkBtn) {
+      const allIds = S.contents.map(c => c.id);
+      const allPicked = allIds.length > 0 && S.contentSelected.size >= allIds.length;
+      S.contentSelected = allPicked ? new Set() : new Set(allIds);
+      updateContentSelection(); // 内部会带上按钮文案与表头三态
+      return;
+    }
+    const pageBtn = e.target.closest('[data-content-page]');
+    if (pageBtn) {
+      // 翻页只切前端切片，不重新请求 /api/contents
+      const raw = pageBtn.dataset.contentPage;
+      const target = raw === 'prev' ? S.contentsPage - 1 : raw === 'next' ? S.contentsPage + 1 : Number(raw);
+      if (!Number.isFinite(target)) return;
+      S.contentsPage = target; // 越界由 renderContentTable() 夹取
+      reRenderContentPage();
+      fillContentLinksForPage();
+      return;
+    }
+    // 行内删除：只出现在没有作品/分享链接的记录上
+    const deleteBtn = e.target.closest('[data-content-delete]');
+    if (deleteBtn) {
+      e.preventDefault();
+      await deleteLinklessContents([deleteBtn.dataset.contentDelete]);
+      return;
+    }
+    // 点作品/分享链接（或「三屏打开」按钮）：在账号自己的浏览器里同时开
+    // 创作者中心后台 / 客户端前台 / 百度时间 三个窗口（后台只认该 profile 的登录 Cookie）。
+    // 带修饰键时不动，交给浏览器原生行为——用本机浏览器打开这条链接本身。
+    const panelsEntry = e.target.closest('[data-content-panels]');
+    if (panelsEntry) {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button > 0) return;
+      e.preventDefault();
+      await openContentPanels(panelsEntry.dataset.contentPanels);
+      return;
+    }
     const button = e.target.closest('[data-copy-link]');
     if (!button) return;
     const copied = await copyText(button.dataset.copyLink);
@@ -6967,6 +8726,16 @@ function bind() {
     renderContentFilters();
   });
 
+  // 表格维度显示：勾选=显示。隐藏走 hidden 属性，不重新请求数据、不重画表格
+  renderContentColumnOptions();
+  $('#filterColumns').addEventListener('change', e => {
+    const col = e.target.dataset.contentColumn;
+    if (col) { setContentColumnVisible(col, e.target.checked); return; }
+    const group = e.target.dataset.contentColumnGroup;
+    if (group) setContentColumnGroupVisibility(group, e.target.checked);
+  });
+  $('#btnContentColumnsAll').addEventListener('click', () => commitContentHiddenColumns(new Set()));
+
   document.addEventListener('click', e => {
     $$('.content-multiselect[open]').forEach(el => { if (!el.contains(e.target)) el.open = false; });
   });
@@ -6995,12 +8764,11 @@ function bind() {
     });
   }
   syncContentDateUI();
-  let timer = null;
-  $('#contentSearch').addEventListener('input', () => {
-    invalidateContentQuery();
-    clearTimeout(timer);
-    timer = setTimeout(loadContents, 260);
-  });
+  $('#contentSearch').addEventListener('input', scheduleContentSearch);
+  const collectEngineSelect = $('#contentCollectEngine');
+  if (collectEngineSelect) {
+    collectEngineSelect.addEventListener('change', onCollectEngineChange);
+  }
 
   // 到平台按需搜索：本地没有的历史作品，用关键词去平台逐页取（不落全量）
   $('#btnContentRefreshAll').addEventListener('click', refreshAllContents);
@@ -7121,45 +8889,12 @@ function bind() {
     propSwitch.addEventListener('change', (e) => setProprietaryEnabled(e.currentTarget.checked));
   }
 
-  /* ---- 来自收件箱的待确认篮子：切条 / 清空 ---- */
-  const basketBox = $('#distBasket');
-  if (basketBox) {
-    basketBox.addEventListener('click', (e) => {
-      const chip = e.target.closest('[data-basket]');
-      if (chip) {
-        const i = Number(chip.dataset.basket);
-        if (i !== S.distBasketIndex) openBasketIndex(i);
-        return;
-      }
-      if (e.target.closest('#btnBasketPrev')) {
-        if (S.distBasketIndex > 0) openBasketIndex(S.distBasketIndex - 1);
-        return;
-      }
-      if (e.target.closest('#btnBasketNext')) {
-        if (S.distBasketIndex < S.distBasket.length - 1) openBasketIndex(S.distBasketIndex + 1);
-        return;
-      }
-      if (e.target.closest('#btnBasketClear')) {
-        const left = S.distBasket.filter((r) => !r.submitted).length;
-        if (left && !confirm(`清空 ${left} 条未提交的待确认内容？收件箱里的记录会保留，可再次同步。`)) return;
-        clearDistBasket();
-        toast('已清空待确认列表，表单内容保留', 'ok');
-      }
-    });
-  }
-
   $('#distModes').addEventListener('change', (e) => {
     const card = e.target.closest('.mode-card');
-    if (!card) return;
-    S.distMode = card.dataset.mode;
-    $$('#distModes .mode-card').forEach((c) => c.classList.toggle('active', c === card));
-    syncDistGuard();
+    if (!card || !card.dataset.goal) return;
+    setDistGoal(card.dataset.goal);
   });
 
-  // 分步断点：默认空串 = 不自动停，行为与加这个下拉之前完全一致
-  $('#distBreakAt')?.addEventListener('change', (e) => {
-    S.distBreakAt = String(e.target.value || '');
-  });
 
   // 内容类型：视频 / 图文
   $('#distTypes').addEventListener('change', (e) => {
@@ -7172,8 +8907,9 @@ function bind() {
   // 封面区的独立投放：只接图片，且会截断冒泡，不改动外层判定
   setupCoverDrop();
   setupDistMediaPreviews();
+  setupArticleImagePicker();
   ensureDistArticleEditor();
-  $('#distImportWord')?.addEventListener('click', () => $('#distWordFile').click());
+  $('#distImportWord')?.addEventListener('click', () => openFilePicker('#distWordFile', { label: 'Word 文档' }));
   $('#distWordFile')?.addEventListener('change', async event => { await importArticleWord(event.target.files[0]); event.target.value = ''; });
   $('#distPasteArticle')?.addEventListener('click', async () => {
     const selection = captureDistArticleSelection();
@@ -7195,16 +8931,12 @@ function bind() {
   $('#distDesc').addEventListener('paste', pasteArticle);
   $('#distArticlePreview').addEventListener('paste', pasteArticle);
 
-  // 内容变化 → 存草稿 + 自动重新适配（不用每次手点预览）
+  // 内容变化时自动重新适配。
   ['#distTitle', '#distDesc', '#distTopics'].forEach((sel) => {
     const el = $(sel);
     if (!el) return;
-    el.addEventListener('input', () => {
-      saveDraft();
-      scheduleAutoPreview();
-    });
+    el.addEventListener('input', scheduleAutoPreview);
   });
-  $('#distSchedule').addEventListener('change', saveDraft);
   // 选文件后刷新文件名、重跑规格校验、刷新守卫状态
   // 封面 >10MB 时先在前端压到 10MB 以内再写回对应槽（写回那次 change 由 coverWriteBack 跳过压缩）
   $('#distVideo').addEventListener('change', async () => {
@@ -7238,6 +8970,8 @@ function bind() {
       S.coversMeta[slot] = await probeImageFile(f);
       syncPrimaryCover();
       renderCoverPanel();
+      // 只放了竖版而平台要横版时，现场裁一张横版补上（本地识图取景）
+      await autoFillMissingCover();
       await refreshMediaCheck();
       notifyCoverGuidance();
       scheduleAutoPreview();
@@ -7268,6 +9002,19 @@ function bind() {
     if (!remove) return;
     const index = Number(remove.dataset.removeDistImage);
     setInputFiles('#distImages', Array.from($('#distImages').files || []).filter((file, i) => i !== index));
+  });
+  /* 整块选择区都能点开选择框。
+     以前只有原生「选择文件」按钮那一小块热区，点在标签文案、虚线框留白、文件名上
+     全都毫无反应——用户看到的就是"点了添加图片，文件管理器没出来"。
+     这里只兜底"没点到任何原生控件"的空白点击，输入框/标签自己的点击不动（避免一次点击弹两次）。 */
+  [
+    ['#distImageBox', '#distImages', '图片'],
+    ['#distVideoBox', '#distVideo', '视频'],
+  ].forEach(([box, sel, label]) => {
+    $(box)?.addEventListener('click', (event) => {
+      if (event.target.closest('input, label, button, a, video, #distImagesPreview, #distVideoPreview')) return;
+      openFilePicker(sel, { label, quiet: true });
+    });
   });
 
   SchedulePicker.init(document, syncDistGuard);
@@ -7300,10 +9047,26 @@ function bind() {
     S.distAccountQuery = e.target.value;
     renderDistAccounts();
   });
-  $('#distAccountPlatform').addEventListener('change', e => {
-    S.distAccountPlatform = e.target.value;
-    renderDistAccounts();
-  });
+  const bindDistAccountDim = (selector, key, dataKey) => {
+    $(selector).addEventListener('click', (event) => {
+      const chip = event.target.closest(`[${dataKey}]`);
+      if (!chip) return;
+      const value = chip.getAttribute(dataKey);
+      // 点「全部组别 / 全部平台」= 清空该维度；其余 chip 多选切换
+      if (!value) S[key] = [];
+      else {
+        const next = new Set(S[key]);
+        if (next.has(value)) next.delete(value); else next.add(value);
+        S[key] = [...next];
+      }
+      renderDistAccounts();
+      // chips 会随渲染重建，把键盘焦点还给刚点的那个
+      const again = $$(`${selector} [${dataKey}]`).find(el => el.getAttribute(dataKey) === value);
+      if (again) again.focus({ preventScroll: true });
+    });
+  };
+  bindDistAccountDim('#distGroupChips', 'distAccountGroups', 'data-dist-group');
+  bindDistAccountDim('#distPlatformChips', 'distAccountPlatforms', 'data-dist-platform');
   $('#distAccountsPicked').addEventListener('change', e => {
     S.distAccountsPicked = e.target.checked;
     renderDistAccounts();
@@ -7388,8 +9151,10 @@ function bind() {
     else delete S.distOverrides[pid];
   });
 
-  // 任务表格：展开步骤 / 重试单个账号 / 人工确认已完成
+  // 任务表格：展开步骤 / 重试单个账号 / 人工确认已完成 / 自校验报告 / 立即回查
   ['distJobTable', 'historyJobTable'].forEach(id => $('#' + id).addEventListener('click', (e) => {
+    const takeover = e.target.closest('[data-takeover]');
+    if (takeover) { takeoverDistItem(takeover); return; }
     const s = e.target.closest('[data-steps]');
     if (s) {
       const row = document.getElementById(s.dataset.steps);
@@ -7398,6 +9163,16 @@ function bind() {
       row.classList.toggle('hidden', !willOpen);
       s.textContent = `${s.dataset.count || ''} 步 ${willOpen ? '▴' : '▾'}`;
       s.classList.toggle('active', willOpen);
+      return;
+    }
+    const valBtn = e.target.closest('[data-validation]');
+    if (valBtn) {
+      openValidationReport(valBtn.dataset.validation);
+      return;
+    }
+    const recheck = e.target.closest('[data-recheck]');
+    if (recheck) {
+      recheckDistItem(recheck.dataset.recheck, recheck);
       return;
     }
     const confirmed = e.target.closest('[data-confirm]');
@@ -7409,6 +9184,16 @@ function bind() {
     if (!b) return;
     retryDistItem(b.dataset.retry);
   }));
+
+  // 自校验报告弹层：关闭 / 重新自检 / 点遮罩关闭
+  $('#validationClose')?.addEventListener('click', closeValidation);
+  $('#btnValidationClose')?.addEventListener('click', closeValidation);
+  $('#validationMask')?.addEventListener('click', (e) => {
+    if (e.target === $('#validationMask')) closeValidation();
+  });
+  $('#btnValidationRecheck')?.addEventListener('click', (e) => {
+    recheckDistItem(e.currentTarget.dataset.validationAccount || S.validationAccountId, e.currentTarget);
+  });
 
   // 任务历史：加载详情 / 删除单条记录
   $('#distHistory').addEventListener('click', (e) => {
@@ -7463,16 +9248,21 @@ function bind() {
 
 /* ================= 启动 ================= */
 (async function init() {
+  // 清理旧版自动保存的分发草稿。
+  try { localStorage.removeItem('ah_dist_draft_v1'); } catch (e) {}
   try {
     S.meta = await api('/api/meta');
+    syncContentCollectEngineUI();
     $('#engineInfo').innerHTML = S.meta.engine
       ? `内核：${esc(S.meta.engine.kind)} · ${esc(S.meta.engine.fullVersion || '启动时检测版本')}<br/>端口：127.0.0.1:5178`
       : '未找到浏览器内核';
     await loadAccounts();
     loadWatch({ silent: true });
+    refreshStageDefs(); // 阶段定义（不阻塞首屏，失败退回 id 显示）
     restoreIdentitySync();
     bind();
-    setView('overview');
+    setView(location.hash === '#accounts' ? 'accounts' : 'overview');
+    if (location.hash === '#accounts') $('#accountPlatformSettings').open = true;
     syncPendingIdentities();
     // 关闭/离开控制台页面 = 这一轮发布结束：告诉服务端归档分界线，供腾讯文档同步使用
     const notifyClose = () => {
@@ -7491,6 +9281,8 @@ function bind() {
     window.addEventListener('pagehide', notifyClose);
     // Continue pending identity sync even when another console page is selected.
     setInterval(async () => {
+      // 页面在后台时不做任何轮询：既省资源，也避免用户切回来时看到一次巨大的重绘抖动
+      if (document.visibilityState !== 'visible') return;
       if (S.identityPollBusy) return;
       S.identityPollBusy = true;
       try {
@@ -7498,7 +9290,7 @@ function bind() {
         await syncPendingIdentities();
         if (S.view === 'content') await refreshRecordedContents();
       } finally { S.identityPollBusy = false; }
-    }, 6000);
+    }, 20000);
   } catch (e) {
     document.body.innerHTML = `<div style="padding:40px;font-family:sans-serif">初始化失败：${esc(e.message)}<br/>请确认服务已启动：node server.js</div>`;
   }

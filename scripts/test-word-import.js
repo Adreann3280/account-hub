@@ -49,12 +49,12 @@ function zip(entries) {
   return Buffer.concat([...local, directory, end]);
 }
 
-function packageEntries({ body = paragraph('Fixture article'), relationships = [], images = [], types = '' } = {}) {
+function packageEntries({ body = paragraph('Fixture article'), relationships = [], images = [], types = '', styles = '' } = {}) {
   return [
     { name: '[Content_Types].xml', data: XML + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="svg" ContentType="image/svg+xml"/><Default Extension="emf" ContentType="image/x-emf"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' + types + '</Types>' },
     { name: '_rels/.rels', data: XML + '<Relationships xmlns="' + PACKAGE + '"><Relationship Id="doc" Type="' + R + '/officeDocument" Target="word/document.xml"/></Relationships>' },
     { name: 'word/document.xml', data: XML + '<w:document xmlns:w="' + W + '" xmlns:r="' + R + '" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>' + body + '</w:body></w:document>' },
-    { name: 'word/styles.xml', data: XML + '<w:styles xmlns:w="' + W + '"><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style></w:styles>' },
+    { name: 'word/styles.xml', data: XML + '<w:styles xmlns:w="' + W + '"><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style>' + styles + '</w:styles>' },
     { name: 'word/_rels/document.xml.rels', data: XML + '<Relationships xmlns="' + PACKAGE + '"><Relationship Id="styles" Type="' + R + '/styles" Target="styles.xml"/>' + relationships.map(rel => '<Relationship Id="' + rel.id + '" Type="' + R + '/' + (rel.type || 'image') + '" Target="' + escape(rel.target) + '"' + (rel.external ? ' TargetMode="External"' : '') + '/>').join('') + '</Relationships>' },
     ...images.map(image => ({ name: 'word/media/' + image.name, data: image.data || PNG })),
   ];
@@ -81,6 +81,17 @@ const rejects = (buffer, code, filename = 'fixture.docx') => assert.rejects(impo
     assert.ok(Array.isArray(result.messages));
     const plain = await importWord(docx({ body: paragraph('纯文字段落') }), { filename: 'text.docx' });
     assert.equal(plain.html, '<p>纯文字段落</p>');
+    const indented = (properties, body) => '<w:p><w:pPr>' + properties + '</w:pPr>' + text(body) + '</w:p>';
+    const indentResult = await importWord(docx({
+      styles: '<w:style w:type="paragraph" w:styleId="Base"><w:name w:val="Base"/><w:pPr><w:ind w:firstLineChars="200"/></w:pPr></w:style>' +
+        '<w:style w:type="paragraph" w:styleId="Derived"><w:name w:val="Derived"/><w:basedOn w:val="Base"/></w:style>',
+      body: indented('<w:ind w:firstLine="420"/>', '磅值缩进') +
+        indented('<w:ind w:firstLineChars="200" w:firstLine="360"/>', '字符缩进') +
+        indented('<w:pStyle w:val="Derived"/>', '样式继承') +
+        indented('<w:pStyle w:val="Derived"/><w:ind w:firstLine="0"/>', '取消缩进') + paragraph('普通段落'),
+    }));
+    assert.equal(indentResult.html, '<p style="text-indent:21pt">磅值缩进</p><p style="text-indent:2em">字符缩进</p>' +
+      '<p style="text-indent:2em">样式继承</p><p>取消缩进</p><p>普通段落</p>');
     const rich = await importWord(docx({ body: '<w:p><w:r><w:rPr><w:b/><w:u w:val="single"/><w:i/></w:rPr><w:t>加粗下划线斜体</w:t></w:r></w:p>' }));
     assert.match(rich.html, /<strong>/); assert.match(rich.html, /<u>/); assert.match(rich.html, /<em>/);
     assert.match(rich.html, /加粗下划线斜体/);
@@ -129,7 +140,7 @@ const rejects = (buffer, code, filename = 'fixture.docx') => assert.rejects(impo
     console.log('PASS Word security: external network/local images are not read; missing/unsupported images fail; active HTML and link schemes are sanitized.');
 
     await rejects(Buffer.alloc(0), 'WORD_INPUT_INVALID');
-    await rejects(Buffer.alloc(25 * 1024 * 1024 + 1), 'WORD_INPUT_LIMIT');
+    await rejects(Buffer.alloc(100 * 1024 * 1024 + 1), 'WORD_INPUT_LIMIT');
     await rejects(Buffer.from('old doc'), 'WORD_LEGACY_UNSUPPORTED', 'legacy.doc');
     await rejects(Buffer.from('macro document'), 'WORD_FORMAT_UNSUPPORTED', 'unsafe.docm');
     await rejects(Buffer.from('not a ZIP'), 'WORD_DOCX_INVALID');
@@ -152,10 +163,10 @@ const rejects = (buffer, code, filename = 'fixture.docx') => assert.rejects(impo
     await rejects(docx({ body: '<w:p>' + drawing('same').repeat(21) + '</w:p>', relationships: [{ id: 'same', target: 'media/one.png' }], images: [{ name: 'one.png' }] }), 'WORD_IMAGE_LIMIT');
     await rejects(zip([...normal, { name: 'word/media/large.png', data: PNG, declared: 10 * 1024 * 1024 + 1 }]), 'WORD_PART_LIMIT');
     await rejects(zip([...normal, { name: 'word/large.xml', data: '<a/>', declared: 8 * 1024 * 1024 + 1 }]), 'WORD_PART_LIMIT');
-    await rejects(zip([...normal, { name: 'word/zip-bomb.bin', data: 'small', declared: 65 * 1024 * 1024 }]), 'WORD_ZIP_LIMIT');
+    await rejects(zip([...normal, { name: 'word/zip-bomb.bin', data: 'small', declared: 161 * 1024 * 1024 }]), 'WORD_ZIP_LIMIT');
     await rejects(zip([...normal, ...Array.from({ length: 2000 }, (_, i) => ({ name: 'unused/' + i, data: '' }))]), 'WORD_ZIP_LIMIT');
     await rejects(docx({ body: paragraph('x'.repeat(2 * 1024 * 1024 + 1)) }), 'WORD_TEXT_LIMIT');
-    console.log('PASS Word limits: 25MB input, 64MB expansion, 2000 entries, 8MB XML, 10MB images, 20 files/occurrences and 2MB text are bounded.');
+    console.log('PASS Word limits: 100MB input, 160MB expansion, 2000 entries, 8MB XML, 10MB images, 20 files/occurrences and 2MB text are bounded.');
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     const absolute = path.resolve(temp);

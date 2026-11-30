@@ -11,6 +11,7 @@ const dependencies = {
   './platforms': require('../lib/platforms'), './authlike': require('../lib/authlike'),
   './kuaishou': kuaishou, './browser': {}, './store': {}, './douyin': require('../lib/douyin'),
   './sohu': {}, './yiche': {}, './collect-policy': require('../lib/collect-policy'),
+  './content-interaction': require('../lib/content-interaction'),
 };
 const sandbox = {
   module: { exports: {} },

@@ -2,8 +2,8 @@
 (function () {
   const MARKER = /【图片\s+(\d+)】/g;
   const marker = id => '【图片 ' + id + '】';
-  const MAX_CLIPBOARD = 25 * 1024 * 1024;
-  const MAX_WORD_HTML = 80 * 1024 * 1024;
+  const MAX_CLIPBOARD = 100 * 1024 * 1024;
+  const MAX_WORD_HTML = 160 * 1024 * 1024;
   const imageFile = file => /^image\/(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file.type || '') || /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name || '');
   const textOf = blocks => blocks.filter(block => block.type === 'text').map(block => block.text).join('');
   const TEXT_TAGS = new Set('p div span b strong i em u s strike del a code sup sub font ul ol li table tbody thead tfoot tr td th h1 h2 h3 h4 h5 h6 pre blockquote br hr section article main figure figcaption'.split(' '));
@@ -142,12 +142,45 @@
     try { return decodeURIComponent(String(value).split(/[\\/]/).pop().split(/[?#]/)[0]).toLowerCase(); }
     catch (_) { return ''; }
   }
+  // 声明的 MIME / 扩展名经常与真实字节不符（第三方编辑器导出的 data: URL、CDN 协商返回的格式），
+  // 这里只读前 64 字节按魔数判定，规则与服务端 lib/upload-safety.js 保持一致。
+  const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif' };
+  const UUID_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  function sniffImage(bytes) {
+    const view = (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || [])).subarray(0, 64);
+    const ascii = (start, end) => String.fromCharCode(...view.subarray(start, Math.min(end, view.length)));
+    if (view.length >= 8 && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e && view[3] === 0x47 &&
+      view[4] === 0x0d && view[5] === 0x0a && view[6] === 0x1a && view[7] === 0x0a) return 'png';
+    if (view.length >= 3 && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff) return 'jpg';
+    if (view.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) return 'gif';
+    if (view.length >= 2 && ascii(0, 2) === 'BM') return 'bmp';
+    if (view.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'webp';
+    if (view.length >= 12 && ascii(4, 8) === 'ftyp' && /avif|avis/.test(ascii(8, 64))) return 'avif';
+    return null;
+  }
+  const cleanStem = value => value.replace(/["\\/:*?<>|\u0000-\u001f]/g, '').replace(/[.\s]+$/, '').trim();
+  function imageStem(name) {
+    const file = String(name || '').split(/[\\/]/).pop().replace(/[?#].*$/, '').trim();
+    if (!file) return '';
+    const dot = file.lastIndexOf('.');
+    // blob: URL 的末段是没有扩展名的 UUID，不是可读文件名，直接回落。
+    if (dot < 0) return UUID_NAME.test(file) ? '' : cleanStem(file);
+    return cleanStem(file.slice(0, dot));
+  }
+  // 以真实字节生成 File：扩展名与 MIME 都来自魔数，不再沿用声明类型。
+  async function imageFileFromBlob(blob, { number = 1, preferredName = '' } = {}) {
+    const format = sniffImage(new Uint8Array(await blob.slice(0, 64).arrayBuffer()));
+    if (!format) throw new Error('图片「第 ' + number + ' 张」的内容不是有效的 PNG、JPG、GIF、WebP、BMP 或 AVIF 图片，请换一张图片后重试。');
+    return new File([blob], (imageStem(preferredName) || 'article-image-' + number) + '.' + format, { type: IMAGE_MIME[format] });
+  }
+  // 剪贴板 / 拖入的原始 File 也过同一条魔数归一化：可读原文件名保留 stem，否则用 clipboard-<n>，
+  // 不要落成 article-image- 这种内部名（那是仓库内部产物才用的兜底）。
+  const asImageFile = (file, index) => imageFileFromBlob(file, { number: index + 1, preferredName: imageStem(file.name) || 'clipboard-' + index });
   async function dataFile(src, number) {
     if (!/^data:image\/(?:png|jpe?g|gif|webp|bmp|avif)(?:;|,)/i.test(src)) throw new Error('粘贴内容含不支持的图片格式，请改用 PNG、JPG 或 WebP。');
     if (src.length > 90 * 1024 * 1024) throw new Error('粘贴图片过大，请先压缩图片后重试。');
-    const response = await fetch(src), blob = await response.blob();
-    const ext = blob.type.split('/')[1].replace('jpeg', 'jpg') || 'png';
-    return new File([blob], 'article-image-' + number + '.' + ext, { type: blob.type });
+    const response = await fetch(src);
+    return imageFileFromBlob(await response.blob(), { number });
   }
   async function validatePictures(images) {
     for (const file of images) {
@@ -164,7 +197,7 @@
   }
   async function fromHTML(html, { files = [], maxHTML = MAX_CLIPBOARD } = {}) {
     const limit = Math.min(MAX_WORD_HTML, Number.isFinite(maxHTML) ? maxHTML : MAX_CLIPBOARD);
-    if (String(html).length > limit) throw new Error(limit > MAX_CLIPBOARD ? 'Word识别结果过大，请压缩图片或拆分文档；原正文已保留。' : '粘贴图文超过25MB，请拆分内容或导入.docx，原正文已保留。');
+    if (String(html).length > limit) throw new Error(limit > MAX_CLIPBOARD ? 'Word识别结果过大，请压缩图片或拆分文档；原正文已保留。' : '粘贴图文超过100MB，请拆分内容或导入.docx，原正文已保留。');
     const doc = new DOMParser().parseFromString(String(html), 'text/html');
     cleanDOM(doc.body, true);
     const parts = contentParts(doc.body, Array.from(doc.body.querySelectorAll('*')).filter(node => ['IMG', 'V:IMAGEDATA'].includes(node.tagName.toUpperCase())))
@@ -182,20 +215,22 @@
       else {
         let matched = available.findIndex((candidate, i) => !used.has(i) && basename(candidate.name) && basename(candidate.name) === basename(src));
         if (matched < 0 && available.length === external.length) matched = external.indexOf(src || part);
-        if (matched >= 0 && !used.has(matched)) { file = available[matched]; used.add(matched); }
+        // 命中的剪贴板图片同样按魔数重命名，声明类型不可信。
+        if (matched >= 0 && !used.has(matched)) { file = await asImageFile(available[matched], images.length); used.add(matched); }
         else {
           if (/^file:/i.test(src) || !src) throw new Error('此处图片只有本机文件路径，剪贴板未提供图片数据。浏览器不能读取 file:/// 图片；请将图片文件一起拖入，或将 Word 另存为 .docx 后导入。原正文已保留。');
           let url;
           try { url = new URL(src, location.href); } catch (_) { throw new Error('图片地址无效，原正文已保留，请重新复制图片。'); }
           if (!['http:', 'https:', 'blob:'].includes(url.protocol)) throw new Error('图片地址不受支持，请改为粘贴图片文件或导入 .docx。');
           if (url.origin === location.origin && url.pathname.startsWith('/api/')) throw new Error('接口地址不能作为粘贴图片，请复制图片本身或导入.docx。');
+          let blob;
+          // 只把网络 / 跨域失败改写成提示；格式错误的文案必须原样透出，否则用户只看到「读不到图片」。
           try {
             const response = await fetch(url.href, { signal: AbortSignal.timeout(15000), credentials: 'omit' });
             if (!response.ok) throw new Error('HTTP ' + response.status);
-            const blob = await response.blob();
-            if (!/^image\/(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(blob.type)) throw new Error('不是可用的图片文件');
-            file = new File([blob], basename(url.pathname) || 'article-image-' + (images.length + 1) + '.png', { type: blob.type });
+            blob = await response.blob();
           } catch (_) { throw new Error('无法读取图文中的图片（可能受跨域或登录限制）。原正文已保留，请改用图片文件或导入 .docx。'); }
+          file = await imageFileFromBlob(blob, { number: images.length + 1, preferredName: basename(url.pathname) });
         }
       }
       if (src) resolved.set(src, file);
@@ -203,8 +238,11 @@
       images.push(new File([file], file.name, { type: file.type, lastModified: file.lastModified }));
       output.push({ type: 'image', imageIndex: images.length - 1 });
     }
+    // 正文里没有可定位的图片位置时，附件图片按顺序追加，同样按真实字节归一化。
     if (!pictureParts.length) for (const file of available) {
-      images.push(file); output.push({ type: 'image', imageIndex: images.length - 1 });
+      const index = images.length;
+      images.push(await asImageFile(file, index));
+      output.push({ type: 'image', imageIndex: index });
     }
     if (images.length > 20) throw new Error('每篇文章最多 20 张图片，请拆分后再导入。');
     const text = textOf(output);
@@ -216,11 +254,11 @@
     let files = Array.from(data.files || []).filter(imageFile);
     const html = data.getData('text/html');
     const rtf = data.getData('text/rtf') || '';
-    if (rtf.length > MAX_CLIPBOARD) throw new Error('Word 剪贴板超过 25MB，请改为拖入 .docx，原正文已保留。');
+    if (rtf.length > MAX_CLIPBOARD) throw new Error('Word 剪贴板超过 100MB，请拆分内容或改为拖入 .docx，原正文已保留。');
     const hasRtfPictures = /\\pict\b/.test(rtf);
     const missingLayout = () => new Error('剪贴板包含图片，但没有可可靠识别的图文位置。请将 Word 另存为 .docx 后拖入，原正文已保留。');
     if (html) {
-      if (html.length > MAX_CLIPBOARD) throw new Error('粘贴图文超过 25MB，请拆分内容或导入 .docx，原正文已保留。');
+      if (html.length > MAX_CLIPBOARD) throw new Error('粘贴图文超过 100MB，请拆分内容或导入 .docx，原正文已保留。');
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const pictures = Array.from(doc.querySelectorAll('*')).filter(node => ['IMG', 'V:IMAGEDATA'].includes(node.tagName.toUpperCase()));
       if (!pictures.length && hasRtfPictures) throw missingLayout();
@@ -236,6 +274,8 @@
     const blocks = [], text = data.getData('text/plain') || '';
     if (text.length > 20000) throw new Error('正文超过 20000 字，请拆分后再粘贴，原正文已保留。');
     addText(blocks, text);
+    // 纯文本 + 图片的剪贴板没有 HTML 位置可参考，图片按顺序追加前同样按真实字节归一化。
+    for (let index = 0; index < files.length; index += 1) files[index] = await asImageFile(files[index], index);
     files.forEach((file, index) => blocks.push({ type: 'image', imageIndex: index }));
     if (files.length > 20) throw new Error('每篇文章最多 20 张图片。');
     await validatePictures(files);
@@ -249,7 +289,10 @@
       if (type === 'text/html') html += await (await item.getType(type)).text();
       else if (type === 'text/plain') text += await (await item.getType(type)).text();
       else if (type === 'text/rtf') rtf += await (await item.getType(type)).text();
-      else if (/^image\//.test(type)) { const blob = await item.getType(type); const ext = type.split('/')[1].replace('jpeg', 'jpg'); files.push(new File([blob], 'clipboard-' + files.length + '.' + ext, { type })); }
+      else if (/^image\//.test(type)) {
+        const blob = await item.getType(type);
+        files.push(await imageFileFromBlob(blob, { number: files.length + 1, preferredName: 'clipboard-' + files.length }));
+      }
     }
     return fromClipboard({ files, getData: type => type === 'text/html' ? html : type === 'text/plain' ? text : type === 'text/rtf' ? rtf : '' });
   }
@@ -291,14 +334,37 @@
     }
     function adoptPlainText() {
       if (lastTextValue === textarea.value) return;
+      const text = textarea.value;
+      let current = null;
+      try { current = collect(); } catch (_) { current = null; }
+      // 程序性回填纯正文（切换内容类型、载入批量队列等）时正文并没有被改过：
+      // 直接沿用原 blocks 重建编辑区，html 与图片位置都保持原样。
+      if (current && !text.includes('【图片') && text === textOf(current.blocks)) {
+        const ids = current.images.map(file => numberFor(file) || register(file));
+        preview.innerHTML = stateHTML(current.blocks, ids);
+        ensureTail(); savedRange = null;
+        reflect(false);
+        return;
+      }
+      // 否则按段落尽量保留 html：文本没变的段落沿用编辑区里已有的 html，
+      // 只有真正改过的段落才退回纯文本。
+      const originals = current ? current.blocks.filter(block => block.type === 'text' && block.html) : [];
+      const retained = new Set();
+      const textBlock = (value) => {
+        if (!value) return { text: value };
+        const index = originals.findIndex((source, i) => !retained.has(i) && source.text === value);
+        if (index < 0) return { text: value };
+        retained.add(index);
+        return { text: value, html: sanitizeHTML(originals[index].html) };
+      };
       let position = 0, html = '';
-      const used = new Set(), text = textarea.value;
+      const used = new Set();
       for (const match of text.matchAll(MARKER)) {
-        html += textHTML({ text: text.slice(position, match.index) });
+        html += textHTML(textBlock(text.slice(position, match.index)));
         const id = Number(match[1]); used.add(pictures.get(id)); html += imageHTML(id);
         position = match.index + match[0].length;
       }
-      html += textHTML({ text: text.slice(position) });
+      html += textHTML(textBlock(text.slice(position)));
       for (const file of getFiles()) if (!used.has(file)) {
         used.add(file); html += imageHTML(numberFor(file) || register(file));
       }
@@ -483,5 +549,5 @@
     textarea.addEventListener('input', () => { if (!dispatching && enabled()) { adoptPlainText(); onChange(); } });
     return { snapshot, syncFiles, insert, reset, clear, render, captureSelection, focus, format, get updating() { return updating; } };
   }
-  window.ArticleImport = { fromHTML, fromClipboard, readClipboard, importWord, createEditor, markedText, blocksFromText, sanitizeHTML, htmlText };
+  window.ArticleImport = { fromHTML, fromClipboard, readClipboard, importWord, createEditor, markedText, blocksFromText, sanitizeHTML, htmlText, sniffImage, imageFileFromBlob };
 })();

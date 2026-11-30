@@ -287,6 +287,20 @@ async function prepare(browser, url, withVideo) {
   }
   const browser = await chromium.launch({ executablePath: EXEC.path, headless: true });
   const platform = getPlatform('xiaohongshu');
+  /* 视频号 2026-11-16 起在 lib/platforms.js 里改成「只有一个 3:4 展示位 + 编辑封面弹窗」，
+   * 走 lib/cover-upload.js 里专门的 uploadChannelsCover（见 scripts/test-channels-cover.js），
+   * 不再经过通用多槽引擎。这里用一份"保留旧多槽配置"的合成平台，继续覆盖通用切槽逻辑。 */
+  const TWO_SLOT = Object.assign({}, getPlatform('channels'), {
+    id: 'synth-two-slot',
+    name: '多槽合成平台',
+    publish: Object.assign({}, getPlatform('channels').publish, {
+      coverSingleEntry: false,
+      coverSlots: {
+        portrait: { ratio: '3:4', selectors: ['[class*="vertical-cover"]'], picks: ['3:4', '竖版'] },
+        landscape: { selectors: ['[class*="horizontal-cover"]'], picks: ['4:3', '横版'] },
+      },
+    }),
+  });
 
   try {
     // ---------------------------------------------------------------- [1]
@@ -299,7 +313,7 @@ async function prepare(browser, url, withVideo) {
       const r = await uploadCover(page, platform, COVER, { timeout: 20000 });
       ok(r.ok === true, '整体成功');
       ok(/accept=image/.test(r.selector), '选中的是图片框（' + r.selector + '）');
-      ok(r.verified === true, '校验到封面确实生效（' + r.detail + '）');
+      ok(r.verified === false && r.needConfirm, '仅文件选中时保留人工核验（' + r.detail + '）');
       const videoFiles = await videoHandle.evaluate((el) => (el.files && el.files[0] ? el.files[0].name : ''));
       ok(videoFiles === 'v.mp4', '视频框仍只持有原视频（' + videoFiles + '），没被封面覆盖');
       ok((await page.locator('[data-ah-video]').count()) === 0, '上传结束后工具标记已清理（反指纹）');
@@ -323,7 +337,7 @@ async function prepare(browser, url, withVideo) {
       const r = await uploadCover(page, platform, COVER, { timeout: 25000 });
       ok(r.ok === true, '点入口后上传成功：' + r.detail);
       ok(/更换封面/.test(r.method), '方式记录为点「更换封面」：' + r.method);
-      ok(r.verified === true, '校验到封面生效');
+      ok(r.verified === false && r.needConfirm, '没有预览变化时需要人工核验');
       await page.close();
     }
 
@@ -453,7 +467,7 @@ async function prepare(browser, url, withVideo) {
     section('[10] 两个封面槽（4:3 横 / 3:4 竖）→ slot:portrait 必须点竖槽、塞进竖槽的 input');
     {
       const page = await prepare(browser, PAGE_TWO_SLOTS, true);
-      const r = await uploadCover(page, getPlatform('channels'), COVER, { timeout: 25000, slot: 'portrait' });
+      const r = await uploadCover(page, TWO_SLOT, COVER, { timeout: 25000, slot: 'portrait' });
       ok(r.ok === true, '整体成功：' + r.detail);
       ok(r.slotText.length > 0, '返回了切到的槽位（slotText=' + r.slotText + '）');
       ok(/已点「.+」并观察到封面框切换/.test(r.detail), 'detail 里写明点了哪个槽并观察到切换：' + r.detail);
@@ -477,8 +491,8 @@ async function prepare(browser, url, withVideo) {
     section('[11] 槽位选择器只命中"不该点的元素"（容器/说明文字）→ 不许报「已切到」');
     {
       const page = await prepare(browser, PAGE_SLOT_NOOP, true);
-      const r = await uploadCover(page, getPlatform('channels'), COVER, { timeout: 20000, slot: 'portrait' });
-      ok(r.ok === true, '封面照常上传（不判失败）：' + r.detail);
+      const r = await uploadCover(page, TWO_SLOT, COVER, { timeout: 20000, slot: 'portrait' });
+      ok(r.ok === false && r.needConfirm, '目标槽无法核验时停止上传：' + r.detail);
       ok(r.slotText === '', '没有凭空写"已切到"（slotText 为空）');
       ok(/⚠ 已点「.+」但封面框没有变化/.test(r.detail), 'detail 如实写明点了但没变化：' + r.detail);
       /* 容器不能被当成页签点：这个 fixture 里"点容器"会真的切槽（#c 藏起、#cv 露出），
@@ -486,7 +500,7 @@ async function prepare(browser, url, withVideo) {
       const switched = await page.evaluate(() => document.getElementById('cv').style.display !== 'none');
       ok(switched === false, '没有去点"包着上传框的容器"（否则这里会是已切槽）');
       const coverFiles = await page.evaluate(() => document.querySelector('#c').files.length);
-      ok(coverFiles === 1, '封面仍然塞进了图片框（' + coverFiles + '）');
+      ok(coverFiles === 0, '未向未确认槽位提交文件（' + coverFiles + '）');
       await page.close();
     }
 
@@ -494,8 +508,8 @@ async function prepare(browser, url, withVideo) {
     section('[12] 点一下只是"把封面区显示出来"→ 不算切槽成功（隐藏→可见会改宽高，不能拿来当证据）');
     {
       const page = await prepare(browser, PAGE_SLOT_REVEAL, true);
-      const r = await uploadCover(page, getPlatform('channels'), COVER, { timeout: 20000, slot: 'portrait' });
-      ok(r.ok === true, '封面照常上传：' + r.detail);
+      const r = await uploadCover(page, TWO_SLOT, COVER, { timeout: 20000, slot: 'portrait' });
+      ok(r.ok === false && r.needConfirm, '未确认切槽时停止上传：' + r.detail);
       ok(r.slotText === '', '没有谎报"已切到"（页面上只有一个 input，不可能切槽）');
       ok(/⚠ 已点「.+」但封面框没有变化/.test(r.detail), 'detail 写成告警：' + r.detail);
       // 封面区确实被显示出来了，说明点击发生了，只是不能算"切槽"
@@ -524,19 +538,19 @@ async function prepare(browser, url, withVideo) {
     }
 
     // ---------------------------------------------------------------- [14]
-    section('[14] 配了槽位但页面上找不到槽 → 软失败，照常传图，不判失败');
+    section('[14] 配了槽位但页面上找不到槽 → 停止上传并请求人工核验');
     {
       // PAGE_BOTH 只有一个普通封面区，没有 [class*=vertical-cover]
       const page = await prepare(browser, PAGE_BOTH, true);
-      const r = await uploadCover(page, getPlatform('channels'), COVER, { timeout: 20000, slot: 'portrait' });
-      ok(r.ok === true, '仍然算上传成功（' + r.detail + '）');
+      const r = await uploadCover(page, TWO_SLOT, COVER, { timeout: 20000, slot: 'portrait' });
+      ok(r.ok === false && r.needConfirm, '缺少目标槽位时停止上传（' + r.detail + '）');
       ok(r.slotText === '', '没有假装切到了槽（slotText 为空）');
       ok(/⚠ 未能切到「竖版」封面槽/.test(r.detail), 'detail 里给出软失败提示：' + r.detail);
       const coverFiles = await page.evaluate(() => {
         const el = document.querySelector('#c');
         return el.files && el.files[0] ? el.files[0].name : '';
       });
-      ok(coverFiles === 'cover-3x4.png', '封面照常传上去了（' + coverFiles + '）');
+      ok(coverFiles === '', '未向未确认槽位提交封面（' + coverFiles + '）');
       await page.close();
     }
     // ---------------------------------------------------------------- [15]

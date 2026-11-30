@@ -60,11 +60,21 @@ if (!process.env.AH_TEST_DATA_DIR) throw new Error('Set AH_TEST_DATA_DIR');
   assert.match(fs.readFileSync(fullFile, 'utf8'), /共同作品 ms-5/);
   await open('filterAccount'); await page.uncheck('[data-content-filter-all="account"]'); await ready(0);
   assert.equal(await page.locator('#btnContentExport').isDisabled(), true);
+  // 空结果不清勾选（m7）：ms-1..ms-4 这 4 条还在，两个导出入口都是灰的 —— 勾选留着但不能导
+  assert.equal(await page.locator('#btnContentExportSelected').isDisabled(), true);
+  assert.equal(await page.evaluate(() => S.contentSelected.size), 4);
+  // 0 结果时不能还宣称「可导出」，也不能再输出「已勾选 4 / 0 条」这种读不通的文案
+  assert.ok(!(await page.locator('#contentHint').innerText()).includes('可导出'));
+  assert.match(await page.locator('#contentSelectionHint').innerText(), /已勾选 4 条（当前结果为空，导出勾选不可用）/);
+  assert.equal(await page.locator('[data-content-clear-selection]').isVisible(), true);
   const noSelectionQueries = queries.length;
   await page.check('[data-content-filter="account"][value="ms-a"]'); await ready(2);
   await page.check('[data-content-filter="account"][value="ms-b"]'); await ready(3);
   assert.deepEqual(await ids(), ['ms-1', 'ms-2', 'ms-3']);
-  assert.equal(await page.locator('[data-content-select]:checked').count(), 0);
+  // 空结果不再清空跨页勾选（m7）：ready(0) 之后 ms-1..ms-4 仍然保留；
+  // 但非空结果一定裁剪 —— 先勾 ms-a 拿到 ms-1/ms-3 时 ms-2、ms-4 就被裁掉，再勾 ms-b 补回 ms-2 也不会自动恢复勾选
+  assert.deepEqual(await page.locator('[data-content-select]:checked').evaluateAll(list => list.map(x => x.dataset.contentSelect).sort()), ['ms-1', 'ms-3']);
+  assert.equal(await page.evaluate(() => S.contentSelected.has('ms-4')), false, '不在新结果里的勾选要被裁剪');
   assert.equal(await page.locator('#filterAccountSummary').innerText(), '已选 2 个账号');
   assert.ok(queries.length > noSelectionQueries);
   await open('filterPlatform'); await page.uncheck('[data-content-filter-all="platform"]'); await ready(0);

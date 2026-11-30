@@ -1,7 +1,7 @@
 (function (root) {
   'use strict';
   const MB = 1024 * 1024;
-  const MAX_RTF = 25 * MB, MAX_IMAGE = 10 * MB, MAX_IMAGES = 20;
+  const MAX_RTF = 100 * MB, MAX_IMAGE = 10 * MB, MAX_IMAGES = 20;
   const IGNORED = new Set(['object', 'objdata', 'fonttbl', 'colortbl', 'stylesheet', 'info', 'datastore', 'fldinst']);
   const UNSUPPORTED = new Set(['emfblip', 'wmetafile', 'macpict', 'dibitmap', 'wbitmap']);
   const whitespace = code => code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
@@ -17,7 +17,7 @@
 
   // Bound UTF-8 input bytes without allocating another full-sized encoded copy.
   function checkSize(rtf) {
-    if (rtf.length > MAX_RTF) fail('内容超过 25MB，请改为拖入 DOCX 文件');
+    if (rtf.length > MAX_RTF) fail('内容超过 100MB，请拆分内容或改为拖入 DOCX 文件');
     let bytes = 0;
     for (let i = 0; i < rtf.length; i++) {
       const code = rtf.charCodeAt(i);
@@ -25,7 +25,7 @@
       else if (code < 2048) bytes += 2;
       else if (code >= 0xd800 && code <= 0xdbff && rtf.charCodeAt(i + 1) >= 0xdc00 && rtf.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i++; }
       else bytes += 3;
-      if (bytes > MAX_RTF) fail('内容超过 25MB，请改为拖入 DOCX 文件');
+      if (bytes > MAX_RTF) fail('内容超过 100MB，请拆分内容或改为拖入 DOCX 文件');
     }
   }
 

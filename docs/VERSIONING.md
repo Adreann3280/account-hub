@@ -55,3 +55,7 @@ Release 成功后创建 GitHub Release，附带以下文件：
 工作流使用该次运行的 `GITHUB_TOKEN` 创建 Release，不需要在项目文件里配置 GitHub Token。若发布失败，在 GitHub Actions 查看失败步骤；修复环境后可以从失败的标签工作流重新运行。若 Release 已存在，不覆盖其附件，先确认发布状态。
 
 本地打包可执行 `node scripts/build-release.js --output C:/path/outside-project`。它要求已提交的干净源码，产物目录必须位于项目之外。打包器只归档当前提交，并再次拒绝数据和凭据路径；不会复制、读取或打包 `data/` 内容。
+
+## 可选组件
+
+MediaCrawler 采集引擎单独安装。按 [MediaCrawler 项目说明](https://github.com/NanmiCoder/MediaCrawler) 将源码放到 `vendor/MediaCrawler/`，并在该目录执行 `uv sync`。AccountHub 在 Windows 上使用该目录的 `.venv/Scripts/python.exe`。壹伴扩展可按 [配置说明](yiban-extension.md) 在本机下载。

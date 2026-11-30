@@ -101,7 +101,8 @@ AH_BASE=http://127.0.0.1:<一次性实例端口> node scripts/test-distribute.js
 截图与账号刷新共用平台队列和冷却规则，图片仅存本机 `data/content-screenshots/`。每次重启控制台服务会清空上次的截图缓存、截图状态和时间；已导出的 Excel 内嵌图片保留。导出失败或取消时清除本次临时截图。
 隔离回归：`npm run test-content-screenshots`，不连接真实账号。
 
-素材箱下方的“素材空间自动清理”默认开启，每小时检查一次，可暂停或点“立即检查”。
+素材空间自动清理默认开启，每小时检查一次（开关与最近结果见 `data/upload-cleanup.json`，
+接口 `GET/PATCH /api/storage/cleanup`、`POST /api/storage/cleanup/plan|run` 仍可用）。
 仅管理 `data/uploads/` 中程序生成的文件：全库仍引用的素材、原图、封面和任务截图保留；
 无引用且 SHA-256 内容相同的多余副本保留 10 分钟后清理，其余无引用素材保留 24 小时。
 同组没有任何引用时，10 分钟规则仍保留最新一份，直到 24 小时后过期。
@@ -114,9 +115,9 @@ AH_BASE=http://127.0.0.1:<一次性实例端口> node scripts/test-distribute.js
 首次启动会自动生成 5 个**示例账号**（带示例数据，界面上有"示例"标记），方便先看完整交互；
 在「环境与设置 → 数据维护」有两个按钮：**只清理示例账号**（保留真实账号）与**清空全部账号**。
 
-素材接收只走手动上传：在 WorkBuddy 小程序里选择目标文件并提交，落到收件箱后走原有的编辑、选账号与分发链路。
-AccountHub 不再自动遍历或读取微信聊天记录（没有目录监听、定时采集或微信快照解密）。
-入库与顺序回归：`npm run test-wechat-forwards`（使用临时数据和生成的附件）。
+素材接收只走手动上传：直接在一键分发页选择视频 / 封面 / 图片或导入文章，或由 WorkBuddy 小程序把文件提交到
+`POST /api/distribute/media|run`。AccountHub 不再自动遍历或读取微信聊天记录（没有目录监听、定时采集或微信快照解密）。
+入库与顺序回归：`npm run test-article-import`、`npm run test-article-images`（使用临时数据和生成的附件）。
 
 自检（验证隔离是否真的生效，不需要界面）：
 
@@ -141,6 +142,7 @@ npm run selfcheck
 | **内容适配引擎** | 一份内容按各平台规则生成标题/正文/话题/封面建议，并给出阻断与警告 | `lib/adapt.js` |
 | **分发执行引擎** | 按平台道并行处理多账号的视频/图文/文章发布（同平台串行）、可选提交，全过程留步骤与截图 | `lib/publish.js`、`lib/publish-image.js`、`lib/publish-article.js` + `POST /api/distribute/*` |
 | **分析看板** | 近 7/30/90 天播放与涨粉趋势、平台分布、爆款 Top、按账号/标题/平台检索内容明细 | `public/app.js` + `/api/analytics` |
+| **手机发布（USB）** | USB 安卓手机识别当前账号、匹配待发内容；新增「从电脑操作台复制内容」，把「一键分发」当前文案与素材直接传到手机，无需先分配账号 | `lib/phone-hub.js`、`lib/android-bridge.js`、`public/phone.js` + `/api/phone/*` |
 | **系统与运维** | 内核检测、目录展示、操作日志、示例数据维护 | `server.js` + 设置页 |
 
 ### 9 个平台的适配参数
@@ -149,7 +151,7 @@ npm run selfcheck
 |---|---|---|---|---|---|---|
 | 抖音 | creator.douyin.com | `sessionid` / `sessionid_ss` / `sid_guard` | 1 组探针 | 30 | 9:16 | `#话题` |
 | 小红书 | creator.xiaohongshu.com/login | **`access-token-creator.xiaohongshu.com` / `galaxy_creator_session_id` / `customer-sso-sid` / `x-user-id-creator`** | 页面嗅探 | 20 | 3:4 | `#话题` |
-| 微信视频号 | channels.weixin.qq.com/login.html | `sessionid` / `wxuin` / `bizuin` | 1 组探针（POST） | 22 | 9:16 | `#话题` |
+| 微信视频号 | channels.weixin.qq.com/login.html | **登录界面**：打开 `/platform` 是否被弹回登录页（Cookie 仅作辅助） | 1 组探针（POST）+ 登录界面 | 22 | 9:16 | `#话题` |
 | 快手 | passport.kuaishou.com | 必须由作品接口确认，`userId` 不作为登录凭据 | 1 组探针 | 30 | 9:16 | `#话题` |
 | B 站 | passport.bilibili.com/login | `SESSDATA` / `bili_jct` / `DedeUserID` | 2 组探针 | 80 | 16:9 | `#话题` |
 | 微博 | weibo.com/login.php | `SUB` / `SUBP` | 2 组探针 | 无标题（拼进正文） | 16:9 | `#话题#` |
@@ -171,6 +173,16 @@ npm run selfcheck
 > 后三个平台（2026-11-02 新增）的 **Cookie 名单与发布选择器都没有实测过**，
 > 登录态判定主要靠 `verify` 接口兜底（Cookie 不命中时会自动调接口复核）。
 > 首次接入建议先跑 `npm run diag` 拿到真实 Cookie 名，再回填 `lib/platforms.js`。
+
+### 手机发布（USB 手机）
+
+- 用 USB 连接安卓手机并开启 USB 调试；「手机发布」页会读取 `tools/scrcpy` 自带的 ADB / scrcpy，也可在页内改成自己的路径。
+- 按账号匹配：在手机上打开平台「我」页面 →「识别当前平台账号」→ 关联 AccountHub 账号，才会列出分配给该账号的待发内容。
+  - 核对规则：只有**名称相同、平台主页 ID 相同，或两者都相同**才能关联；名称和主页 ID 都不一致的账号不会出现在候选里，手动提交也会被拒绝。这样可避免同名/改名后把手机账号错绑到别的账号上。
+  - 平台主页 ID 指手机上「我」页面展示的抖音号 / 小红书号 / 快手号；账号侧优先用识别时同步的 `platformProfile.displayId`，小红书也兼容 `platformProfile.id`（redId）。历史账号还没有 `displayId` 时先按名称核对，在账号页重新识别一次即可补上，之后就能按主页 ID 核对。
+- 同一台手机可以保存多个平台、多个账号的绑定记录（同一平台也可以有两个账号）；待发内容始终按手机**当前实际登录（最近一次识别）的账号**匹配，而不是按设备串号固定到某个账号。切换手机账号后重新识别，内容列表会跟着切换；传入素材前还会再核对一次，账号已变化就拒绝传输。
+- **从电脑操作台复制内容**：先在「一键分发」填好标题 / 文案 / 话题和视频或图片，回到「手机发布」选择要发布的手机 App，点「复制到手机」。素材会传入手机相册、文案复制到剪贴板并打开对应 App；在 scrcpy 投屏里粘贴文案、选好素材发布后，点「我已在手机发布，记录完成」。
+- 这条路径不要求手机账号已识别、绑定，也不要求内容先在分发任务里分配给账号，适合临时用手机发一条操作台里已经准备好的内容；它只负责把内容和素材交到手机，发布动作仍由人在手机上完成。
 
 ### 平台图标（真实 logo，本地托管）
 
@@ -221,6 +233,17 @@ npm run selfcheck
 - 只作用于本页表格与 CSV 导出；「到平台搜索」仍按关键词抓取平台侧内容，不受日期限制。
 - 回归：`npm run test-content-date-filter`（43 项，含跨年、闰年 2 月、凌晨时区、非法日期、只填一端）。
 
+### 内容与流量 · 隐藏表格维度
+
+工具栏的「显示维度」下拉可以把表格里的某些列临时收起来（列多时横向滚动很烦）：
+
+- 勾选 = 显示，取消勾选 = 隐藏；按「内容 / 归属 / 互动数据 / 时间与状态」四组排列，组头可以整组开关，右侧常显 `4/5` 这样的可见计数
+- 表格至少保留一项维度，全部关掉会被拦下并提示；勾选列常驻，不能隐藏
+- 隐藏只是给表头与每行单元格加 `hidden`，**不重画表格、不重查接口**：滚动位置、正在自动补的分享链接、行勾选状态都原样保留
+- 状态记在 `localStorage['ah-content-hidden-columns-v1']`，刷新页面或重启控制台后仍然生效；「全部显示」一键恢复
+- 只影响表格显示：接口返回、筛选、分页、CSV 导出字段都不变；表格宽度随可见列收缩，不再把剩下列拉宽
+- 回归：`npm run test-content-columns`（逻辑 106 项 + 真实浏览器用例）
+
 ### 登录身份识别（昵称 / 头像）
 
 账号卡片与抽屉里显示的**平台昵称和头像**是自动识别的，来源分三级：
@@ -240,8 +263,11 @@ npm run selfcheck
   并把头像 URL 里的 `w/80` 换成 `w/240` 取清晰版；下载时带上平台 referer，尽量过 CDN 防盗链。
   > 之前小红书没有配这条接口，走 DOM 兜底把**内容列表里的插画缩略图**当成了头像 —— 已修正。
 
-> 已知限制：视频号的网页端会话与 CGI 采集会话是分开的。网页端过期时（表现为一打开就跳登录页），
+> 已知限制：视频号的网页端会话与 CGI 采集会话是分开的。网页端过期时（表现为一打开 `/platform` 就被弹回登录页），
 > 采集仍可用但拿不到昵称/头像，界面会明确提示「网页端登录已失效，请重新扫码」。
+>
+> 登录态改由**登录界面**判定（见「[视频号登录态改为看登录界面](#视频号登录态改为看登录界面2026-11-16)」）：
+> 掉线账号的 `sessionid` / `wxuin` 依然留在 profile 里，**Cookie 名单不能当登录证据**。
 
 ### 按 IP 分组（同 IP 即同组）
 
@@ -323,7 +349,7 @@ Cookie、localStorage、IndexedDB、Cache、Service Worker、HSTS、登录历史
 
 - UA 主版本与内核版本严格对齐（Chrome 153），UA-CH (`userAgentMetadata`) 通过 CDP 同步覆盖，避免 UA 与 Client Hints 打架；
 - `navigator.webdriver=false`、`chrome.runtime` 补齐、plugins/mimeTypes 恢复桌面 Chrome 的 PDF 插件形态；
-- 屏幕尺寸、DPR、`hardwareConcurrency`、`deviceMemory` 随账号变化；
+- 屏幕尺寸、DPR、`hardwareConcurrency` 随账号变化；
 - WebGL vendor/renderer 使用真实的 ANGLE 字符串（Intel / NVIDIA / AMD 组合），且与 UA 平台自洽；
 - Canvas `toDataURL`/`getImageData` 与 AudioContext 加**确定性微噪声**（同一 seed 结果稳定，不同账号不同）；
 - 时区/语言由启动参数 + CDP `setTimezoneOverride` 双层保证。
@@ -376,8 +402,40 @@ Cookie、localStorage、IndexedDB、Cache、Service Worker、HSTS、登录历史
   已在跑的道收敛后其余账号转 `skipped`。
 - **平台同步的目标账号不会重复发**：开跑前 `applyPlan` 就把「由源账号同步」的账号置为 `need_confirm`，
   不进入任何道；即使它的派发已经排进队列，执行前复核（`publish-common.itemStillDispatchable`）也会让它让出。
-  「号上没有任何同步证据、但发布页才发现同步开关」属于例外：并行时两端会同时判定对方正在处理并转人工确认，
-  这是刻意的失败安全——宁可刷新同步关系后重发，也不允许「源账号同步一次 + 目标账号直发一次」的重复投稿。
+  同步关系**只来自账号管理页手工维护的「平台同步关联关系」**（源账号 → 目标账号，视频/图文/文章可分别登记，
+  存 `data/associations.json`）。系统不再开无头浏览器探测平台发布页的同步开关——关联表是唯一事实来源，
+  写错不会自动纠正。同步环、多个源指向同一账号只给「关联配置提醒」，不阻断发送。
+  `covered` 仅代表「本次不直发」，同步是否成功仍由 `reconcile` / 自动核验 / 人工确认收口——
+  宁可核对后补发，也不允许「源账号同步一次 + 目标账号直发一次」的重复投稿。
+
+关联表的接口与落盘结构（`lib/associations.js`）：
+
+```
+GET    /api/associations            → { ok, relations, accounts:[{id, platform, platformName, nickname}] }
+POST   /api/associations            新增/更新：{ id?, sourceAccountId, targetAccountId, contentTypes, enabled, note }
+DELETE /api/associations/:id        删除；不存在回 404「关联不存在」
+```
+
+- `POST` 带 `id` 时只改传进来的字段（前端「启用」勾选就是 `{id, enabled}`）；不带 `id` 而同一对
+  `(sourceAccountId, targetAccountId)` 已存在时就地更新，绝不新增重复行。
+- 校验全在本地：两个账号必须存在且不是同一个、`contentTypes` 至少一个合法值，否则 400 + 中文错误。
+- `contentTypes` 只认 `video` / `imageText` / `article`；写盘前会再过一遍归一化，
+  非法值当场报错而不是「面板显示启用、分发时不生效」。
+
+```json
+{
+  "relations": [
+    { "id": "rel_1a2b3c4d", "sourceAccountId": "acc_a", "targetAccountId": "acc_b",
+      "contentTypes": ["video", "imageText"], "enabled": true, "note": "",
+      "createdAt": "2026-11-07T10:00:00.000Z", "updatedAt": "2026-11-07T10:00:00.000Z" }
+  ],
+  "updatedAt": "2026-11-07T10:00:00.000Z"
+}
+```
+
+坏 JSON、缺源/缺目标、自关联、`contentTypes` 全非法的行读的时候直接丢弃（读不写盘，绝不覆盖用户文件）；
+写盘走 tmp → rename。账号上历史遗留的 `nativeSync` / `nativeSyncByType` 字段**已停用**：系统不再读写它们，
+留在 `db.json` 里无害，也不会被当成同步关系。
 
 回归：`npm run test-publish-parallel`（纯内存夹具，不碰真实账号、不启动浏览器）。
 
@@ -487,12 +545,12 @@ Cookie、localStorage、IndexedDB、Cache、Service Worker、HSTS、登录历史
 先写入标题和正文，再将所选配图按顺序插入正文末尾；每篇最多20张，图片沿用现有自动缩图与原图保留流程。
 图片入口无法确认、上传失败或未进入正文时停止提交并保留窗口供人工处理，不会静默改成纯文字发布。
 平台文章选择器仍需真实登录后校准，隔离回归不代表所有平台已经实测。
-文章模式中选择「文章配图」可追加、预览和移除图片；素材箱同时选择文章与图片时仍生成文章草稿。
+文章模式中选择「文章配图」可追加、预览和移除图片；同时选择文章与图片时仍生成文章草稿。
 正文中可按 Ctrl+V 或点击「粘贴图文」导入剪贴板的文字与图片；拖拽 `.docx` 到正文区域或点击「导入 Word」会识别正文和内嵌图片。
 图片位置显示为 `【图片 1】` 等标记，下方展示实际图文预览。可移动标记调整图片位置；发送时移除标记并按图文先后顺序填入平台。
-Word 在素材箱「添加本地文件」及待上传区域也可导入，生成独立文章草稿。旧版 `.doc` 请先另存为 `.docx`；宏、加密文档及不支持的图片会明确报错。
+Word 也可在一键分发页的内容卡片里拖入或点「导入 Word」导入，生成独立文章草稿。旧版 `.doc` 请先另存为 `.docx`；宏、加密文档及不支持的图片会明确报错。
 剪贴板有真实图片数据（包括可识别的 Word RTF 内嵌 PNG/JPEG）时会一并导入；只有 `file:///` 地址且没有图片数据时，提示改用 `.docx`，并保留当前输入。
-Word 文件上限25MB、正文最多20000字、每篇最多20张图片。文档仅在本机解析，不启动 Office、不访问文档引用的外部文件或网络图片。
+Word 文件上限100MB、正文最多20000字、每篇最多20张图片。文档仅在本机解析，不启动 Office、不访问文档引用的外部文件或网络图片。
 导入回归：`npm run test-article-import`（生成文档、隔离HTTP与本地编辑器，未连接真实账号）。
 隔离回归：`npm run test-article-images`，覆盖页面选图、草稿/任务保存、预览及本地编辑器插图，不连接真实账号。
 **不支持文章的平台（如抖音）在目标账号区就不会出现，接口直传也会在预览阶段标红拦截**，
@@ -675,12 +733,15 @@ account-hub/
 │  ├─ profile.js          # 登录身份识别（昵称/ID/头像，含本地缓存）
 │  ├─ ip.js               # 出口 IP 探测与按 IP 分组
 │  ├─ collect.js          # 采集框架 + 平台探针
-│  ├─ store.js            # JSON 存储（账号/内容/指标/日志）
-│  ├─ wechat-sync.js      # 收件箱接收状态（仅手动上传，不扫描微信数据）
+│  ├─ store.js            # JSON 存储（账号/内容/指标/日志/任务）
 │  ├─ wechat-vault.js     # 历史快照库：清理旧份的安全边界（仅 CLI）
+│  ├─ wechat-media.js     # 本机微信原图/原视频：UIN 发现、密钥派生、DAT 解码、导批次
+│  ├─ wechat-media-routes.js  # /api/wechat-media/*（含 Range 流）
 │  └─ demo.js             # 示例数据
 ├─ public/                # 控制台前端（无框架，原生 JS）
 │  ├─ index.html  styles.css  app.js
+│  ├─ wechat-media.js     # 「微信素材」面板
+│  ├─ wechat-media.css    # 面板样式
 │  ├─ cover-resolve.js    # 封面横竖分槽 → 平台的分配规则（前端/服务端/引擎共用）
 │  ├─ cover-studio.js     # 封面裁剪器（canvas，横竖互转、不放大）
 ├─ scripts/
@@ -701,6 +762,8 @@ account-hub/
 │  ├─ test-article.js     # 纯文章适配回归（20 项）
 │  ├─ test-publish-status.js   # 终态判定回归（56 项）
 │  ├─ test-wechat-vault.js     # 采集快照清理的删除边界与回滚回归
+│  ├─ test-wechat-media.js     # 微信原图/原视频：密钥派生与 DAT 解码回归
+│  ├─ manual-wechat-media-smoke.js  # 微信素材面板真浏览器冒烟
 │  ├─ wechat-vault-gc.js       # 查看/清理采集快照占用（默认干跑）
 │  └─ shot.js             # 界面回归截图
 ├─ data/
@@ -842,33 +905,39 @@ resp { data: { shortUrl } }
 
 ## 十、素材接收：仅手动上传
 
-**AccountHub 不再自动遍历或读取微信聊天记录。** 原来的「转发即采 / 定时兜底 / 启动首轮 /
-按日期回补」全部移除，进程里没有任何监听微信目录、解密快照、推送会话的代码。
+**AccountHub 不会在后台自动遍历或解密微信聊天记录。** 原来的「转发即采 / 定时兜底 / 启动首轮 /
+按日期回补」全部移除，进程里没有监听微信目录的后台线程。现在唯一读微信聊天素材的入口是
+**「微信素材」面板**（`/api/wechat-media/*`）：打开页面才扫描、点按钮才导出，自动下载要手动开启
+且只从开启那一刻往后取，见 10.4。
 
-### 10.1 唯一入口：小程序手动上传
+### 10.1 唯一入口：一键分发页 / 分发接口
 
-素材由人在 WorkBuddy 小程序里选择目标文件并提交，走到后端同一个收件箱接口：
+素材由人在一键分发页选择（视频、封面、图片，或拖入 / 导入 Word、Markdown、TXT），
+或由 WorkBuddy 小程序把文件提交到同一个分发接口 —— 两条路径都直接建分发任务，没有中间的收件箱：
 
 ```bash
-curl -X POST http://127.0.0.1:5178/api/inbox \
-  -F "title=素材标题" -F "contentType=video" \
+curl -X POST http://127.0.0.1:5178/api/distribute/run \
+  -F "title=素材标题" -F "contentType=video" -F "mode=fill" \
+  -F "scheduledAt=2099-12-31T12:30:00+08:00" \
+  -F "accountIds=[\"acc_xxx\"]" \
   -F "video=@D:/clips/a.mp4" -F "cover=@D:/clips/a.jpg"
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `video` / `cover` / `images` | multipart 文件，字段名与分发接口一致 |
+| `video` / `cover` / `images` | multipart 文件，字段名与预览接口一致 |
 | `contentType` | `video` / `imageText` / `article` |
-| `sourceMsgId` 或 `uploadId` | 可选。同一次提交重试时带同一个值即可去重；不带时服务端生成 `manual-<时间>-<随机>` |
-| `source` / `sourceChat` | 可选，默认 `manual` / `手动上传` |
+| `mode` | `preview` / `fill` / `submit`（`preview` 只返回适配结果，不建任务） |
+| `accountIds` | JSON 数组，目标账号 ID |
+| `scheduledAt` | 可选，本地时间；不传立即执行（`fill` / `preview` 不会自动提交） |
 
-文件落库后的处理与改造前完全一致：进收件箱 → 人工编辑 → 选账号 → `/api/distribute/run`。
-`lib/wechat-sync.js` 现在只记录「最近一次手动上传」的批次，供素材箱「本次上传」筛选。
+素材先落 `data/uploads/`，缩图与防伪检查在 `uploadFields` 中间件里对**所有** multipart 路由统一生效。
 
 ### 10.2 已下线的接口
 
-`POST /api/wechat-sync/run`、`GET /api/wechat-sync/chats`、`PATCH /api/wechat-sync`
-现在统一返回 `410 WECHAT_AUTO_SYNC_REMOVED`，不会再触发任何采集。
+`POST /api/wechat-sync/run`、`GET /api/wechat-sync/chats`、`PATCH /api/wechat-sync` 会触发自动采集，
+已彻底移除；`/api/inbox*` 整组收件箱接口与 `GET /api/wechat-sync` 随「待发布收件箱 / 素材箱」一起删除，
+现在统一返回 404。
 
 ### 10.3 历史快照清理（仅 CLI）
 
@@ -882,6 +951,43 @@ npm run wechat-vault -- --apply   # 真删（只认 UUID v4 目录，保留 late
 
 删除边界仍在 `lib/wechat-vault.js`：只处理 `snapshots` 的直接子目录、只认 UUID v4、
 不跟随链接、`realpath` 必须仍在根内、确认不了就整轮跳过。回归：`npm run test-wechat-vault`。
+
+### 10.4 微信素材（原图 / 原视频）
+
+侧边栏 **微信素材**：把本机微信里收到的原图和原视频列出来，可以导出、也可以直接建成发布批次。
+只读文件系统，不注入微信进程、不改微信数据、不联网，也不需要 `TonyChen56/WeChatRobot` 那种
+DLL hook（那个项目只适配微信 3.x、已停止维护，对 4.2 不适用且有封号风险）。
+
+**为什么能读**：微信 4.x 把图片存成 V2 封装（`15 字节头 + AES-128-ECB 区 + XOR 尾部`），
+密钥是账号级的、能由 UIN 与 wxid 派生：
+
+```
+aesKey = ascii(md5(str(UIN) + "wxid_xxx").hex[0..16])     # 取十六进制串前 16 个字符，不是摘要本身
+xorKey = UIN & 0xff
+```
+
+UIN 不用进内存扫：`%APPDATA%\Tencent\xwechat\net\kvcomm\<UIN>_*_ready.statistic` 的文件名首段就是它，
+再拿 `md5(str(UIN))` 前 4 个 hex 与账号目录后缀（`wxid_xxx_03e9` 的 `03e9`）对一下即可确认。
+视频本来就不加密：`msg\video\<月>\<hash>.mp4` 与 `<hash>_raw.mp4`（`_raw` 是原片），直接读。
+
+| 位置 | 说明 |
+|---|---|
+| `lib/wechat-media.js` | 账号/ UIN 发现、密钥派生、DAT 解码（small / big 两种布局）、wxgf→HEVC 取帧（ffmpeg）、清单与导出 |
+| `lib/wechat-media-routes.js` | `/api/wechat-media/*`（含 Range，视频可拖动进度条） |
+| `public/wechat-media.js` | 面板：筛选、缩略图、多选、导出、导入批次台、自动下载开关 |
+| `data/wechat-inbox/<日期>/` | 导出的文件，文件名带会话名 |
+| `data/derived/wechat-media/` | 解码缓存（按源文件 mtime/size 失效） |
+| `data/wechat-media.json` | 记住 UIN、自动下载状态与上次同步时间 |
+
+环境变量：`AH_WECHAT_DIR`（数据目录，默认 `D:\weixin\xwechat_files`，其次 `文档\xwechat_files`）、
+`AH_WECHAT_ACCOUNT`（多账号选哪个）、`AH_WECHAT_UIN`（跳过自动发现）、`AH_FFMPEG`（wxgf 取帧用）。
+会话名来自解密快照的 `contact.db`（没有快照就退回会话 hash），不需要快照也能导出。
+
+**没做成自动的是什么**：面板打开才扫描；自动下载默认关闭，开启后每 N 秒只导出「开启之后新到」的素材
+（首次开启只记基线，不倒灌历史）。导出与导入批次台都是显式按钮，不做后台搬运。
+
+解密规格（15 字节头 / 两种布局 / 密钥公式 / wxgf 处理）、接口字段与排错（文件被占用、`keyReady=false`、
+没有 ffmpeg、会话名显示 hash）见 **`docs/wechat-media.md`**。
 
 ## 十一、API 速查
 
@@ -911,13 +1017,32 @@ GET    /api/contents?q=&accountId=&platform=&from=&to=
 GET    /api/analytics?days=30        趋势/分布/爆款
 GET    /api/logs
 
-# 素材接收（仅手动上传）
-GET    /api/wechat-sync              接收状态（最近一次手动上传的批次）
-POST   /api/inbox                    手动上传（multipart：video/cover/images + 文案字段）
-                                     自动采集接口 /api/wechat-sync/run|chats|vault* 已下线（410）
+# 素材空间清理（素材直接随分发任务上传，没有独立收件箱）
+GET    /api/storage/cleanup          自动清理开关、最近结果与占用
+PATCH  /api/storage/cleanup          { enabled }
+POST   /api/storage/cleanup/plan     干跑：会删哪些文件
+POST   /api/storage/cleanup/run      立即执行
+
+# 微信素材（本机原图 / 原视频，只读，不注入微信）
+GET    /api/wechat-media/status      数据根、账号、UIN、密钥就绪、数量、ffmpeg、自动下载状态
+GET    /api/wechat-media/items?kind=&month=&q=&limit=&offset=
+                                     素材清单，按时间倒序；kind=image|video
+GET    /api/wechat-media/thumb?id=   缩略图（优先微信自己写的明文 _t）
+GET    /api/wechat-media/image?id=   解码后的原图
+GET    /api/wechat-media/video?id=   原视频（优先 _raw.mp4，支持 Range）
+GET    /api/wechat-media/file?id=    按类型取原文件
+POST   /api/wechat-media/export      { ids } → 复制到 data/wechat-inbox/<日期>/
+POST   /api/wechat-media/batch       { ids, title? } → 建批次（视频放视频位，图片放封面位）
+POST   /api/wechat-media/sync        { enabled, intervalSec } 自动下载开关（默认关）
+POST   /api/wechat-media/sync/now    立刻同步一轮
+                                     id 是相对账号目录的 posix 路径，越界一律 404
 
 # 一键分发
 POST   /api/accounts/detect          { text } → 识别平台 + 建议账号名
+GET    /api/associations             平台同步关联表的全部关系 + 可配账号（账号管理页手工维护）
+POST   /api/associations             { id?, sourceAccountId, targetAccountId, contentTypes, enabled, note }
+DELETE /api/associations/:id         删一条；不存在 → 404「关联不存在」
+POST   /api/distribute/sync-plan     { accountIds, contentType } → 谁直发、谁等同步（纯本地计算）
 POST   /api/distribute/preview       multipart(video,cover,title,desc,topics,accountIds)
                                      → 各平台适配结果（title/desc/topics/limits/warnings/blocked/unsupported）
 POST   /api/distribute/run           multipart + mode=preview|fill|submit + contentType=video|imageText|article
@@ -1122,26 +1247,23 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 回归：设置 `AH_TEST_DATA_DIR` 后运行 `npm run test-csv-options`（账号与采集接口全部模拟，不操作真实平台）。
 
 
-## 素材箱（2026-11-03）
+## 待发布收件箱与素材箱（已移除，2026-11-14）
 
-待发布收件箱新增素材箱：手动上传成功后自动显示本次上传批次的文章、视频和图片，可切换到历史素材（最近 500 条收件记录），按类型筛选或搜索。
-
-- 点击缩略图勾选，或将缩略图拖到「待上传素材」区；同一区域可接收电脑里的图片、视频、TXT / Markdown 文件。
-- 每份草稿最多 1 篇文章、1 个视频、20 张图片。选择视频时，第一张已选图片用作封面；文章提供标题、正文和话题。
-- 点击「生成发布草稿」后，只有选中的文件会复制到新草稿，原收件记录和源文件独立保留。在下方草稿中选择分发账号后继续原有填充流程。
-- 新安装首次上传前显示最近入库素材；空上传批次显示 0 项，不混入历史内容。轮询刷新不会切走用户正在查看的历史筛选。
-- 本地文件只有在点击生成草稿时才上传到本机 AccountHub 服务；待上传区的选择暂存在当前页面，刷新整个页面前请先生成草稿。
-- 独立回归：`npm run test-wechat-forwards`（收件箱入库与素材箱，使用临时数据与生成附件）。
+2026-11-03 版本里，待发布收件箱是唯一接收入口，素材箱从「最近 500 条收件记录」里挑素材再生成草稿。
+**这套中间层已在 2026-11-14 全链路移除**：前端板块（`public/inbox.js` / `inbox.css` / `materials.js` / `storage.js`）、
+`/api/inbox*` 与 `/api/wechat-sync*` 路由、`lib/inbox-purge.js` / `inbox-media.js` / `inbox-images.js` / `wechat-sync.js`、
+store 的 inbox 方法、MCP 的 `ah_list_inbox`、以及 `data/db.json` 里的存量收件记录一并删除。
+现在素材直接在一键分发页选择或由小程序提交到 `/api/distribute/media|run`，少了「入库 → 编辑 → 同步」这一段。
 
 
-### 收件箱分发账号的同名称选择
+### 分发账号的同名称选择
 
 分发账号复用账号管理页的同名分组规则：优先使用平台同步昵称，同名跨平台账号自动归组，待同步昵称的账号分别显示。勾选组名可全选或取消整组；组内平台可分别选择，部分选中时组复选框显示半选。每组支持展开/收起，刷新列表时保留当前草稿选择及折叠状态。实际保存和填充仍使用逐个账号 ID。
 
 
 ## 搜狐号接入（2026-11-03）
 
-官方后台：https://mp.sohu.com/ 。新建账号可选择「搜狐号」，输入搜狐 / 搜狐号 / sohu / 搜狐链接可自动识别。沿用独立浏览器环境、平台筛选、同名跨平台分组及收件箱分发选择。
+官方后台：https://mp.sohu.com/ 。新建账号可选择「搜狐号」，输入搜狐 / 搜狐号 / sohu / 搜狐链接可自动识别。沿用独立浏览器环境、平台筛选、同名跨平台分组及分发账号选择。
 
 - 文章、视频、图集入口从官方当前微前端路由核对，分别为 `/mpfe/v4/contentManagement/news/addarticle`、`addvideo`、`addatlas`。
 - 登录判定要求官方账号列表接口成功业务码及正数账号数量，账号选择 Cookie `mpCreatorId` 不作为登录凭据。一个搜狐登录下有多个创作者账号时，需在官方页面选择对应账号。
@@ -1152,7 +1274,7 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 
 ## 微信视频号接入（2026-11-04）
 
-官方后台 https://channels.weixin.qq.com/ 。本轮修的是「打开已登录的视频号进不去创作者界面」，真机实测（账号 acc_e9b44b749358）两个原因：
+官方后台 https://channels.weixin.qq.com/ 。本轮修的是「打开已登录的视频号进不去创作者界面」，真机实测（账号 acc_example）两个原因：
 
 - `/login.html` 在登录态**有效**时不会自动跳到 `/platform`，所以账号窗口原本会一直停在登录页。现在 `/api/accounts/:id/open` 在判定已登录后会显式导航到 `homeUrl`（创作者后台首页），成功/被踢回登录页都会写日志并在界面提示。
 - `/platform/post/create` 是 vue-router SPA，冷启动直接打开约 2.5s 后被守卫打回 `/platform`，和搜狐号同类。视频号已声明 `entryWarmup` + `entry`（应用挂载标志、登录页标志、应用内入口「发表视频」、`preferMenu`），`lib/publish-entry.js` 会先在首页等应用挂载，再点侧栏「发表视频」进入发布页，并校验路由真的稳定停在发布页；失败时不会假装进入。
@@ -1160,9 +1282,31 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 - 实测结果：登录页 → `/platform` ✔；`/platform` → `/platform/post/create` ✔（via 侧栏「发表视频」，attempts=1），发布页 file 框 / 输入编辑器均在场。
 - 回归：`npm run test-publish-entry`（39 项，纯逻辑不联网）；真机排查用 `node scripts/verify-channels-entry.js <accountId>`，会打开该账号浏览器，跑完自动关闭。
 
+## 视频号登录态改为看登录界面（2026-11-16）
+
+之前判定登录态靠「Cookie 强凭据 + `post_list` 接口兜底」，实测这两层都不可靠（账号 acc_example 已掉线 / acc_example 在线）：
+
+- **Cookie 完全分不出真假**：两个账号 profile 里的 Cookie 名单**一模一样**，都只剩 `sessionid` + `wxuin`，值也都在 —— 只读 Cookie 会把掉线账号稳定判成在线。
+- **接口也会假绿**：掉线时 `post_list` 返回 `{"errCode":300334,"errMsg":"request failed"}`（HTTP 200），300334 不在 `lib/authlike.js` 的鉴权码表里，旧逻辑一路走到 `verdict:'in'`，登录巡检（authoritative）于是把已失效的账号写回 `logged_in`，直到发布才炸。
+
+现在改成**看登录界面到底是哪一套**（`lib/login-ui.js`，配置在 `lib/platforms.js` 的 `loginUi`）：
+
+| 状态 | 打开 `https://channels.weixin.qq.com/platform` 的实际表现 | 判定依据 |
+|---|---|---|
+| 未登录 | 约 0.3s 被弹回 `/login.html`，渲染二维码面板 | `.login-content` / `.login-qrcode-wrap` / `.qrcode-tip`（「登录视频号助手」）/ `#wx-oauth-container` |
+| 已登录 | 停在 `/platform`，约 3s 渲染出后台骨架 | `#side-bar` / `.account-info`（昵称在 `.account-info .name`，正文含「视频号ID: sph…」） |
+
+- 覆盖所有入口：检测登录态、打开浏览器、30 分钟巡检、发布 / 采集前的登录校验都走同一条 `checkLogin`；界面明确时直接给结论（`source:'ui'`），**不再打接口**。
+- 界面探不出来（断网、风控页、10s 超时）时返回 `unknown` 并**回落**到原来的 Cookie + 接口逻辑，结论里带 `ui.kind='unknown'`，方便解释"这次为什么没看界面"；绝不因为探测失败把账号判成未登录。
+- 两个实测坑：① 已登录账号访问 `loginUrl`（`/login.html`）**照样是二维码登录页**，所以探针必须打 `homeUrl`；② 登录页正文里也有「内容管理 / 数据中心 / 设置」这些营销文案，所以只认 DOM 结构，不能用文案判后台。
+- 探针页卫生：每个账号复用一张带 `page.accountHubProbe` 标记的后台标签页，创建后立刻把用户原来的页面切回前台（别盖住二维码），判定完退到 `about:blank`；选页逻辑（`openAccount`、接管窗口）都会跳过它。同一账号并发探测只导航一次。
+- 语义边界：界面判定的是**网页端**登录态。视频号的 CGI 采集会话与网页端是两套（见上文已知限制），所以「界面在线 + 采集接口回 300333」仍可能同时成立 —— 那是采集侧的提示，不要据此把网页端判成未登录。
+- 与 24 小时规则的关系：完全不变。满 24 小时未刷新仍然**直接**判失效、不看界面；巡检看到「界面在线 + 已判失效」时保持失效，不会被界面翻回在线。
+- 回归：`npm run test-login-ui`（纯逻辑 + 假页面编排，不联网、不启浏览器）；真机排查仍用 `node scripts/verify-channels-entry.js <accountId>`。
+
 ## 易车 / 易车号接入（2026-11-03）
 
-官方创作者后台：https://mp.yiche.com/ 。新建账号选择「易车」，或输入易车号 / yiche / 易车链接可识别平台。创建账号后沿用独立浏览器目录、登录身份同步和同名跨平台分组；收件箱和一键分发会列出已添加的易车账号。
+官方创作者后台：https://mp.yiche.com/ 。新建账号选择「易车」，或输入易车号 / yiche / 易车链接可识别平台。创建账号后沿用独立浏览器目录、登录身份同步和同名跨平台分组；一键分发会列出已添加的易车账号。
 
 - 配置了文章 `/article/index-new`、视频 `/videos/video`、图集 `/releaseImages` 三类官方创作入口，选择器均为 `verified: false`，需要真实登录后校准，不能视为已经验证的自动发布能力。
 - 内容采集使用文章和视频管理页自身的 `newslist` / `videolist` 响应，仅接受已发布条目；读取的是管理页实际加载的内容，不承诺全量历史分页。暂不提供按需远程搜索。
@@ -1179,24 +1323,37 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 
 - JPEG/BMP 输出 JPEG，静态 PNG 保留透明度输出 PNG；校正 EXIF 方向，不放大图片，生成文件不超过 10MB 后才继续。
 - 超限 GIF、动态 PNG、WebP 等未接入的格式会显示明确错误，避免丢失动画。坏图或压缩失败不会生成待发布草稿或分发任务。
-- 收件箱和任务使用缩小后的文件，并记录处理前后字节数、尺寸和原件位置。未超过阈值的文件保持原样，视频不受此规则影响。
-- 已保存的旧定时任务不批量改写；旧收件箱素材重新用于分发时会经过检查。后台补抓封面直接入库时，在后续分发上传阶段检查。
+- 分发任务使用缩小后的文件，并记录处理前后字节数、尺寸和原件位置。未超过阈值的文件保持原样，视频不受此规则影响。
+- 已保存的旧定时任务不批量改写；素材在每次分发上传阶段检查。后台补抓封面直接入库时，也在后续分发上传阶段检查。
 - 回归：`npm run test-image-resize`；`scripts/test-image-upload-http.js` 使用独立临时数据库验证完整上传流程，不接触真实账号或执行发布。
+
+## 正文配图统一化（2026-11-16）
+
+文章正文的配图（粘贴、导入 Word、选择文件、片段重传都算）在服务端落盘后、进入预览/任务之前统一处理一次，见 `lib/article-image-normalize.js`：
+
+- **有透明通道 → PNG**（无损保留透明，避免透明底被压成黑底）；**没有透明通道 → JPEG**（`-q:v 2`、4:4:4，文字和截图边缘不发糊）。
+- **最长边超过 1600px 等比缩小**，只缩小不放大，宽高取偶数；动图（GIF/动态 WebP）只取第一帧。
+- 去掉 EXIF/GPS 等元数据、去掉音轨/字幕等多余流；同一份原始字节重复处理结果完全一致，所以预览、重试、多账号分发各自重传原图也不会累积二次压缩。
+- 单张结果超过 10MB 视为失败并保留原图，不会阻断上传；处理失败的图记一条 `[article-image]` 警告后仍按原流程继续，坏字节在更早的格式校验里已被 415 拒绝。
+- 统一化后的文件沿用上传生命周期：预览请求结束即删除，创建任务则随任务保留；`imageNormalize` 记录原尺寸/原体积/目标格式/是否缩放，对外文件名同步换成真实扩展名（`photo.png` 内容其实是 JPEG 时会变成 `photo.jpg`）。
+- 正文配图顺序与 `articleBlocks` 的 `imageIndex` 不变；文章配图数量（最多 20 张）、正文长度等限制不变。
+- 封面仍走上面的“超过 10MB 才缩图”；页面截图/头像等其它上传不受影响。
+- 回归：`npm run test-article-image-normalize`、`test-image-upload`、`test-upload-lifecycle`；`scripts/test-image-upload-http.js` 需要一张 >10MB 的测试图验证完整链路。
 
 快手接入已补齐严格登录验证、采集解析和身份同步标签页保护；`npm run test-kuaishou` 使用模拟响应验证。当前快手接入的视频选择器仍为未实测状态，图文与纯文章会在预览中明确标为尚未接入。
 
 ## 时间选择、国内平台与名称优先（2026-11-03）
 
 - 发布时间支持立即/定时切换、日期和时间分开填写、30分钟/1小时/2小时后及明日09:00快捷选项。统一按北京时间解释和显示，提交明确时区的时间；过去、非法或不完整时间会阻止提交，不会降级为立即执行。定时执行需电脑和 AccountHub 服务持续运行。定时图文、文章和视频各自进入对应执行器。
-- 待发布收件箱先多选账号名称，选名称只显示其平台，不会勾选任何目标账号；随后选择对应平台/具体账号。取消名称会清除该名称下的目标。保存、刷新和已有提交记录仍按精确账号 ID 恢复。
+- 分发账号先多选账号名称，选名称只显示其平台，不会勾选任何目标账号；随后选择对应平台/具体账号。取消名称会清除该名称下的目标。保存、刷新和已有提交记录仍按精确账号 ID 恢复。
 - 新增微信公众号（https://mp.weixin.qq.com/）、网易号（https://mp.163.com/）、企鹅号（https://om.qq.com/userAuth/index）、大鱼号（https://mp.dayu.com/）四个独立账号环境入口。当前需在平台后台手动发布，自动登录识别、采集和自动填充未接入；应用不会把未知登录态显示为已登录，也不会把未配置的分发类型预览为可用。
-- 离线检查：`npm run test-schedule-picker`、`npm run test-domestic-platforms`、`npm run test-inbox-name-first`。均不调用真实账号或执行发布。
+- 离线检查：`npm run test-schedule-picker`、`npm run test-domestic-platforms`。均不调用真实账号或执行发布。
 
 ## 相同账号自动合并（2026-11-03）
 
 登录身份同步、登录态检测或手动识别身份时，只要发现**同平台且平台账号 ID 完全相同**，就保留最早添加的账号并自动合并重复记录，界面提醒“这个账号已经添加过了，已自动合并”。空 ID、不同平台或不同 ID 不参与合并。
 
-作品、指标、任务、收件箱目标、日志和分享链接的账号引用会一并归并；相同作品、同日指标和同任务目标去重，已成功的发布状态不会回退。重复浏览器窗口会关闭，但其浏览器目录保留作备份，不自动删除登录数据。后台同步产生的合并会在下一次账号刷新时提醒，同一事件不重复提示。
+作品、指标、任务、日志和分享链接的账号引用会一并归并；相同作品、同日指标和同任务目标去重，已成功的发布状态不会回退。重复浏览器窗口会关闭，但其浏览器目录保留作备份，不自动删除登录数据。后台同步产生的合并会在下一次账号刷新时提醒，同一事件不重复提示。
 
 隔离回归：`npm run test-account-merge`（界面测试默认连接 `127.0.0.1:5178`，可用 `AH_TEST_ORIGIN` 指定隔离服务）。测试不操作真实账号或平台。
 
@@ -1221,13 +1378,11 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 
 以上是本地环境隔离和配置一致性保护，不是平台反关联认证，不能保证账号无法被关联；独立目录也不会自动分离公网出口。离线回归：`npm run test-environment`，不打开真实账号、不操作平台。
 
-### 待发布收件箱：分区保存（2026-11-04）
+### 素材队列分区保存（2026-11-04，功能已随收件箱移除）
 
-素材队列按视频、图片、文章分区显示；每条草稿独立保存，各区可通过「保存本区修改」保存当前可见草稿的未保存修改。搜索及状态筛选继续生效，保存一个分区不会保存另一个分区的修改。标题和文案由用户手动填写。
+原待发布收件箱按视频、图片、文章分区显示素材队列，每区独立「保存本区修改」；该队列已随收件箱一起删除。
 
-图片自动识别、在线识别配置、识别接口和后台扫描已移除，保留现有草稿的标题、文案与素材。验证：npm run test-inbox-media。
-
-## B 站竖版放行 + 收件箱同步到一键分发（2026-11-04）
+## B 站竖版放行（2026-11-04）
 
 ### 一、B 站竖版视频被误判「视频方向不符」
 
@@ -1251,29 +1406,10 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 
 顺带修了一个口径问题：`previewDistribute` 现在会把服务端探针读到的真实宽高补进前端。浏览器解不出元数据时（webm / HEVC / 加密 mp4），规格面板不再一直停在「待校验」，封面建议也不会再和视频真实方向打架。
 
-### 二、收件箱发布改为「同步到一键分发」再确认
+### 二、验证方式
 
-**之前**：卡片上的「确认并填好待发布」直接 `POST /api/distribute/run`，点完任务就建好了，没有二次核对的余地。
-
-**现在**：收件箱只负责把内容送进一键分发，任务必须由人在分发页确认后才建。
-
-1. 收件箱卡片头部新增「选中」勾选圈，列表上方新增工具条：`已选 N 条 / 全选本页 / 清空选择 / 同步到一键分发`。单卡的按钮也改名为「同步到一键分发 ↗」，走同一条路径。
-2. 一键分发页顶部新增「待确认」篮子：`待确认 · 当前标题 · 第 i / N 条` + 可点击的条目标签 + `上一条 / 下一条 / 清空待确认`。
-3. 同步时带过去的是：标题、文案、话题、**收件箱里勾选的那几个目标账号**、视频 / 封面 / 图片文件。执行模式固定落在「填好待确认」（要自动提交得自己切）。表单里改完直接点「开始分发」，任务建好后自动载入下一条。
-4. 状态流转：同步时收件箱记 **编辑中**；「开始分发」成功建任务后才回写 **已提交** + `jobId` + 最终发出去的标题/文案/话题/账号。回写失败只提示，不影响已建好的任务。
-5. 全有或全无：任一条缺账号、缺视频、视频还没落盘，就整体不同步并说明是哪一条、缺什么，避免「一半进了分发页一半没有」。
-6. 素材按需取回：只有当前正在核对的那一条才 `fetch` 成 `File`，多条大视频不会同时进内存；切条时清空上一份文件与校验结论，不会串素材。
-7. 刷新页面会丢篮子（`File` 无法持久化），收件箱记录仍在，重新勾选同步即可。
-
-**改动文件**：`public/media-spec-core.js`（规格与首选比例）、`public/app.js`（篮子状态、预填、回写、`window.DistPrefill`、预览采纳服务端参数）、`public/inbox.js`（多选、`stageMany`、去掉直接建任务）、`public/index.html`（工具条与篮子结构）、`public/inbox.css` / `public/styles.css`（样式）、`scripts/test-media-spec.js`、新增 `scripts/test-inbox-stage.js`、`package.json`（`test-media-spec`、`test-inbox-stage`）。
-
-### 验证方式
-
-- `npm run test-media-spec` —— 31 项，含新增：720×1280 竖版通过且不报方向/比例/分辨率、横版不回归、竖版配横版封面仍被拦、首选比例按方向取、`publicSpecs` 的 B 站方向为 `any`。
-- `npm run test-inbox-stage` —— 29 项，隔离临时数据库 + 独立端口 5194 + 拦截 `/api/distribute/run`：多选 → 同步后**没有**创建任务 → 标题/文案/话题/账号/视频封面全部预填正确、模式为 `fill` → 服务端探针读到 720×1280 且 B 站 `mediaErrors` 为空 → 点「开始分发」才发 `mode=fill` 的请求 → 收件箱回写 `submitted` + `jobId` → 自动载入下一条且素材换成它自己的。
-- `npm run test-inbox-name-first` —— 收件箱账号名称分组逻辑未回归。
-- 界面截图：`shots/60-inbox-multiselect.png`（多选与同步条）、`shots/61-dist-basket.png`（待确认篮子 + 规格面板用服务端参数判为通过）。
-- 手工复核：`npm start` 重启服务 → `Ctrl+F5` 刷新 → 收件箱勾两条 →「同步到一键分发」→ 核对标题/账号/规格 →「开始分发」→ 回来看到「已提交」和任务号。
+- `npm run test-media-spec` —— 31 项，含：720×1280 竖版通过且不报方向/比例/分辨率、横版不回归、竖版配横版封面仍被拦、首选比例按方向取、`publicSpecs` 的 B 站方向为 `any`。
+- 界面截图：`shots/60-inbox-multiselect.png`、`shots/61-dist-basket.png`（2026-11-04 收件箱多选与待确认篮子的历史截图，相关功能已于 2026-11-14 移除）。
 
 ## GitHub 与版本更新（0.7.0 起）
 
@@ -1285,3 +1421,23 @@ node scripts/sync-tencent-docs.js --dry-run  # 只打印要写什么
 - GitHub Actions 检查源码与更新机制；稳定标签触发源码 ZIP、SHA-256 和 `update.json` 发布。
 
 详细流程、首次安装和失败处理见 [docs/VERSIONING.md](docs/VERSIONING.md)，每次正式版本变化见 [CHANGELOG.md](CHANGELOG.md)。
+
+## Photoshop 图层模板 & 壹伴扩展（2026-11-18 起）
+
+工具箱里多了两件东西，都是「非主力平台」的辅助能力，不影响既有分发流程。
+
+### 一、Photoshop 图层替换 / 拖动
+
+在 `http://127.0.0.1:5178/ps.html`（或「工具箱 → Photoshop · 图层模板」）里：选模板 → 点图层 → 拖图替换 → 画布上拖动/缩放定位 → 导出 PNG。
+
+- 后端两种模式：真实 Photoshop（通过 COM 驱动本机 PS，**优先 attach 你已经开着的 PS**，不会绕过 Adobe 正版校验）和 `mock` 模拟模式（`AH_PS=mock`，或页面顶栏点「模拟」，无 PS 也能演示换图/拖动/导出）。
+- 服务端不做图像合成：图层各自隔离导出成 PNG，前端叠加显示，拖动只改 CSS、松手才写回 PS，所以拖动是零延迟的。
+- 接口契约见 [docs/photoshop-bridge.md](docs/photoshop-bridge.md)；MCP 侧多了 6 个工具（`ah_ps_status / ah_ps_inspect / ah_ps_templates / ah_ps_replace_layer / ah_ps_move_layer / ah_ps_export`，写操作要 `confirm: true`）。
+
+### 二、公众号窗口自动挂壹伴
+
+打开公众号账号（`platform: wechat`）时，账号自己的 Chromium 会以 `--load-extension` 侧载 `vendor/yiban/unpacked` 里的壹伴小插件（MV3，12.4.4），不用用户自己装扩展。
+
+- 状态可查：`GET /api/extensions`；打开接口的回执里也带 `extensions: { requested, loaded, state }`，账号日志会写一条「已侧载扩展 壹伴（已生效）」。
+- 开关：`AH_YIBAN=on|all|off`、`AH_YIBAN_PLATFORMS=wechat,channels`、`AH_YIBAN_DIR=<目录>`；改完要重启服务，且已打开窗口要关掉重开才生效。
+- 扩展产物不进仓库（33MB）：`node scripts/fetch-yiban.js` 会重新下载并解包到 `vendor/yiban/unpacked`。取舍与已知的 MV2 残留、PAC 代理行为见 [docs/yiban-extension.md](docs/yiban-extension.md)。

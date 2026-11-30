@@ -88,7 +88,7 @@ function render() {
   $('#topics').textContent = first ? (first.topics || []).map(t => String(t).startsWith('#') ? t : '#' + t).join(' ') : '';
   $('#warnings').innerHTML = first ? (first.warnings || []).map(w => `<div class="${w.level === 'error' ? 'error' : 'warning'}">${esc(w.message)}</div>`).join('') : '';
  }
- $('#sendScope').textContent = `${state.platformName} · 已选 ${state.selectedIds.length} 个账号`;
+ $('#sendScope').textContent = `${state.platformName} · 已选 ${state.selectedIds.length} 个账号 · ${state.goal === 'submit' ? '后台全自动上传' : '前台上传（自己确认）'}`;
  $('#sendHint').textContent = state.canPrepareNext ? '可先在主窗口更换内容，再点击「准备下一条」载入新预览' : state.scheduledAt ? '定时发送：' + (state.scheduledLabel || state.scheduledAt) : '按本窗口的勾选与同步计划发送，预计平台同步的结果仍需核验';
  $('#sendPreview').disabled = state.sending || state.sent || state.uncertain || state.reasons.length > 0;
  $('#sendPreview').textContent = state.sending ? '提交中…' : state.sent ? '任务已提交' : state.uncertain ? '结果未确认' : state.scheduledAt ? '定时发送' : '发送';

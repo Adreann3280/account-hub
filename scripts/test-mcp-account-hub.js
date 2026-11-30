@@ -4,7 +4,7 @@
  *
  * 守住五件事：
  *   1. 协议层能跑通：initialize / tools/list / ping(id=0) 都是合法单行 JSON-RPC；
- *   2. 工具清单与约定完全一致（13 个，名字一个字都不能差）；
+ *   2. 工具清单与约定完全一致（18 个，名字一个字都不能差）；
  *   3. **所有工具的成功返回都必须是合法 JSON**（真服务逐个真调）：
  *      截断说明只能出现在 JSON 字段里（truncNote / truncatedBySize），绝不能拼在 JSON 外面——
  *      packList 曾经拼过「…(已截断，共 N 条)」，ah_list_contents limit=500 实测 8283 字符、
@@ -80,7 +80,6 @@ const EXPECTED_TOOLS = [
   'ah_list_accounts',
   'ah_account_detail',
   'ah_list_contents',
-  'ah_list_inbox',
   'ah_list_jobs',
   'ah_job_status',
   'ah_account_watch',
@@ -88,6 +87,12 @@ const EXPECTED_TOOLS = [
   'ah_distribute_preview',
   'ah_distribute_run',
   'ah_xccqc_list',
+  'ah_ps_status',
+  'ah_ps_inspect',
+  'ah_ps_replace_layer',
+  'ah_ps_move_layer',
+  'ah_ps_export',
+  'ah_ps_templates',
 ];
 
 /* ---------------- 极简 stdio 客户端 ---------------- */
@@ -315,14 +320,14 @@ async function main() {
     const list = await client.request('tools/list', {});
     const tools = list.result && Array.isArray(list.result.tools) ? list.result.tools : [];
     const names = tools.map((t) => t.name);
-    assert.equal(names.length, 13, 'tools/list 必须恰好 13 个工具，实际 ' + names.length + '：' + names.join(','));
+    assert.equal(names.length, 18, 'tools/list 必须恰好 18 个工具，实际 ' + names.length + '：' + names.join(','));
     assert.deepEqual(names.slice().sort(), EXPECTED_TOOLS.slice().sort(),
       '工具名单与约定不一致。实际：' + names.join(','));
     for (const tool of tools) {
       assert.ok(tool.description && tool.description.length > 10, tool.name + ' 缺少有意义的 description');
       assert.ok(tool.inputSchema && tool.inputSchema.type === 'object', tool.name + ' 的 inputSchema 必须是 object');
     }
-    logPass('tools/list 恰好 13 个工具且名字全部匹配');
+    logPass('tools/list 恰好 18 个工具且名字全部匹配');
 
     /* 1.6 ah_status 必须命中真实服务 */
     const status = await client.callTool('ah_status', {});
@@ -413,9 +418,8 @@ async function main() {
     const contentsAll = await callJson(client, 'ah_list_contents', { limit: 500 });
     assert.ok(contentsAll.text.length <= 12000 + 600,
       'ah_list_contents limit=500 必须被压在 MAX_TEXT 预算内，实际 ' + contentsAll.text.length + ' 字符');
-    // ah_list_inbox 的 limit 上限是 200（intArg 夹紧），这里故意传 500 一起验夹紧后仍合法
-    const inboxAll = await callJson(client, 'ah_list_inbox', { limit: 500 });
-    assert.ok(inboxAll.body.items.length <= 200, 'ah_list_inbox 的 limit 应被夹到 200，实际 ' + inboxAll.body.items.length);
+    const jobsClamped = await callJson(client, 'ah_list_jobs', { limit: 500 });
+    assert.ok(jobsClamped.body.items.length <= 200, 'ah_list_jobs 的 limit 应被夹到 200，实际 ' + jobsClamped.body.items.length);
 
     const firstJob = jobsAll.body.items.find((j) => j.status === 'finished') || jobsAll.body.items[0];
     assert.ok(firstJob && firstJob.id, 'ah_list_jobs 至少要返回 1 个任务，才测得了 ah_job_status');
@@ -454,7 +458,6 @@ async function main() {
       ' / contents ' + contentsAll.body.items.length + '(' + contentsAll.text.length + ' 字符)' +
       ' / detail.contents ' + detailBody.contents.items.length +
       ' / detail.contents(limit=5) ' + limited.items.length + ' truncated=' + limited.truncated +
-      ' / inbox ' + inboxAll.body.items.length +
       ' / jobs ' + jobsAll.body.items.length + ' / xccqc×3 / preview' +
       (previewRan ? previewText : '(SKIP，见上)') + '）');
 

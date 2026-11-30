@@ -19,11 +19,11 @@ const files = ['first.png', 'second.png'].map(name => {
 let base;
 
 function fixture(kind) {
-  const framed = kind === 'iframe', chooser = kind === 'chooser', dialog = kind === 'dialog';
+  const framed = kind === 'iframe', chooser = kind === 'chooser', dialog = kind === 'dialog' || kind === 'win-mask';
   const body = '<div class="' + (kind === 'prosemirror' ? 'ProseMirror' : 'ql-editor') + '" data-body contenteditable="true" style="min-height:100px">old draft<img src="/image/old.png" alt="old draft image"></div>';
   const editor = framed ? '<div class="tox-tinymce"><div class="tox-toolbar"><input data-inline type="file" accept="image/*"></div><iframe src="/frame"></iframe></div>'
     : '<div class="article-editor"><div class="ql-toolbar">' + (kind === 'cover-only' ? '' : chooser || dialog ? '<button class="ql-image" title="插入图片">图片</button>' : '<input data-inline type="file" accept="image/*">') + '</div>' +
-      (['prosemirror', 'ambiguous'].includes(kind) ? body.replace('class="ql-editor"', 'class="ProseMirror"') : '<div class="ql-container">' + body + '</div>') +
+      (['prosemirror', 'ambiguous'].includes(kind) ? body.replace('class="ql-editor"', 'class="ProseMirror"') : '<div class="ql-container">' + (kind === 'nested-toolbar' ? '<div class="ql-toolbar"><button>加粗</button></div>' : '') + body + '</div>') +
       (kind === 'ambiguous' ? '<div contenteditable="true">另一个正文编辑器</div>' : '') + '</div>';
   return '<!doctype html><meta charset="utf-8"><input data-title placeholder="标题">' +
     '<div class="cover"><label>封面<input data-cover type="file" accept="image/*"></label></div>' + editor +
@@ -35,11 +35,11 @@ function fixture(kind) {
     'const response=await fetch("/upload?name="+encodeURIComponent(file.name),{method:"POST",body:file});const result=await response.json();' +
     'const add=()=>{const img=body().ownerDocument.createElement("img");img.src=kind==="broken"?"/broken.png":result.url;img.alt=file.name;' +
     'if(kind==="prepend")body().prepend(img);else body().append(img);if(kind==="withdrawn")setTimeout(()=>img.remove(),800);};' +
-    'if(kind==="dialog"){window.pendingImage=add;document.querySelector("[data-insert]").disabled=false;}else add();' +
+    'if(kind==="dialog"||kind==="win-mask"){window.pendingImage=add;document.querySelector("[data-insert]").disabled=false;if(kind==="win-mask")document.querySelector(".upload-status").textContent="已成功上传 1 张图片";}else add();' +
     'if(kind==="chooser")input.remove();}' +
     'const input=document.querySelector("[data-inline]");if(input)input.onchange=()=>upload(input);' +
     (chooser ? 'document.querySelector(".ql-image").onclick=()=>{const input=document.createElement("input");input.type="file";input.accept="image/*";input.style.display="none";document.querySelector(".ql-toolbar").append(input);input.onchange=()=>upload(input);input.click();};' : '') +
-    (dialog ? 'document.querySelector(".ql-image").onclick=()=>{let d=document.querySelector("[role=dialog]");if(d)d.remove();d=document.createElement("div");d.setAttribute("role","dialog");d.innerHTML="<p>插入图片</p><input type=file accept=image/*><button data-insert disabled>插入</button>";document.body.append(d);const input=d.querySelector("input");input.onchange=()=>upload(input);d.querySelector("button").onclick=()=>{window.pendingImage();d.remove();};};' : '') +
+    (dialog ? 'document.querySelector(".ql-image").onclick=()=>{let d=document.querySelector("[role=dialog],.win-mask");if(d)d.remove();d=document.createElement("div");if(kind==="win-mask"){d.className="win-mask";d.innerHTML="<div class=local-upload><p>插入图片</p><input type=file accept=image/*><p class=upload-status>图片上传中</p><div data-insert>确定</div></div>";}else{d.setAttribute("role","dialog");d.innerHTML="<p>插入图片</p><input type=file accept=image/*><button data-insert disabled>插入</button>";}document.body.append(d);const input=d.querySelector("input");input.onchange=()=>upload(input);d.querySelector("[data-insert]").onclick=()=>{if(!window.pendingImage){window.prematureConfirm=(window.prematureConfirm||0)+1;return;}window.pendingImage();window.pendingImage=null;d.remove();};};' : '') +
     '</script>';
 }
 
@@ -53,12 +53,15 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
       getAccount: () => ({ id: item.accountId, platform: 'fixture' }), listContents: () => [],
       updateJob: (id, patch) => Object.assign(job, patch), updateJobItem: (id, acc, patch) => Object.assign(item, patch), addLog() {} },
     './browser': { open: async () => ({ reused: true, page }), checkLogin: async () => ({ state: 'logged_in' }) },
+    './browser-display': { executionMode: () => 'headed' },
     './platforms': { getPlatform: () => ({ id: 'fixture', name: 'Fixture', publish: { article: rule } }) },
     './adapt': { adaptArticle: c => ({ ...c, desc: adaptedDesc === undefined ? c.desc : adaptedDesc, blocked: false, warnings: [], charCount: { title: c.title.length, desc: c.desc.length } }) },
     './publish-entry': { enterPublishPage: async () => ({ ok: true, via: 'local fixture' }) },
     './declaration': { fillDeclaration: async () => { if (declarationHook) await declarationHook(); return { found: false, ok: true, detail: 'fixture' }; } },
     './article-images': { findArticleBody, insertArticleImages, verifyArticleImages, prepareArticleBlocks, fillArticleBlocks },
+    './article-word-upload': { usesWordImport: () => false },
     './publish': { waitPublishSettled: async () => ({ state: 'success', matched: '已发布', text: '已发布' }) },
+    './publish-receipt': { start: () => ({ stop: async () => {} }), track() {} },
     './publish-common': require('../lib/publish-common'),
     './page-risk': require('../lib/page-risk'), './platform-risk': require('../lib/platform-risk'),
     './dom-marks': { clearMarks: async () => 0, clearMarksInFrame: async () => 0 },
@@ -91,7 +94,7 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
       if (kind === 'iframe') await page.frameLocator('iframe').locator('[data-body]').waitFor();
       return page;
     }
-    for (const kind of ['quill', 'prosemirror', 'iframe', 'chooser', 'dialog']) {
+    for (const kind of ['quill', 'nested-toolbar', 'prosemirror', 'iframe', 'chooser', 'dialog', 'win-mask']) {
       const page = await open(kind), body = await findArticleBody(page, ['[data-body]']);
       await body.fill('正文文字在前');
       const result = await insertArticleImages(page, body, files, { timeoutMs: 3000 });
@@ -100,10 +103,42 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
       assert.ok((await body.textContent()).startsWith('正文文字在前'));
       assert.equal(await page.evaluate(() => window.coverUploads), 0);
       assert.equal(await page.evaluate(() => window.submits), 0);
+      if (kind === 'win-mask') assert.equal(await page.evaluate(() => window.prematureConfirm || 0), 0, 'wait for the uploader before confirming');
       assert.equal(await page.locator('[data-ah-article-target]').count(), 0);
       await page.close();
     }
     console.log('PASS: real file uploads append ordered images after text in Quill, ProseMirror, iframe, native chooser and image dialog; cover picker untouched');
+    {
+      const page = await open('prosemirror'), body = await findArticleBody(page, ['[data-body]']);
+      const blocks = [{ type: 'text', text: '原稿正文' }, { type: 'image', imageIndex: 0 }];
+      const plan = prepareArticleBlocks(blocks, [files[0]], '原稿正文', '原稿正文');
+      const result = await fillArticleBlocks(page, body, plan, [files[0]]);
+      assert.equal(result.ok, true);
+      await body.evaluate(el => {
+        const hidden = document.createElement('div'); hidden.style.display = 'none';
+        hidden.append(el.querySelector('img').cloneNode()); el.prepend(hidden);
+        el.insertAdjacentHTML('beforeend', '<div class="editor-image-menu">编辑搜图</div><span class="bjh-image-func-wrapper">编辑搜图</span><component-cursor>\u200b</component-cursor><div class="operation-wrapper">编辑</div>');
+      });
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, true, 'hidden image templates and platform tools do not change the article');
+      await body.evaluate(el => {
+        const image = [...el.querySelectorAll('img')].find(img => img.getClientRects().length);
+        const wrapper = document.createElement('div'); wrapper.className = 'ql-image-container';
+        image.replaceWith(wrapper); wrapper.append(image);
+        wrapper.insertAdjacentHTML('beforeend', '<span class="img-desc" data-desc="">点击添加图片描述（最多60个字）</span><span class="img-edit">编辑</span>');
+      });
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, true, 'Sohu image controls are excluded from article text');
+      await body.locator('.img-desc').evaluate(el => { el.dataset.desc = '用户图注'; el.textContent = '用户图注'; });
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, false, 'real image captions remain part of article text');
+      await body.locator('.img-desc').evaluate(el => { el.dataset.desc = ''; el.textContent = '点击添加图片描述（最多60个字）'; });
+      await body.evaluate(el => el.insertAdjacentHTML('beforeend', '<div class="editor-image"><div class="editor-embedBlock"><input placeholder="请输入图片描述" value=""><span>0/50</span></div></div>'));
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, true, 'Autohome caption counters are excluded from article text');
+      await body.locator('input[placeholder="请输入图片描述"]').fill('用户输入的图注');
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, false, 'Autohome user captions are compared');
+      await body.locator('input[placeholder="请输入图片描述"]').fill('');
+      await body.evaluate(el => el.insertAdjacentHTML('beforeend', '<p>编辑搜图</p>'));
+      assert.equal((await verifyArticleImages(body, result.snapshot, result.layout)).ok, false, 'real article text remains part of the comparison');
+      await page.close();
+    }
     for (const kind of ['cover-only', 'broken', 'prepend', 'ambiguous']) {
       const page = await open(kind), body = await findArticleBody(page, ['[data-body]']); await body.fill('正文');
       const result = await insertArticleImages(page, body, files, { timeoutMs: 500 });
@@ -153,6 +188,23 @@ function engine(page, content, mode = 'submit', declarationHook, adaptedDesc) {
       await page.close();
     }
     console.log('PASS: formatted text-only articles retain bold/underline/italic/strike in rich editors and iframe; stripped formatting fails verification');
+    {
+      const page = await open('quill'), body = await findArticleBody(page, ['[data-body]']);
+      const text = '首段有缩进\n末段无缩进';
+      const blocks = [{ type: 'text', text, html: '<div style="text-indent:2em"><p><strong>首段有缩进</strong></p><p style="text-indent:0">末段无缩进</p></div>' }];
+      const result = await fillArticleBlocks(page, body, prepareArticleBlocks(blocks, [], text, text), []);
+      assert.equal(result.ok, true, result.detail);
+      assert.match(await body.textContent(), /^\u3000\u3000首段有缩进/);
+      assert.equal(result.layout.indentation, '\u3000\u3000首段有缩进末段无缩进');
+      await body.evaluate(el => {
+        const start = el.querySelector('strong,b').firstChild;
+        start.data = start.data.replace(/^[\u3000\u2002]+/, '');
+      });
+      const lost = await verifyArticleImages(body, [], result.layout);
+      assert.equal(lost.ok, false);
+      assert.match(lost.detail, /首行缩进未完整保留/);
+      await page.close();
+    }
     {
       const page = await open('prosemirror'), body = await findArticleBody(page, ['[data-body]']);
       const blocks = [richBlocks[0], { type: 'image', imageIndex: 0 },

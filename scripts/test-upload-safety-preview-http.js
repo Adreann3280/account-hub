@@ -24,8 +24,7 @@ const { createPreviewMediaCache } = require('../lib/preview-media');
   fs.writeFileSync(path.join(upload, 'legacy.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>window.fixture=true</script></svg>');
   fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify({ version: 1,
     accounts: [{ id: 'fixture-account', platform: 'douyin', nickname: 'Isolated fixture' }],
-    contents: [], metrics: [], logs: [], inbox: [], jobs: [], ipLabels: {}, accountMerges: [] }));
-  fs.writeFileSync(path.join(dir, 'wechat-sync.json'), JSON.stringify({ enabled: false, workDir: dir, accountRoot: '', sourceId: '' }));
+    contents: [], metrics: [], logs: [], jobs: [], ipLabels: {}, accountMerges: [] }));
   const port = await new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
   const child = spawn(process.execPath, ['server.js'], { cwd: root, windowsHide: true,
     env: { ...process.env, AH_DATA_DIR: dir, AH_NO_SEED: '1', AH_PORT: String(port), YICHEN_VAULT_DIR: path.join(dir, 'vault') }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -41,19 +40,19 @@ const { createPreviewMediaCache } = require('../lib/preview-media');
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(ready, logs);
-    assert.equal((await fetch(base + '/api/inbox', { method: 'POST', headers: { origin: 'https://outside.invalid' } })).status, 403);
+    assert.equal((await fetch(base + '/api/distribute/preview', { method: 'POST', headers: { origin: 'https://outside.invalid' } })).status, 403);
     const reboundStatus = await new Promise((resolve, reject) => {
       require('node:http').get(base + '/api/meta', { headers: { Host: 'outside.invalid:' + port } }, res => {
         res.resume(); resolve(res.statusCode);
       }).on('error', reject);
     });
     assert.equal(reboundStatus, 403);
-    const unsafe = new FormData(); unsafe.append('sourceMsgId', 'unsafe');
+    const unsafe = new FormData();
     unsafe.append('images', new Blob(['<svg><script>fixture()</script></svg>']), 'image.svg');
-    assert.equal((await fetch(base + '/api/inbox', { method: 'POST', body: unsafe })).status, 415);
-    const spoofed = new FormData(); spoofed.append('sourceMsgId', 'spoofed');
+    assert.equal((await fetch(base + '/api/distribute/preview', { method: 'POST', body: unsafe })).status, 415);
+    const spoofed = new FormData();
     spoofed.append('images', new Blob(['<html>not an image</html>']), 'image.png');
-    assert.equal((await fetch(base + '/api/inbox', { method: 'POST', body: spoofed })).status, 415);
+    assert.equal((await fetch(base + '/api/distribute/preview', { method: 'POST', body: spoofed })).status, 415);
     await new Promise(resolve => setTimeout(resolve, 40));
     assert.deepEqual(list(), ['legacy.svg'], 'rejected uploads are cleaned');
     const legacy = await fetch(base + '/uploads/legacy.svg');
@@ -63,10 +62,11 @@ const { createPreviewMediaCache } = require('../lib/preview-media');
     assert.match(legacy.headers.get('content-security-policy'), /sandbox/);
 
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=', 'base64');
-    const image = new FormData(); image.append('sourceMsgId', 'safe'); image.append('images', new Blob([png]), 'image.png');
-    const accepted = await fetch(base + '/api/inbox', { method: 'POST', body: image });
-    assert.equal(accepted.status, 200); const saved = (await accepted.json()).item.images[0];
-    assert.equal((await fetch(base + saved.url)).headers.get('x-content-type-options'), 'nosniff');
+    const image = new FormData(); image.append('contentType', 'imageText');
+    image.append('accountIds', JSON.stringify(['fixture-account']));
+    image.append('images', new Blob([png]), 'image.png');
+    const accepted = await fetch(base + '/api/distribute/media', { method: 'POST', body: image });
+    assert.equal(accepted.status, 200); assert.ok((await accepted.json()).mediaId);
     const before = list();
     const video = Buffer.alloc(1024 * 1024); video.writeUInt32BE(24, 0); video.write('ftypisom', 4);
     const mediaForm = new FormData(); mediaForm.append('video', new Blob([video]), 'video.mp4');
@@ -83,6 +83,19 @@ const { createPreviewMediaCache } = require('../lib/preview-media');
       assert.deepEqual(list(), before, 'JSON previews do not write video copies');
     }
     assert.equal((await json('/api/distribute/preview', { mediaId: 'expired-fixture' })).status, 409);
+    // 用户报错场景：JPEG 字节被命名为 .png（粘贴 HTML 的 data:image/png 常常名不副实）。
+    // 旧逻辑直接 415「素材内容与文件格式不符：article-image-1.png」，现在按真实格式归一化后预览成功。
+    const jpeg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex');
+    const misnamed = new FormData();
+    misnamed.append('contentType', 'imageText');
+    misnamed.append('accountIds', JSON.stringify(['fixture-account']));
+    misnamed.append('images', new Blob([jpeg]), 'article-image-1.png');
+    const normalized = await fetch(base + '/api/distribute/preview', { method: 'POST', body: misnamed });
+    assert.equal(normalized.status, 200, logs);
+    const normalizedBody = await normalized.json();
+    assert.equal(path.extname(normalizedBody.images[0].name), '.jpg');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(list(), ['legacy.svg'], 'normalized preview uploads are cleaned');
     assert.equal((await (await fetch(base + '/api/jobs')).json()).jobs.length, 0);
     console.log('PASS: unsafe/spoofed uploads rejected and cleaned; legacy active content isolated; Origin/Host guarded; media probed once, JSON previews survive temp-file removal; cache expiry/bounds; no jobs.');
   } finally {

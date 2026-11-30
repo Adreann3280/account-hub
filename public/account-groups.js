@@ -16,12 +16,14 @@
   function groupAccountsByName(accounts) {
     const groups = new Map();
     (accounts || []).forEach((account, index) => {
-      const name = accountName(account);
+      const manualName = clean(account.nameGroup);
+      const name = manualName || accountName(account);
       // Unnamed accounts never share a group, even if they have the same IP.
       const key = name ? 'name:' + name : 'account:' + (account.id || index);
       if (!groups.has(key)) groups.set(key, { key, name: name || '待同步昵称 · ' + (account.platformName || account.platform || '账号'),
-        isUnknown: !name, accounts: [], platforms: {}, ips: [], probedAt: null });
+        isUnknown: !name, isManual: false, accounts: [], platforms: {}, ips: [], probedAt: null });
       const group = groups.get(key);
+      if (manualName) group.isManual = true;
       group.accounts.push(account);
       const pid = account.platform || '';
       group.platforms[pid] = (group.platforms[pid] || 0) + 1;

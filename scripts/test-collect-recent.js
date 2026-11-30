@@ -30,6 +30,7 @@ function fixture(pages = []) {
     static now() { return NOW; }
   }
   const overrides = {
+    './content-interaction': { scrollContentPage: page => page.evaluate(() => {}) },
     './browser': { open: async () => ({ context: ctx, page: { close: async () => {} }, reused: false }),
       checkLogin: async () => ({ state: 'logged_in' }) },
     './platforms': { getPlatform: () => platform },

@@ -101,7 +101,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     mode = 'cleanup'; started.length = 0;
     await page.click('#btnContentRefreshAll');
     await page.waitForFunction(() => !S.contentRefreshing);
-    assert.match(await page.locator('#contentRefreshStatus').innerText(), /更新 6 条作品.*清理 1 条无对应已发布作品的记录/);
+    assert.match(await page.locator('#contentRefreshStatus').innerText(), /更新 6 条作品.*清理 1 条同日无匹配且未绑定链接的记录/);
     assert.equal(await page.locator('[data-content-select="row-1"]').count(), 0, 'removed works disappear after refresh');
     assert.equal(await page.evaluate(() => S.contentSelected.size), 0, 'removed works are pruned from the selection');
     assert.equal(await page.locator('#btnContentExportSelected').isDisabled(), true);

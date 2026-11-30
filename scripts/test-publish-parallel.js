@@ -1,11 +1,12 @@
 'use strict';
-// 纯内存 fixture：不碰真实账号、真实浏览器或真实 data/。
+// 纯内存 fixture：不碰真实账号、真实浏览器或真实 data/（同步关系用空的手工关联表桩注入）。
 //
 // 一键分发的发送编排（lib/platform-sync.js 的 runItems）：
 //   - 不同平台分道并行（默认 3 条道，取视频上传槽位）
 //   - 同一平台严格逐个，绝不并发
 //   - AH_PUBLISH_PARALLEL=false 退回严格串行；AH_PUBLISH_LANES=1..6 单独调道数
 //   - 一条道抛错时等其余道收敛后再抛，不留「任务已判失败、账号还在跑」
+//   - 「谁不直发」只由账号管理页手工维护的关联表决定，这里注入空表，全部直发
 const assert = require('node:assert/strict');
 const { createPlatformSync, parallelPublishEnabled, parallelPublishLanes } = require('../lib/platform-sync');
 const { itemStillDispatchable } = require('../lib/publish-common');
@@ -35,12 +36,11 @@ function fixture(pairs) {
     listContents: () => [],
     flush: () => {},
   };
-  const probe = {
-    queryAccount: async () => ({ status: 'unsupported', relations: [] }),
-    inspectPage: async () => ({ status: 'unknown', relations: [], observations: [] }),
-  };
+  // 手工关联表桩：空表 = 没有任何「源账号 → 目标账号」的同步关系，全部账号直发。
+  // 必须显式注入：假 store 没有 DATA_DIR，不注入就会去读真实 data/associations.json。
+  const associations = { list: () => [] };
   const service = createPlatformSync({
-    store, probe, now: () => Date.now(), autoConfirm: () => ({ register: () => false }),
+    store, associations, now: () => Date.now(), autoConfirm: () => ({ register: () => false }),
   });
   return { accounts, job, service };
 }
@@ -206,7 +206,7 @@ function laneConfig() {
   });
 }
 
-/* [7] 派发已经排进队列、排队期间才被「平台同步发现」覆盖：三条链都不许再直接发一次 */
+/* [7] 派发已经排进队列、排队期间才被同步计划（手工关联表）覆盖：三条链都不许再直接发一次 */
 async function coveredItemNeverPublishes() {
   for (const file of ['lib/publish.js', 'lib/publish-image.js', 'lib/publish-article.js']) {
     const uploads = [];
@@ -215,7 +215,7 @@ async function coveredItemNeverPublishes() {
       platformSync: {
         runItems: async (job, mode, queue, execute) => {
           const target = queue.find(item => item.accountId === 'target');
-          // 模拟另一个平台道的发布页发现「同步到本平台、目标就是这条」：
+          // 模拟另一个平台道按关联表把「目标由源账号同步」写进条目：
           // 目标立刻变成「由源账号同步」，但它的派发已经排进队列。
           target.status = 'need_confirm'; target.syncFromAccountId = 'source'; target.syncState = 'waiting-source';
           await execute(target);

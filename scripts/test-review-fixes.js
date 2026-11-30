@@ -14,7 +14,7 @@ const tests = [
   'test-article.js', 'test-article-images-http.js', 'test-article-images-ui.js', 'test-article-images.js',
   'test-article-layout.js', 'test-word-import.js', 'test-clipboard-rtf.js',
   'test-article-import-http.js', 'test-article-import-ui.js',
-  'test-platform-sync-plan.js', 'test-platform-sync-probe.js', 'test-platform-sync-service.js', 'test-platform-sync-ui.js',
+  'test-associations.js', 'test-platform-sync-plan.js', 'test-platform-sync-service.js', 'test-platform-sync-ui.js',
   'test-platform-sync-engines.js', 'test-platform-sync-http.js',
 ];
 const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-review-fixes-'));

@@ -1,0 +1,141 @@
+/* 微信素材面板：缩略图网格 + 选择 + 导出/导入批次台 */
+
+.wm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 0 18px 14px;
+}
+
+.wm-toolbar .wm-month { width: 132px; }
+.wm-toolbar .wm-search { flex: 1 1 220px; min-width: 180px; max-width: 340px; }
+.wm-toolbar .wm-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.wm-toolbar .wm-select-all input { width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer; }
+
+.wm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
+  gap: 14px;
+  padding: 0 18px 6px;
+}
+
+.wm-item {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color .12s ease, box-shadow .12s ease, transform .12s ease;
+}
+.wm-item:hover { border-color: #b9c1cf; box-shadow: 0 6px 18px rgba(16,24,40,.08); transform: translateY(-1px); }
+.wm-item.picked { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-soft); }
+
+.wm-thumb {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  background: #f2f4f8 center/cover no-repeat;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.wm-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.wm-thumb .wm-fallback { font-size: 12px; color: var(--muted); text-align: center; padding: 8px; line-height: 1.5; }
+.wm-thumb .wm-play {
+  position: absolute;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: rgba(16,24,40,.58);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  padding-left: 3px;
+  pointer-events: none;
+}
+
+.wm-check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--brand);
+  cursor: pointer;
+  z-index: 2;
+}
+
+.wm-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16,24,40,.62);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.6;
+  letter-spacing: .2px;
+}
+.wm-badge.video { background: rgba(176,63,63,.82); }
+
+.wm-meta {
+  padding: 9px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wm-meta .wm-chat {
+  font-size: 12.5px;
+  color: var(--text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wm-meta .wm-sub { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+
+.wm-more { padding: 10px 18px 16px; display: none; justify-content: center; }
+.wm-more.visible { display: flex; }
+
+.wm-sync-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 0 18px 18px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.wm-sync-row .wm-switch { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
+.wm-sync-row .wm-switch input { width: 16px; height: 16px; accent-color: var(--brand); cursor: pointer; }
+.wm-sync-row select { width: 132px; }
+
+.wm-note {
+  margin: 0 18px 16px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: #f6f8fc;
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.7;
+}
+.wm-note code { background: #eef1f7; padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+
+@media (max-width: 760px) {
+  .wm-grid { grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 10px; padding: 0 12px 6px; }
+  .wm-toolbar { padding: 0 12px 12px; }
+}

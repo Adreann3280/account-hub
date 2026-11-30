@@ -35,15 +35,18 @@ const AGGREGATORS = new Set(['test-review-fixes.js']);
 // 这样 npm test 才能当门禁用。修好后会自动提示移出清单。
 // 注意：往这里加东西必须是"确认过与当前改动无关"的，否则就是放水。
 const KNOWN_FAILS = {
-  'test-baijiahao-profile.js': '既有偏差：fetchProfile 对 fixture 返回 ok=false（2026-11-07 审查发现，未查明是测试还是实现过期）',
+  // 2026-11-16：test-baijiahao-profile.js 已修好移出。它红的原因是夹具过期而不是实现有问题——
+  // lib/profile.js 早在 v0.6.2 基线里就会在写回身份后调 require('./account-merge').mergeDuplicates()，
+  // 而离线夹具只桩了 fs/path/platforms/browser/store，缺 './account-merge'（还有 store.getAccount），
+  // 于是 fetchProfile 直接落到 catch 里返回 ok:false。补桩后转绿，现在是真门禁。
 };
 
 // 需要外部运行环境／专门输入、默认组里无法判定的用例：
 //   test-distribute           必须显式给 AH_BASE 指向一次性实例（它以前默认打 5178 生产），
 //                             无人值守时跑它只会撞守卫并制造假红。
 //                             AH_BASE=http://127.0.0.1:<port> node scripts/test-distribute.js
-//   test-image-upload-http    需要一张 >10MB 的测试图（验证"原图保留、草稿用缩略图"），
-//                             样例封面只有 255KB 不满足。
+//   test-image-upload-http    需要一张 >10MB 的测试图（验证正文图统一化：最长边 1600、
+//                             不透明转 JPEG、原图即时清理、URL 可用）。样例封面只有 255KB 不满足。
 //                             AH_RESIZE_FIXTURE=<大图路径> node scripts/test-image-upload-http.js
 const NEEDS_EXTERNAL = new Set(['test-distribute.js', 'test-image-upload-http.js']);
 

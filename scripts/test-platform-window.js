@@ -19,7 +19,12 @@ const accounts = [
 ].map(a => ({ ...a, summary: {}, createdAt: new Date().toISOString(), loginState: 'logged_in' }));
 const unexpectedMutations = [];
 const app = express();
+app.use(express.json());
 app.use('/api', (req, res) => {
+ if (req.method === 'POST' && req.path === '/distribute/sync-plan') {
+  const requestedAccountIds = req.body.accountIds || [];
+  return res.json({ ok: true, plan: { requestedAccountIds, directAccountIds: requestedAccountIds, covered: [], unknown: [], conflicts: [] } });
+ }
  if (req.method !== 'GET' && req.path !== '/tencent-sync/close') unexpectedMutations.push(req.method + ' ' + req.path);
  if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
  if (req.path === '/accounts') return res.json({ ok: true, accounts });
@@ -35,7 +40,7 @@ function fields(request) {
  }
  const raw = request.postDataBuffer().toString('utf8');
  const get = name => { const match = raw.match(new RegExp('name="' + name + '"\\r\\n\\r\\n([\\s\\S]*?)\\r\\n--')); return match ? match[1] : ''; };
- return { accountIds: JSON.parse(get('accountIds') || '[]'), title: get('title'), desc: get('desc'), mode: get('mode'), contentType: get('contentType'), scheduledAt: get('scheduledAt'), transport: 'multipart' };
+ return { accountIds: JSON.parse(get('accountIds') || '[]'), title: get('title'), desc: get('desc'), mode: get('mode'), goal: get('goal'), executionMode: get('executionMode'), contentType: get('contentType'), scheduledAt: get('scheduledAt'), transport: 'multipart' };
 }
 (async () => {
  const server = app.listen(0, '127.0.0.1');
@@ -48,6 +53,7 @@ function fields(request) {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
   const page = await context.newPage();
+  page.on('dialog', dialog => dialog.accept());
   const errors = []; context.on('page', p => p.on('pageerror', e => errors.push(e.message))); page.on('pageerror', e => errors.push(e.message));
   const previews = [], sends = [], mediaUploads = []; let blocked = false, failSend = false;
   await context.route('**/api/distribute/media', route => {
@@ -77,6 +83,18 @@ function fields(request) {
   await page.check('[data-acc="pop-a"]'); await page.check('[data-acc="pop-b"]');
   await page.fill('#distTitle', 'Snapshot title'); await page.fill('#distDesc', 'Snapshot description');
   await page.setInputFiles('#distVideo', { name: 'preview.mp4', mimeType: 'video/mp4', buffer: Buffer.from('fixture video; not a real upload') });
+  assert.equal(await page.locator('#distModes input').count(), 2);
+  assert.equal(await page.locator('#distBreakAt').count(), 0);
+  assert.equal(await page.locator('#distModes').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length), 2);
+  assert.deepEqual(await page.evaluate(() => {
+   const form = buildDistForm(true);
+   return ['mode', 'goal', 'executionMode'].map(key => form.get(key));
+  }), ['fill', 'upload', 'headed']);
+  await page.check('input[name="distGoal"][value="submit"]');
+  assert.deepEqual(await page.evaluate(() => {
+   const form = buildDistForm(true);
+   return ['mode', 'goal', 'executionMode'].map(key => form.get(key));
+  }), ['submit', 'submit', 'virtual-display']);
   assert.equal(await page.evaluate(() => {
    const first = buildDistForm(false).get('video'), second = buildDistForm(false).get('video');
    return first === second && first === document.querySelector('#distVideo').files[0];
@@ -109,11 +127,14 @@ function fields(request) {
   await popup.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
   assert.equal(await popup.locator('#sendPreview').isDisabled(), false);
   await page.fill('#distTitle', 'Changed title after preview');
+  await page.check('input[name="distGoal"][value="upload"]');
+  assert.match(await popup.locator('#sendScope').innerText(), /后台全自动上传/);
   await popup.screenshot({ path: path.join(output, 'platform-popup.png') });
   await popup.evaluate(() => { document.querySelector('#sendPreview').click(); document.querySelector('#sendPreview').click(); });
   await popup.waitForFunction(() => document.querySelector('#sendPreview').textContent === '任务已提交');
   assert.equal(sends.length, 1); assert.deepEqual(sends[0].accountIds, ['pop-a']);
   assert.equal(sends[0].title, 'Snapshot title'); assert.equal(sends[0].mode, 'submit');
+  assert.equal(sends[0].goal, 'submit'); assert.equal(sends[0].executionMode, 'virtual-display');
   assert.equal(sends[0].contentType, 'video');
   assert.equal(await popup.locator('#sendPreview').isDisabled(), true);
   await popup.click('#viewTask'); await page.locator('#view-history').waitFor({ state: 'visible' });
@@ -122,12 +143,13 @@ function fields(request) {
 
   // XHS runs the normal auto-publish chain again: main entry previews and submits, popup sends.
   await page.click('[data-view="distribute"]');
+  await page.check('input[name="distGoal"][value="submit"]');
   await page.click('#btnDistNone'); await page.check('[data-acc="pop-c"]');
   await page.check('input[name="distType"][value="imageText"]');
   await page.setInputFiles('#distImages', { name: 'xhs-image.png', mimeType: 'image/png', buffer: png });
   assert.equal(await page.locator('#btnDistRun').isDisabled(), false, 'XHS must be dispatchable from the main entry again');
   assert.equal(await page.locator('#distManualPublishing').isVisible(), false, 'the manual-publishing notice block must be gone');
-  assert.equal(await page.locator('#distModes input:enabled').count(), 3, 'all three modes must stay selectable for XHS');
+  assert.equal(await page.locator('#distModes input:enabled').count(), 2, 'both execution modes must stay selectable for XHS');
   await page.click('#btnDistPreview');
   await page.waitForFunction(() => document.querySelector('#distPreview').textContent.includes('Changed title after preview'));
   assert.equal(/人工发布/.test(await page.locator('#distPreview').innerText()), false, 'the preview card may not claim manual publishing any more');
@@ -137,6 +159,7 @@ function fields(request) {
   assert.equal(sends.length, xhsMainSend + 1, 'Main entry must actually submit the XHS task now');
   assert.deepEqual(sends[sends.length - 1].accountIds, ['pop-c']);
   assert.equal(sends[sends.length - 1].contentType, 'imageText');
+  assert.equal(sends[sends.length - 1].executionMode, 'virtual-display');
   const imageEvent = page.waitForEvent('popup'); await page.click('#distAccounts [data-platform-window="xiaohongshu"]');
   const image = await imageEvent; await image.waitForLoadState();
   await image.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
@@ -179,21 +202,66 @@ function fields(request) {
   assert.equal(await page.locator('#btnDistRun').isDisabled(), false, 'XHS can now be dispatched together with other platforms');
   await page.uncheck('[data-acc="pop-c"]');
   assert.equal(await page.locator('#distManualPublishing').isVisible(), false);
-  assert.equal(await page.locator('#distModes input:enabled').count(), 3);
+  assert.equal(await page.locator('#distModes input:enabled').count(), 2);
   // Legacy rows keep their terminal shareLink state instead of being re-queued for auto fetch.
   await page.evaluate(() => renderDistJob({ id: 'legacy-share', mode: 'submit', status: 'finished', content: {}, items: [{ accountId: 'pop-c', platform: 'xiaohongshu', status: 'need_confirm', shareLink: { status: 'manual' }, steps: [] }] }, 'history'));
   assert.equal((await page.locator('#historyJobTable').innerText()).includes('正在后台自动获取分享链接'), false, 'legacy manual share rows must not be resurrected as auto fetch');
   console.log('PASS: XHS dispatches from the main entry and from its popup, keeps future schedules sendable, and leaves legacy manual share rows terminal.');
 
+  // Foreground uploads use the same mapping from both normal entry points.
+  await page.check('input[name="distGoal"][value="upload"]');
+  const frontMainSend = sends.length;
+  await page.evaluate(() => runDistribute());
+  assert.equal(sends.length, frontMainSend + 1);
+  assert.equal(sends.at(-1).mode, 'fill');
+  assert.equal(sends.at(-1).goal, 'upload');
+  assert.equal(sends.at(-1).executionMode, 'headed');
+  const frontEvent = page.waitForEvent('popup');
+  await page.locator('#distAccounts [data-platform-window="toutiao"]').first().click();
+  const front = await frontEvent; await front.waitForLoadState();
+  await front.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
+  assert.match(await front.locator('#sendScope').innerText(), /前台上传（自己确认）/);
+  await page.check('input[name="distGoal"][value="submit"]');
+  await front.click('#sendPreview');
+  await front.waitForFunction(() => document.querySelector('#sendPreview').textContent === '任务已提交');
+  assert.equal(sends.at(-1).mode, 'fill');
+  assert.equal(sends.at(-1).goal, 'upload');
+  assert.equal(sends.at(-1).executionMode, 'headed');
+  await front.close();
+  await page.evaluate(() => setDistGoal('preview'));
+  assert.equal(await page.locator('input[name="distGoal"]:checked').inputValue(), 'upload', 'old preview drafts migrate to foreground upload');
+  await page.check('input[name="distGoal"][value="submit"]');
+  console.log('PASS: exactly two execution choices map to headed fill and virtual-display submit, including immutable popup snapshots and legacy draft mapping.');
+
+  const takeoverJob = { id: 'takeover-fixture', status: 'running', mode: 'submit', goal: 'submit', executionMode: 'virtual-display',
+   content: {}, items: [{ accountId: 'pop-a', accountName: '头条账号甲', platform: 'toutiao', status: 'running', currentStep: '上传', steps: [] }] };
+  const takeoverRequests = [];
+  const takenJob = { ...takeoverJob, status: 'finished', items: [{ ...takeoverJob.items[0], status: 'need_confirm', manualTakeover: { state: 'active' } }] };
+  await context.route('**/api/jobs/takeover-fixture', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, job: takenJob }) }));
+  await context.route('**/api/jobs/takeover-fixture/items/pop-a/takeover', route => {
+   takeoverRequests.push(route.request().method());
+   return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, preserved: true,
+    detail: '当前窗口已调到前台，上传和编辑状态已保留' }) });
+  });
+  await page.evaluate(job => { stopDistPoll(); S.distJobId = job.id; S.distJob = job; renderDistJob(job); }, takeoverJob);
+  const takeoverButton = page.locator('#distJobTable [data-takeover="pop-a"]');
+  assert.equal(await takeoverButton.innerText(), '接管到前台');
+  assert.equal(await takeoverButton.isEnabled(), true);
+  await takeoverButton.click();
+  await page.waitForFunction(() => document.querySelector('#distJobTable [data-takeover="pop-a"]')?.textContent === '打开接管窗口');
+  assert.deepEqual(takeoverRequests, ['POST']);
+  await page.locator('#distModes').screenshot({ path: path.join(output, 'distribution-execution-modes.png') });
+  console.log('PASS: running-task takeover stays available and calls the selected job/account endpoint.');
+
   // Other-platform articles still refresh, block invalid content and protect uncertain sends.
   await page.check('input[name="distType"][value="article"]');
-  await page.fill('#distTitle', 'Article title'); await page.fill('#distDesc', 'Article body');
+  await page.fill('#distTitle', 'Article title'); await page.fill('#distArticlePreview', 'Article body');
   const articleEvent = page.waitForEvent('popup'); await page.locator('#distAccounts [data-platform-window="toutiao"]').first().click();
   const article = await articleEvent; await article.waitForLoadState();
   await article.waitForFunction(() => !document.querySelector('#sendPreview').disabled);
   assert.equal(await article.locator('#media video').count(), 0);
-  await page.fill('#distDesc', 'New article body'); await article.click('#refreshPreview');
-  await article.waitForFunction(() => document.querySelector('#previewDesc').textContent === 'New article body');
+  await page.fill('#distArticlePreview', 'New article body'); await article.click('#refreshPreview');
+  await article.waitForFunction(() => document.querySelector('#previewDesc').textContent.trim() === 'New article body');
   blocked = true; await article.click('#refreshPreview');
   await article.locator('#warnings .error').waitFor();
   assert.equal(await article.locator('#sendPreview').isDisabled(), true);

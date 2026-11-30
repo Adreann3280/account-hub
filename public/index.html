@@ -6,9 +6,11 @@
 <title>AccountHub · 多账号环境管理平台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
 <link rel="stylesheet" href="styles.css" />
-<link rel="stylesheet" href="inbox.css" />
+<link rel="stylesheet" href="proprietary.css" />
 <link rel="stylesheet" href="phone.css" />
 <link rel="stylesheet" href="updates.css" />
+<link rel="stylesheet" href="batch-window.css" />
+<link rel="stylesheet" href="wechat-media.css" />
 </head>
 <body>
 <aside class="sidebar">
@@ -24,14 +26,12 @@
     <button class="nav-item active" data-view="overview"><span class="ni">◍</span>数据总览</button>
     <button class="nav-item" data-view="accounts"><span class="ni">▤</span>账号管理</button>
     <button class="nav-item" data-view="content"><span class="ni">≡</span>内容与流量</button>
+    <button class="nav-item" data-view="wechat-media"><span class="ni">▦</span>微信素材</button>
     <button class="nav-item" data-view="distribute"><span class="ni">↗</span>一键分发</button>
-    <button class="nav-item" data-view="inbox"><span class="ni">✉</span>待发布收件箱<span class="nav-badge hidden" id="inboxBadge">0</span></button>
     <button class="nav-item" data-view="phone"><span class="ni">▯</span>手机发布</button>
     <button class="nav-item" data-view="history"><span class="ni">◷</span>任务历史</button>
+    <button class="nav-item" data-view="ai-monitor"><span class="ni">✦</span>AI 发布监控</button>
     <button class="nav-item" data-view="tools"><span class="ni">⚒</span>工具箱</button>
-    <!-- 专有平台是独立页面（/proprietary.html）：星车场这类走 HTTP 接口的自家后台，
-         默认不占分发主流程，必须在那页显式勾选才会进目标账号 -->
-    <a class="nav-item nav-link" href="/proprietary.html"><span class="ni">◇</span>专有平台</a>
     <button class="nav-item" data-view="settings"><span class="ni">⚙</span>环境与设置</button>
   </nav>
 
@@ -51,6 +51,7 @@
       <p id="pageDesc" class="page-desc">跨平台账号的流量与内容表现，一屏看完</p>
     </div>
     <div class="topbar-actions">
+      <button class="btn btn-soft batch-launch" id="btnBatchLauncher" title="发布批次台：拖入视频和封面，逐平台核对文案、链接与封面，点这里打开/收起">▣ 批次台<span class="batch-launch-badge hidden" id="batchLaunchBadge">0</span></button>
       <div class="search-wrap">
         <input id="globalSearch" aria-label="全局搜索" type="search" />
       </div>
@@ -60,6 +61,44 @@
 
   <!-- 登录态巡检告警条：任何页面都能看到，掉线后不用切到账号页才发现 -->
   <div class="watch-bar hidden" id="watchBar" role="status" aria-live="polite"></div>
+
+  <!-- ============ AI 发布监控 ============ -->
+  <section class="view hidden" id="view-ai-monitor">
+    <div class="card">
+      <div class="card-head"><div><h2>异常诊断方式</h2><p class="card-sub">可以调用兼容 Chat Completions 的模型接口，也可以把异常任务变成工单交给本机 AI Agent 处理。密钥保存在本机，留空可沿用已保存的密钥。</p></div></div>
+      <form id="aiMonitorForm" class="ai-monitor-form">
+        <fieldset class="ai-monitor-mode">
+          <legend>诊断方式</legend>
+          <label class="ai-monitor-radio"><input type="radio" name="aiMonitorProvider" id="aiMonitorProviderApi" value="api">模型接口（OpenAI 兼容）</label>
+          <label class="ai-monitor-radio"><input type="radio" name="aiMonitorProvider" id="aiMonitorProviderAgent" value="agent">本机 AI Agent（WorkBuddy 领单）</label>
+        </fieldset>
+        <div id="aiMonitorApiFields" class="ai-monitor-fields">
+          <label>接口基础地址<input id="aiMonitorUrl" type="url" placeholder="https://模型服务地址/v1" required autocomplete="off"></label>
+          <label>模型名称<input id="aiMonitorModel" placeholder="填写服务提供方的模型名称" required autocomplete="off"></label>
+          <label>API 密钥<input id="aiMonitorKey" type="password" placeholder="输入密钥" autocomplete="new-password"></label>
+          <label class="ai-monitor-check"><input id="aiMonitorClearKey" type="checkbox">清除已保存密钥</label>
+          <div class="ai-monitor-actions"><button class="btn btn-ghost" type="button" id="aiMonitorTest">测试已保存连接</button></div>
+        </div>
+        <div id="aiMonitorAgentBox" class="ai-monitor-agent" hidden>
+          <p class="ai-monitor-agent-state" id="aiMonitorAgentState">正在检测本机 Agent…</p>
+          <div class="ai-monitor-command">
+            <code id="aiMonitorAgentCommand">node scripts/ai-monitor-agent.js watch</code>
+            <button class="btn btn-sm btn-ghost" type="button" id="aiMonitorCopyCommand">复制命令</button>
+          </div>
+          <p class="card-sub">在项目根目录运行该命令并保持窗口开启，Agent 会领单解析并把诊断写回本页。</p>
+          <div id="aiMonitorPending" class="table-wrap"></div>
+        </div>
+        <label class="ai-monitor-check"><input id="aiMonitorEnabled" type="checkbox">开启后台 AI 异常监控</label>
+        <p class="card-sub" id="aiMonitorEnabledHint">开启后每分钟检查最近任务，每次分析一个新增异常。任务步骤和错误信息会发送至你配置的模型服务。</p>
+        <div class="ai-monitor-actions"><button class="btn btn-primary" type="submit">保存配置</button><button class="btn btn-ghost" type="button" id="aiMonitorRefresh">刷新状态</button></div>
+      </form>
+      <p id="aiMonitorStatus" role="status" aria-live="polite">正在读取状态…</p>
+      <p class="card-sub">AI 分析任务日志并给出建议，发布动作由一键分发中的任务模式决定。选择自动提交后由发布引擎执行。</p>
+      <button class="btn btn-ghost" type="button" id="aiMonitorDistribute">前往一键分发</button>
+    </div>
+    <div class="card"><div class="card-head"><div><h2>发布任务监控</h2><p class="card-sub">展示最近 30 个任务的账号执行状态，页面每 10 秒刷新。</p></div></div><div id="aiMonitorTasks" class="table-wrap"></div></div>
+    <div class="card"><div class="card-head"><h2>AI 诊断记录</h2></div><div id="aiMonitorReports"></div></div>
+  </section>
 
   <!-- ============ 总览 ============ -->
   <section class="view" id="view-overview">
@@ -105,6 +144,22 @@
 
   <!-- ============ 账号管理 ============ -->
   <section class="view hidden" id="view-accounts">
+    <details class="card account-platform-settings" id="accountPlatformSettings">
+      <summary>星车场管理 <span class="pill pill-gray" id="ppGlobalState">正在读取…</span></summary>
+      <div class="pp-card-head">
+        <label class="pp-switch">
+          <input type="checkbox" id="ppSwitch" />
+          <span class="pp-track" aria-hidden="true"></span>
+          <span class="pp-switch-label">允许专有平台参与一键分发</span>
+        </label>
+        <div class="pp-head-actions">
+          <span class="pill pill-gray" id="ppSwitchState">—</span>
+          <span class="muted-sm" id="ppPlatformCount"></span>
+          <button class="btn btn-ghost btn-sm" id="ppRefresh" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="tool-grid" id="ppPlatforms"></div>
+    </details>
     <!-- 登录态巡检：视频号 24h 掉一次线，这里显示上次检查结果，可手动触发 -->
     <div class="watch-panel" id="watchPanel">
       <div class="watch-panel-main">
@@ -117,19 +172,22 @@
         <button class="btn btn-sm btn-ghost" id="btnWatchToggle">暂停巡检</button>
       </div>
     </div>
-    <!-- 平台同步关系：只在用户手动点这里时才查，发布链路直接用这份缓存 -->
-    <div class="watch-panel" id="syncPanel">
-      <div class="watch-panel-main">
-        <span class="watch-panel-title">平台同步关系</span>
-        <span class="muted-sm" id="syncSummary">正在读取同步关系…</span>
+    <!-- 平台同步关联关系：手工维护「源账号 → 目标账号」，分发时目标账号不直接发送 -->
+    <div class="watch-panel" id="assocPanel" style="display:block">
+      <div class="watch-panel-main" style="justify-content:space-between;width:100%">
+        <span class="watch-panel-title">平台同步关联关系</span>
+        <span class="muted-sm" id="assocSummary">正在读取关联关系…</span>
       </div>
-      <div class="watch-panel-actions">
-        <label class="muted-sm"><input type="checkbox" id="syncTypeVideo" checked> 视频</label>
-        <label class="muted-sm"><input type="checkbox" id="syncTypeImageText" checked> 图文</label>
-        <label class="muted-sm"><input type="checkbox" id="syncTypeArticle" checked> 文章</label>
-        <span class="watch-panel-run hidden" id="syncRunState"></span>
-        <button class="btn btn-sm btn-ghost" id="btnSyncRefresh">刷新同步关系</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <select id="assocSource" aria-label="源账号" style="max-width:240px"></select>
+        <span class="muted-sm">→</span>
+        <select id="assocTarget" aria-label="目标账号" style="max-width:240px"></select>
+        <label class="muted-sm"><input type="checkbox" class="assoc-type" value="video" checked> 视频</label>
+        <label class="muted-sm"><input type="checkbox" class="assoc-type" value="imageText" checked> 图文</label>
+        <label class="muted-sm"><input type="checkbox" class="assoc-type" value="article" checked> 文章</label>
+        <button class="btn btn-sm btn-ghost" id="btnAssocAdd">添加关联</button>
       </div>
+      <div id="assocList" style="margin-top:8px"></div>
     </div>
     <div class="toolbar">
       <div class="acc-filters">
@@ -155,6 +213,7 @@
         <input id="accountSearch" aria-label="搜索账号" type="search" />
       </div>
     </div>
+    <div class="account-order-tools"><span id="accountOrderHint">拖动左上角 ⠿ 到另一分组中央，选择名称并确认合并；拖到上下边缘可调整位置。</span><button type="button" class="btn btn-sm btn-ghost" id="btnResetAccountOrder" disabled>恢复默认排序</button></div>
     <div class="ip-summary" id="ipSummary"></div>
     <div class="ip-groups" id="ipGroups"></div>
   </section>
@@ -202,16 +261,36 @@
         </div>
         <span class="content-date-hint" id="contentDateHint" role="status" aria-live="polite"></span>
       </div>
+      <!-- 表格维度显示：勾选=显示。只控制表格渲染，不改接口数据、不影响导出字段 -->
+      <details class="content-multiselect content-columns" id="filterColumns">
+        <summary id="filterColumnsSummary" title="选择要在表格里显示的维度">显示维度</summary>
+        <div class="content-multiselect-panel content-columns-panel">
+          <div class="content-columns-head">
+            <span>勾选的维度才在表格里显示</span>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnContentColumnsAll">全部显示</button>
+          </div>
+          <div id="filterColumnsOptions"></div>
+          <p class="content-columns-tip">只影响表格显示，不改数据、不影响导出；至少保留一项维度。</p>
+        </div>
+      </details>
       <input id="contentSearch" aria-label="搜索内容" type="search" />
       <select id="contentRefreshScope" aria-label="刷新作品范围">
         <option value="recent" selected>刷新最近 7 天</option>
         <option value="all">刷新所有项目</option>
       </select>
-      <button class="btn btn-sm btn-soft" id="btnContentRefreshAll" title="刷新所选范围内的数据，并清理已确认无对应已发布作品的记录；不同平台最多 3 个账号并行，同平台错峰采集">一键刷新</button>
+      <select id="contentCollectEngine" aria-label="采集引擎" title="选择采集/核验引擎：原生适配器或 MediaCrawler">
+        <option value="native">采集：原生适配器</option>
+        <option value="mediacrawler">采集：MediaCrawler</option>
+      </select>
+      <span class="result-hint" id="contentCollectEngineHint" aria-live="polite"></span>
+      <button class="btn btn-sm btn-soft" id="btnContentRefreshAll" title="遍历所选范围后，清理同账号、同平台在同一北京时间日期内无匹配且未绑定作品或分享链接的记录。不同平台最多 3 个账号并行，同平台错峰采集">一键刷新</button>
       <button class="btn btn-sm btn-ghost" id="btnPlatformSearch" title="在所选账号与平台范围内，逐个按关键词搜索作品">到平台搜索</button>
       <button class="btn btn-sm btn-primary" id="btnContentExport" disabled title="选择导出范围和字段，可勾选截图并导出 Excel">导出表格</button>
       <button class="btn btn-sm btn-soft" id="btnContentExportSelected" disabled>导出勾选</button>
+      <button class="btn btn-sm btn-ghost" id="btnContentDeleteLinkless" disabled title="删除已勾选、且作品链接与分享链接都为空的记录（只删本地记录，不动平台作品）">删除无链接</button>
       <span class="result-hint" id="contentSelectionHint" aria-live="polite">已勾选 0 条</span>
+      <!-- 空结果时分页条（连带「取消全选」）不渲染，这个按钮是唯一能清空勾选的地方，有勾选就亮着 -->
+      <button class="btn btn-sm btn-ghost hidden" id="btnContentClearSelection" data-content-clear-selection type="button" title="清空所有已勾选的作品">清空勾选</button>
       <span class="result-hint" id="contentHint"></span>
       <span class="result-hint" id="contentLinkHint" aria-live="polite"></span>
     </div>
@@ -253,72 +332,23 @@
           <div id="phoneIdentity" class="phone-identity"><p class="phone-empty">请在手机平台 App 打开「我」页面后识别账号</p></div>
           <button type="button" class="btn btn-soft" id="phoneInspect" disabled>识别当前平台账号</button>
         </div>
+        <div class="card phone-console" id="phoneConsoleCard">
+          <div class="card-head">
+            <div><h2>从电脑操作台复制内容</h2><p class="card-sub">取「一键分发」里当前填好的标题、文案、话题和素材，直接传到这台手机</p></div>
+            <button type="button" class="btn btn-sm btn-ghost" id="phoneConsoleGo">去一键分发</button>
+          </div>
+          <div id="phoneConsoleSummary"><p class="phone-empty">正在读取操作台内容…</p></div>
+          <div class="phone-console-actions">
+            <label class="phone-console-platform">发布 App<select id="phoneConsolePlatform" aria-label="选择要发布到哪个手机 App"></select></label>
+            <button type="button" class="btn btn-primary" id="phoneConsoleCopy" disabled>复制到手机</button>
+          </div>
+          <p class="phone-help" id="phoneConsoleHint">素材会传入手机相册，文案复制后在投屏窗口粘贴；请确认手机当前登录的就是要发布的账号。</p>
+        </div>
         <div class="card"><div class="card-head"><div><h2>匹配的待发布内容</h2><p class="card-sub" id="phoneMatchesHint">识别并关联账号后，读取该账号的待发布内容</p></div></div><div id="phoneMatches"><p class="phone-empty">先识别手机当前登录的账号</p></div></div>
         <div class="card hidden" id="phonePreparedPanel"><div class="card-head"><div><h2>手机发布文案</h2><p class="card-sub">复制后，在 scrcpy 窗口中粘贴到平台编辑器</p></div><button type="button" class="btn btn-sm btn-ghost" id="phoneCopyPrepared">复制文案</button></div><textarea id="phonePreparedText" readonly aria-label="手机发布文案"></textarea><p class="phone-help" id="phonePreparedHint"></p></div>
         <div class="card"><div class="card-head"><div><h2>手机发布记录</h2><p class="card-sub">素材传入手机后，在投屏窗口完成发布，再记录完成</p></div></div><div id="phonePreparations"><p class="phone-empty">暂无手机发布记录</p></div></div>
       </div>
     </div>
-  </section>
-
-  <!-- ============ 待发布收件箱 ============ -->
-  <section class="view hidden" id="view-inbox">
-    <div class="inbox-intro">
-      <div><span class="inbox-eyebrow">内容工作台</span><h2>从收到素材，到准备发布</h2><p>查看素材、完善文案、选择账号，确认后填入平台发布页。</p></div>
-      <div class="inbox-flow" aria-label="处理流程"><span>01 接收素材</span><i>→</i><span>02 编辑确认</span><i>→</i><span>03 填入平台</span></div>
-    </div>
-    <div class="inbox-sync-panel">
-      <div class="inbox-sync-top"><div class="inbox-sync-title"><span class="inbox-sync-icon" aria-hidden="true">↑</span><div><h3>素材接收：手动上传</h3><p>微信聊天记录的自动采集已关闭，AccountHub 不再扫描或读取微信数据。请在 WorkBuddy 小程序里选择目标文件并提交，收到的文件会直接进入下方素材箱；编辑、选择账号和分发的处理流程保持不变。</p></div></div></div>
-      <div class="inbox-sync-status" id="wechatSyncHint" role="status" aria-live="polite">正在读取接收状态…</div>
-    </div>
-    <section class="material-box" aria-labelledby="materialBoxTitle">
-      <div class="material-heading"><div><span class="inbox-eyebrow">素材箱</span><h2 id="materialBoxTitle">选好素材，再准备发布</h2><p>勾选素材，或拖到右侧待上传区；也可拖入电脑里的文件。</p></div><button class="btn btn-ghost" id="materialRefresh">刷新素材</button></div>
-      <div class="material-workspace"><div class="material-library">
-        <div class="material-filters"><select id="materialScope" aria-label="素材范围"><option value="latest">本次上传</option><option value="all">历史素材</option></select><select id="materialType" aria-label="素材类型"><option value="all">全部类型</option><option value="article">文章</option><option value="video">视频</option><option value="image">图片</option></select><input type="search" id="materialSearch" aria-label="搜索素材" placeholder="搜索素材标题或来源"></div>
-        <p class="material-library-hint" id="materialLibraryHint" role="status">正在加载素材…</p>
-        <div class="material-grid" id="materialGrid"></div>
-      </div><aside class="material-tray" id="materialDropzone" aria-label="待上传素材拖放区">
-        <div class="material-tray-head"><h3>待上传素材</h3><span id="materialSelectedCount">0 项</span></div>
-        <p class="material-drop-hint">拖动素材到这里，或点击缩略图选择</p>
-        <div class="material-selection" id="materialSelection"></div>
-        <label class="material-file-picker">＋ 添加本地文件<input type="file" id="materialFiles" multiple accept="image/*,video/*,.txt,.md,.markdown,.docx,.doc"></label>
-        <p class="material-rules">每份草稿可选 1 篇文章、1 个视频及最多 20 张图片。视频的第一张已选图片用作封面。上传时超过 10MB 的静态图片会自动缩小，原图保留。</p>
-        <div class="material-tray-actions"><button class="btn btn-primary" id="materialCreate" disabled>生成发布草稿</button><button class="material-clear" id="materialClear">清空选择</button></div>
-        <p class="material-message" id="materialMessage" role="status" aria-live="polite"></p>
-      </aside></div>
-    </section>
-    <section class="material-storage" id="storageCleanupPanel" aria-labelledby="storageCleanupTitle">
-      <div class="material-storage-head">
-        <div><h3 id="storageCleanupTitle">素材空间自动清理</h3><p id="storageCleanupSchedule">每小时检查，自动释放未使用副本占用的空间。</p></div>
-        <label class="material-storage-toggle"><input type="checkbox" id="storageCleanupEnabled" checked disabled/><span>自动清理</span></label>
-      </div>
-      <div class="material-storage-summary">
-        <dl><dt>素材占用</dt><dd id="storageCleanupUsage">—</dd></dl>
-        <dl><dt>累计释放</dt><dd id="storageCleanupFreed">—</dd></dl>
-        <button type="button" class="btn btn-sm btn-ghost" id="storageCleanupRun" disabled>立即检查</button>
-      </div>
-      <p class="material-storage-rules" id="storageCleanupRules">自动清理 10 分钟前且内容完全相同的未使用副本，以及 24 小时前的未使用素材。草稿、任务和素材箱仍在使用的文件保留；预览临时文件结束后自动删除。</p>
-      <p class="material-storage-status" id="storageCleanupStatus" role="status" aria-live="polite">正在读取清理状态…</p>
-    </section>
-    <div class="inbox-list-toolbar">
-      <div class="inbox-list-title"><h3>素材队列</h3><span id="inboxHint" aria-live="polite">正在加载…</span></div>
-      <div class="inbox-filters"><input type="search" id="inboxSearch" placeholder="搜索标题、正文或来源" aria-label="搜索收件箱">
-      <select id="inboxStatus" aria-label="筛选状态">
-        <option value="pending,editing,submitted" selected>待处理与已提交</option>
-        <option value="pending,editing">仅待处理</option>
-        <option value="submitted">已提交</option>
-        <option value="discarded">已丢弃</option>
-        <option value="">全部</option>
-      </select>
-      <button class="btn btn-ghost" id="btnInboxRefresh">刷新列表</button>
-      <button class="btn btn-ghost" id="btnInboxPurge" title="先统计再确认：清理已提交/已丢弃、过期待确认、重复的条目，以及没有任何记录引用的素材文件">清理冗余素材</button></div>
-    </div>
-    <div class="inbox-stage-bar" id="inboxStageBar">
-      <span class="inbox-stage-count" id="inboxPicked" role="status" aria-live="polite">已选 0 条</span>
-      <button type="button" class="inbox-text-btn" id="btnInboxPickAll">全选本页</button>
-      <button type="button" class="inbox-text-btn" id="btnInboxPickClear">清空选择</button>
-      <button type="button" class="btn btn-primary" id="btnInboxStage" disabled>同步到一键分发 →</button>
-    </div>
-    <div class="inbox-list" id="inboxList"></div>
   </section>
 
   <!-- ============ 一键分发 ============ -->
@@ -334,27 +364,49 @@
         <label class="dist-prop-switch" title="关闭后，星车场这类专有平台账号会从目标账号列表整体隐藏；已建任务不受影响">
           <input type="checkbox" id="distProprietary" />
           <span>调用专有外部链接</span>
-          <a href="/proprietary.html" class="dist-prop-link">设置</a>
+          <a href="/#accounts" class="dist-prop-link" data-account-platform-settings>设置</a>
         </label>
         <button class="btn btn-ghost" id="btnDistRefresh">刷新</button>
       </div>
     </div>
 
-    <!-- 从待发布收件箱同步过来的内容：逐条预填，确认一条提交一条 -->
-    <section class="dist-basket hidden" id="distBasket" aria-label="来自待发布收件箱的待确认内容">
-      <div class="dist-basket-head">
-        <span class="dist-basket-tag">待确认</span>
-        <b id="distBasketTitle">—</b>
-        <span class="muted-sm" id="distBasketProgress">0 / 0</span>
+    <!-- 批量队列：一次粘贴/拖入多条视频或文章，逐条排队分发；每条都能单独微调 -->
+    <div class="card" id="distBatch">
+      <div class="card-head">
+        <div>
+          <h2>0 · 批量队列 <span class="muted-sm" id="distBatchCount">空</span></h2>
+          <p class="card-sub">一次粘贴或拖入多条视频、图片、Word、txt；按顺序逐条分发，每条都能先微调再发</p>
+        </div>
+        <div class="dist-batch-tools">
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDistBatchAdd">选择文件</button>
+          <input type="file" id="distBatchFiles" multiple hidden accept="video/*,image/*,.docx,.doc,.md,.markdown,.txt" />
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDistBatchFromForm">把当前内容加入队列</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDistBatchClear">清空队列</button>
+        </div>
       </div>
-      <p class="dist-basket-hint">内容已从收件箱同步进来，核对标题、文案、账号与素材规格后点「开始分发」；本条提交后自动载入下一条。</p>
-      <div class="dist-basket-list" id="distBasketList"></div>
-      <div class="dist-basket-actions">
-        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketPrev">上一条</button>
-        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketNext">下一条</button>
-        <button type="button" class="btn btn-sm btn-ghost" id="btnBasketClear">清空待确认</button>
+      <div class="dist-batch-drop" id="distBatchDrop" role="button" tabindex="0">
+        <b>拖入视频 / 图片 / Word / txt 文件，或按 Ctrl+V 直接粘贴多条内容</b>
+        <span>纯文本用单独一行 --- 分隔多篇；图片会合并成一条图文；每个视频文件单独一条</span>
       </div>
-    </section>
+      <div class="dist-batch-edit hidden" id="distBatchEditBar">
+        <span>正在微调：<b id="distBatchEditName"></b></span>
+        <span class="muted-sm">改动会自动保存到这一条</span>
+        <button type="button" class="btn btn-sm btn-primary" id="btnDistBatchSave">完成微调</button>
+      </div>
+      <ul class="dist-batch-list" id="distBatchList"></ul>
+      <div class="dist-batch-foot">
+        <span class="muted-sm" id="distBatchHint"></span>
+        <div class="dist-batch-run">
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDistBatchApplyAccounts">当前账号应用到全部</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnDistBatchStop" disabled>停止</button>
+          <button type="button" class="btn btn-primary" id="btnDistBatchRun" disabled>开始批量分发</button>
+        </div>
+      </div>
+      <div class="dist-batch-progress hidden" id="distBatchProgress">
+        <div class="bar"><i id="distBatchProgressFill"></i></div>
+        <span id="distBatchProgressText"></span>
+      </div>
+    </div>
 
     <!-- 宽屏两栏：左边填内容，右边预览与执行（右侧吸顶，滚左边时一直看得见） -->
     <div class="dist-layout">
@@ -367,30 +419,7 @@
               <p class="card-sub">填写一次，按各平台规则自动适配标题、正文、话题与封面；支持把文件直接拖进来</p>
             </div>
             <div class="dist-content-tools">
-              <button class="btn btn-soft btn-sm" id="btnDistMaterial" aria-expanded="false" aria-controls="distMaterialBox" title="打开素材箱：把素材直接拖进视频 / 封面 / 图片框">素材箱</button>
               <span class="muted-sm" id="distFileState">未选择视频</span>
-            </div>
-          </div>
-
-          <!-- 素材箱抽屉：与「待发布收件箱」的素材箱共用同一份素材表（materials.js）。
-               瓦片可以拖到下面的视频 / 封面 / 图片框，也可以点一下按类型直接填入。 -->
-          <div class="dist-material hidden" id="distMaterialBox" aria-label="素材箱">
-            <div class="dist-material-head">
-              <b>素材箱</b>
-              <span class="muted-sm" id="distMaterialHint">拖到视频 / 封面 / 图片框，或点一下直接填入</span>
-              <div class="dist-acc-tools">
-                <input type="search" id="distMaterialSearch" placeholder="搜索素材" aria-label="搜索素材" />
-                <select id="distMaterialType" aria-label="素材类型">
-                  <option value="all">全部类型</option>
-                  <option value="video">视频</option>
-                  <option value="image">图片</option>
-                  <option value="article">文章</option>
-                </select>
-                <button type="button" class="btn btn-sm btn-ghost" id="btnDistMaterialRefresh">刷新</button>
-              </div>
-            </div>
-            <div class="material-grid dist-material-grid" id="distMaterialGrid">
-              <div class="material-grid-empty">正在加载素材…</div>
             </div>
           </div>
 
@@ -446,6 +475,7 @@
                     <div class="cover-slot-empty" data-cover-empty="portrait"><b>拖入或点击</b><small>抖音 · 视频号 · 快手等</small></div>
                   </div>
                   <div class="cover-slot-actions">
+                    <button type="button" class="btn btn-sm btn-soft" data-cover-pick="portrait">选择图片</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-crop="portrait">裁剪</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-view="portrait" disabled>大图</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-clear="portrait" disabled>清除</button>
@@ -460,6 +490,7 @@
                     <div class="cover-slot-empty" data-cover-empty="landscape"><b>拖入或点击</b><small>B 站 · 微博 · 头条 · 百家号等</small></div>
                   </div>
                   <div class="cover-slot-actions">
+                    <button type="button" class="btn btn-sm btn-soft" data-cover-pick="landscape">选择图片</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-crop="landscape">裁剪</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-view="landscape" disabled>大图</button>
                     <button type="button" class="btn btn-sm btn-ghost" data-cover-clear="landscape" disabled>清除</button>
@@ -471,6 +502,9 @@
               <!-- 每个平台最终拿哪张封面：点一下可手动对调，规则与执行端共用 cover-resolve.js -->
               <div class="cover-route" id="distCoverRoute"></div>
             </div>
+
+            <section class="article-cover-panel span-all hidden" id="distArticleCoverPanel" aria-label="文章平台封面要求" aria-live="polite"></section>
+            <input type="file" id="distArticleCoverFile" accept="image/jpeg,image/png,image/webp" class="hidden" aria-label="文章平台封面文件" />
 
             <!-- 素材规格校验：视频/封面方向、宽高比、分辨率、体积、时长，逐平台报告 -->
             <div class="dist-media span-all" id="distMedia">
@@ -496,7 +530,7 @@
 
             <div class="dist-field span-2">
               <label class="field-label" for="distTitle">标题 <span class="muted-sm" id="distTitleCount">0 字</span></label>
-              <input id="distTitle" />
+              <input id="distTitle" autocomplete="off" />
             </div>
 
             <div class="dist-field span-all schedule-picker">
@@ -516,10 +550,10 @@
                 <button type="button" class="btn btn-ghost" id="distPasteArticle">粘贴图文</button>
                 <button type="button" class="btn btn-ghost" id="distImportWord">导入 Word</button>
                 <input type="file" id="distWordFile" accept=".docx,.doc" hidden />
-                <span class="muted-sm">可直接在正文按 Ctrl+V，或将 Word 拖到这里。</span>
+                <span class="muted-sm">可直接在正文按 Ctrl+V，或将 Word 拖到这里（DOCX 最大 100MB）。</span>
                 <span class="article-import-status" id="distArticleImportStatus" role="status" aria-live="polite"></span>
               </div>
-              <textarea id="distDesc" rows="4"></textarea>
+              <textarea id="distDesc" rows="4" autocomplete="off"></textarea>
               <span class="muted-sm" id="distDescHint"></span>
               <div id="distArticlePreviewWrap" class="article-editor hidden">
                 <div id="distArticleFormatTools" class="article-format-tools" role="toolbar" aria-label="文章格式">
@@ -551,7 +585,7 @@
 
             <div class="dist-field span-all">
               <label class="field-label" for="distTopics">话题 <span class="muted-sm">用英文或中文逗号分隔，可带 #</span></label>
-              <input id="distTopics" />
+              <input id="distTopics" autocomplete="off" />
             </div>
 
             <div class="dist-field span-all">
@@ -559,8 +593,7 @@
                 <span class="muted-sm">搜狐号 / 易车的必选项。留空则不自动勾选，任务会停在人工确认，避免替你做虚假声明</span>
               </label>
               <select id="distDeclaration">
-                <option value="">未设置（不自动勾选）</option>
-                <option value="无需声明">无需声明</option>
+                <option value="无需声明" selected>无需声明</option>
                 <option value="含有虚构演绎内容">含有虚构演绎内容</option>
                 <option value="含有AI生成内容">含有AI生成内容</option>
                 <option value="含有营销信息">含有营销信息</option>
@@ -568,6 +601,14 @@
                 <option value="内容为个人观点">内容为个人观点</option>
               </select>
               <span class="muted-sm" id="distDeclarationHint"></span>
+            </div>
+
+            <div class="dist-field">
+              <label class="field-label" for="distCopyright">版权类型</label>
+              <select id="distCopyright">
+                <option value="原创" selected>原创</option>
+                <option value="非原创">非原创</option>
+              </select>
             </div>
 
             <div class="dist-field span-all">
@@ -582,11 +623,21 @@
                 <div class="dist-acc-modes" role="group" aria-label="目标账号分组方式">
                   <button type="button" data-dist-account-mode="name" aria-pressed="true">按名称</button>
                   <button type="button" data-dist-account-mode="platform" aria-pressed="false">按平台</button>
+                  <button type="button" data-dist-account-mode="group" aria-pressed="false">按组别</button>
+                </div>
+                <div class="dist-acc-search">
+                  <input type="search" id="distAccountSearch" placeholder="搜索昵称、组别或账号 ID" aria-label="搜索目标账号" aria-controls="distAccounts" />
                 </div>
                 <label class="dist-acc-picked"><input type="checkbox" id="distAccountsPicked" />仅看已选</label>
-                <div class="dist-acc-filters">
-                  <input type="search" id="distAccountSearch" placeholder="搜索昵称、分组或账号 ID" aria-label="搜索目标账号" aria-controls="distAccounts" />
-                  <select id="distAccountPlatform" aria-label="筛选目标平台" aria-controls="distAccounts"><option value="">全部平台</option></select>
+              </div>
+              <div class="dist-acc-dims">
+                <div class="dist-acc-dim">
+                  <span class="filter-label" id="distGroupFilterLabel">组别</span>
+                  <div class="chips" id="distGroupChips" role="group" aria-labelledby="distGroupFilterLabel"></div>
+                </div>
+                <div class="dist-acc-dim">
+                  <span class="filter-label" id="distPlatformFilterLabel">平台</span>
+                  <div class="chips" id="distPlatformChips" role="group" aria-labelledby="distPlatformFilterLabel"></div>
                 </div>
               </div>
               <div class="dist-acc-filter-state"><span id="distAccountFilterSummary" role="status" aria-live="polite"></span><button type="button" id="btnDistResetFilters" hidden>重置筛选</button></div>
@@ -617,42 +668,41 @@
           <div class="card-head">
             <div>
               <h2>3 · 执行</h2>
-              <p class="card-sub" id="distRunSub">不同平台并行发布、同一平台依次执行；进度每 2 秒自动刷新</p>
+              <p class="card-sub" id="distRunSub">不同平台并行执行、同一平台依次执行；执行中每 2 秒刷新，全部在等待重试时放慢到 8 秒</p>
             </div>
             <span class="pill pill-gray" id="distRunState">空闲</span>
           </div>
 
-          <div class="dist-modes" id="distModes">
-            <label class="mode-card active" data-mode="preview">
-              <input type="radio" name="distMode" value="preview" checked />
+          <div class="dist-goal-label">执行方式</div>
+          <div class="dist-modes" id="distModes" role="radiogroup" aria-label="执行方式">
+            <label class="mode-card active" data-goal="upload">
+              <input type="radio" name="distGoal" value="upload" checked />
               <div>
-                <b>仅预览</b>
-                <span>只确认表单可定位、能填入，不上传不提交</span>
+                <b>前台上传（自己确认）</b>
+                <span>在前台窗口上传、填写并校验，由你确认后在平台发布</span>
               </div>
             </label>
-            <label class="mode-card" data-mode="fill">
-              <input type="radio" name="distMode" value="fill" />
+            <label class="mode-card" data-goal="submit">
+              <input type="radio" name="distGoal" value="submit" />
               <div>
-                <b>填好待确认</b>
-                <span>上传并填好标题、正文、话题后停住，等你人工点发布</span>
-              </div>
-            </label>
-            <label class="mode-card" data-mode="submit">
-              <input type="radio" name="distMode" value="submit" />
-              <div>
-                <b>自动提交</b>
-                <span>填完直接点发布；状态不明时自动核对作品列表确认，无需手动点击</span>
+                <b>后台全自动上传</b>
+                <span>在虚拟屏幕自动上传、填写、校验并提交，执行中可随时接管到前台</span>
               </div>
             </label>
           </div>
 
+          <!-- 封面方向提示：点「开始分发」之前就说明缺哪张、会有什么后果；齐备时变绿色确认 -->
+          <div class="cover-req" id="distCoverReq" hidden role="status" aria-live="polite">
+            <div class="cover-req-head">
+              <span class="cover-req-icon" id="distCoverReqIcon" aria-hidden="true">!</span>
+              <b id="distCoverReqTitle"></b>
+              <button type="button" class="btn btn-sm btn-ghost cover-req-fix" id="btnDistCoverFix" hidden>去补横版封面</button>
+            </div>
+            <p class="cover-req-text" id="distCoverReqText"></p>
+            <div class="cover-req-plats" id="distCoverReqPlats"></div>
+          </div>
+
           <div class="dist-run">
-            <label class="dist-break" for="distBreakAt">
-              <span>停在哪一步</span>
-              <select id="distBreakAt" title="选中的环节执行完就停下等人确认：浏览器窗口保留，页面停在那一步不再往下走">
-                <option value="">不自动停（一直跑到结束）</option>
-              </select>
-            </label>
             <button class="btn btn-primary dist-run-btn" id="btnDistRun" disabled>开始分发</button>
             <span class="muted-sm" id="distGuard">请选择视频、填写标题并勾选至少一个账号</span>
           </div>
@@ -722,6 +772,28 @@
     <div class="card">
       <div class="card-head">
         <div>
+          <h2>Photoshop · 图层模板</h2>
+          <p class="card-sub">替换 PSD 图层的图片或文字，在画布上调整图片位置和尺寸，并导出成图</p>
+        </div>
+        <button class="btn btn-ghost" id="psRefreshBtn">刷新状态</button>
+      </div>
+      <div class="tool-grid" id="psToolGrid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>浏览器扩展</h2>
+          <p class="card-sub">打开公众号创作平台时随账号浏览器一起侧载的扩展</p>
+        </div>
+        <button class="btn btn-ghost" id="extRefreshBtn">刷新</button>
+      </div>
+      <div class="tool-grid" id="extToolGrid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
           <h2>接入说明</h2>
           <p class="card-sub">给运维和后续接手的人看</p>
         </div>
@@ -729,9 +801,99 @@
       <div class="tool-note" id="xcNotes">
         <p><b>凭据</b>：后台邮箱/密码存在 <code>data/xccqc.json</code>（含 token 缓存），有凭据即可用，不需要扫码或开窗口。</p>
         <p><b>发布规则</b>：视频标题 6~30 汉字、简介 ≤100 字、封面必填、单文件 ≤2GB；资讯标题 6~30 字、分类必填、封面 1 或 3 张。</p>
-        <p><b>分发方式</b>：先在「专有平台」界面（左侧导航 ◇ 专有平台 / 工具箱第一张卡）勾选星车场，账号会自动创建；
+        <p><b>分发方式</b>：先在「账号管理」的「星车场管理」中勾选参与分发，账号会自动创建；
           之后它就和大众平台一样出现在「一键分发」的目标账号里。引擎走 <code>lib/publish-xccqc.js</code>（preview 只校验 / fill 发草稿 / submit 正式发布）。</p>
         <p><b>已知限制</b>：资讯封面上传在草稿态读回为空（平台侧行为，待发布态验证）；视频超 5GB 无法直传。</p>
+        <p><b>Photoshop 桥接</b>：后端走 COM + ExtendScript（<code>scripts/ps/host.ps1</code>）驱动本机 Photoshop，只连已经打开的窗口，不会绕过 Adobe 正版校验；
+          本机 PS 起不来时，编辑器里可以一键切到「模拟模式」，用虚拟文档把替换 / 拖动 / 导出整套流程跑通。</p>
+        <p><b>壹伴扩展</b>：扩展本体在 <code>vendor/yiban/unpacked</code>（12.4.4，MV3），打开公众号账号时自动加 <code>--load-extension</code>；
+          想临时关掉用环境变量 <code>AH_YIBAN=off</code>，想挂到全部平台用 <code>AH_YIBAN=all</code>。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 微信素材（原图 / 原视频） ============ -->
+  <!-- 只读扫描本机 xwechat_files：图片是 V2 加密的 .dat，后端用账号级 AES/XOR 密钥本地解密；
+       视频本来就是明文 mp4（_raw 是原片）。不注入微信、不联网、不动微信目录。 -->
+  <section class="view hidden" id="view-wechat-media">
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="kpi-label">微信账号</div>
+        <div class="kpi-value" id="wmAccount">—</div>
+        <div class="kpi-foot" id="wmRoot">正在定位数据目录…</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">原图</div>
+        <div class="kpi-value" id="wmImageCount">—</div>
+        <div class="kpi-foot">聊天里落盘的图片（含 _h 高清）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">原视频</div>
+        <div class="kpi-value" id="wmVideoCount">—</div>
+        <div class="kpi-foot">明文 mp4，_raw 为原片</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">解密密钥</div>
+        <div class="kpi-value" id="wmKeyState">—</div>
+        <div class="kpi-foot" id="wmKeyFoot">UIN + 账号名派生 AES/XOR</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">自动下载</div>
+        <div class="kpi-value" id="wmSyncState">—</div>
+        <div class="kpi-foot" id="wmSyncFoot">收件箱 0 个文件</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>微信原图 / 原视频</h2>
+          <p class="card-sub">只读扫描本机微信目录，图片本地解密；勾选后可导出到收件箱，或直接建成发布批次</p>
+        </div>
+        <div class="toolbar-right">
+          <button class="btn btn-ghost btn-sm" id="wmRefresh">刷新</button>
+          <button class="btn btn-soft btn-sm" id="wmExport" disabled>导出选中</button>
+          <button class="btn btn-primary btn-sm" id="wmToBatch" disabled>导入批次台</button>
+        </div>
+      </div>
+      <div class="wm-toolbar">
+        <div class="seg" id="wmKindSeg">
+          <button class="seg-btn active" data-kind="all">全部</button>
+          <button class="seg-btn" data-kind="image">原图</button>
+          <button class="seg-btn" data-kind="video">原视频</button>
+        </div>
+        <select class="wm-month" id="wmMonth"><option value="">全部月份</option></select>
+        <input class="wm-search" id="wmSearch" type="search" placeholder="搜索群名 / 昵称 / 文件名…" />
+        <span class="muted-sm" id="wmCount"></span>
+        <label class="wm-select-all"><input type="checkbox" id="wmSelectAll" />全选当前页</label>
+      </div>
+      <div class="wm-grid" id="wmGrid">
+        <div class="empty" style="grid-column:1/-1"><b>还没加载</b>点右上角「刷新」拉取本机微信素材</div>
+      </div>
+      <div class="wm-more" id="wmMoreWrap"><button class="btn btn-ghost btn-sm" id="wmMore">加载更多</button></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>自动下载</h2>
+          <p class="card-sub">定时把新收到的原图 / 原视频导出到收件箱（首次开启只记基线，不补历史）</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="wmSyncNow">立即同步一次</button>
+      </div>
+      <div class="wm-sync-row">
+        <label class="wm-switch"><input type="checkbox" id="wmSyncEnabled" />开启自动下载</label>
+        <select id="wmSyncInterval">
+          <option value="30">每 30 秒</option>
+          <option value="60" selected>每 1 分钟</option>
+          <option value="300">每 5 分钟</option>
+          <option value="900">每 15 分钟</option>
+        </select>
+        <span class="muted-sm" id="wmSyncNote"></span>
+      </div>
+      <div class="wm-note">
+        <p><b>落盘位置</b>：<code>data\wechat-inbox\&lt;日期&gt;\</code>，文件名带会话名；视频直接拷原件，图片解码成 jpg/png。</p>
+        <p><b>为什么不用 WeChatRobot</b>：那个项目是 DLL 注入 + 只适配微信 3.x，已停止维护；本方案只读文件系统，不注入进程、不改微信数据，也没有封号风险。</p>
       </div>
     </div>
   </section>
@@ -926,6 +1088,24 @@
   </div>
 </div>
 
+<!-- 弹窗：条目自校验报告（只读回读平台页面，不上传、不提交） -->
+<div class="modal-mask hidden" id="validationMask" role="dialog" aria-modal="true" aria-labelledby="validationTitle">
+  <div class="modal modal-wide">
+    <div class="modal-head">
+      <h2 id="validationTitle">自校验报告</h2>
+      <button class="icon-btn" id="validationClose" aria-label="关闭自校验报告">✕</button>
+    </div>
+    <div class="modal-body" id="validationBody"></div>
+    <div class="modal-foot">
+      <span class="muted-sm">校验只读回读平台页面，不会重新上传或提交；回查也不会重复发布</span>
+      <div>
+        <button class="btn btn-ghost" id="btnValidationRecheck" disabled>重新自检</button>
+        <button class="btn btn-primary" id="btnValidationClose">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask hidden" id="csvExportMask" role="dialog" aria-modal="true" aria-labelledby="csvExportTitle">
   <div class="modal">
     <div class="modal-head"><h2 id="csvExportTitle">选择导出信息</h2><button class="icon-btn" id="csvExportClose" aria-label="关闭导出设置">✕</button></div>
@@ -945,12 +1125,36 @@
     <div class="modal-foot"><span class="muted-sm">仅导出勾选的字段，记住本次字段选择</span><div><button class="btn btn-ghost" id="csvExportCancel">取消</button><button class="btn btn-primary" id="csvExportConfirm">导出 CSV</button></div></div>
   </div>
 </div>
+<dialog class="account-merge-dialog" id="accountGroupMergeDialog" aria-labelledby="accountGroupMergeTitle" aria-describedby="accountGroupMergeSummary">
+  <form id="accountGroupMergeForm">
+    <div class="modal-head"><h2 id="accountGroupMergeTitle">合并账号分组</h2></div>
+    <div class="modal-body">
+      <p id="accountGroupMergeSummary"></p>
+      <fieldset id="accountGroupMergeOptions" class="account-merge-options" aria-label="选择合并后的分组名称"></fieldset>
+      <p class="account-merge-status" id="accountGroupMergeStatus" role="status" aria-live="polite"></p>
+    </div>
+    <div class="modal-foot"><span class="muted-sm">选择合并后的分组名称</span><div><button type="button" class="btn btn-ghost" id="accountGroupMergeCancel">取消</button><button type="submit" class="btn btn-primary" id="accountGroupMergeConfirm" disabled>确认合并</button></div></div>
+  </form>
+</dialog>
+
 <dialog class="dist-cover-dialog" id="distCoverDialog" aria-labelledby="distCoverDialogTitle">
   <div class="dist-cover-dialog-head">
     <h2 id="distCoverDialogTitle">封面预览</h2>
     <button type="button" class="icon-btn" id="distCoverDialogClose" aria-label="关闭封面预览">✕</button>
   </div>
   <img id="distCoverDialogImage" alt="封面大图" />
+</dialog>
+
+<!-- 从正文配图选题图：选中后套用到所有已选平台的封面槽位，槽位仍各自按平台规则校验 -->
+<dialog class="dist-cover-dialog article-image-dialog" id="distArticleImagePicker" aria-labelledby="distArticleImagePickerTitle">
+  <div class="dist-cover-dialog-head">
+    <h2 id="distArticleImagePickerTitle">从正文配图选题图</h2>
+    <button type="button" class="icon-btn" id="distArticleImagePickerClose" aria-label="关闭选题图">✕</button>
+  </div>
+  <div class="article-image-picker-body">
+    <p class="muted-sm" id="distArticleImagePickerHint">选一张会套用到所有已选平台的封面槽位；每个槽位仍按各自平台的规则单独校验。</p>
+    <div class="article-image-grid" id="distArticleImagePickerGrid"></div>
+  </div>
 </dialog>
 
 <!-- 封面裁剪器：把竖版取景裁成横版（或反过来），输出 JPG 后写回对应槽位 -->
@@ -980,10 +1184,187 @@
     </div>
   </div>
 </dialog>
+<!-- ============ 发布批次台（可拖动小窗 / 可拖成独立窗口） ============ -->
+<!-- 下面 start/end 之间的标记在 public/batch.html（独立窗口页面）里有一份逐字拷贝，
+     改结构要两边一起改：scripts/test-batch-detached.js 会逐字比对两份内容。 -->
+<!-- batch-window:start -->
+<div class="batch-window hidden" id="batchWindow" role="dialog" aria-label="发布批次台">
+  <div class="batch-head" id="batchHead">
+    <div class="batch-brand">
+      <div class="batch-brand-mark">▣</div>
+      <div>
+        <div class="batch-brand-title">发布批次台</div>
+        <div class="batch-brand-sub" id="batchBrandSub">拖入视频，逐平台核对文案与封面</div>
+      </div>
+    </div>
+    <div class="batch-tabs" role="tablist">
+      <button class="batch-tab active" data-batch-tab="batches" role="tab">批次工作台</button>
+      <button class="batch-tab" data-batch-tab="check" role="tab">链接校验</button>
+    </div>
+    <div class="batch-head-tools">
+      <button class="batch-head-btn" id="batchDetach" type="button" title="在独立窗口打开（也可以把标题栏拖出浏览器窗口）">⧉</button>
+      <button class="batch-head-btn" id="batchReturn" type="button" title="收回到操作台（改成内嵌小窗）">↩</button>
+      <button class="batch-head-btn" id="batchMin" type="button" title="收起/展开">—</button>
+      <button class="batch-head-btn close" id="batchClose" type="button" title="关闭（再点顶部「批次台」打开）">×</button>
+    </div>
+  </div>
+
+  <div class="batch-body">
+    <aside class="batch-side">
+      <div class="batch-drop" id="batchDrop" title="点击选择视频；也可以把视频直接拖进窗口">
+        <strong>＋ 拖入视频原文件</strong>
+        <span>点这里选择 · 可多选</span>
+        <input type="file" id="batchVideoInput" accept="video/*,image/*" multiple>
+      </div>
+      <div class="batch-new">
+        <input id="batchNewTitle" placeholder="新批次名称（可留空）" maxlength="200">
+        <button id="batchNewBtn" type="button">新建</button>
+      </div>
+      <div class="batch-list-head">
+        <span>批次清单</span>
+        <button id="batchArchivedToggle" type="button" title="显示/隐藏已归档批次">显示归档</button>
+      </div>
+      <div class="batch-list" id="batchList"></div>
+    </aside>
+
+    <section class="batch-main" id="batchMain">
+      <div class="batch-empty" id="batchEmpty">
+        <div><strong>还没有批次</strong>把视频拖进窗口，或点左上角「拖入视频原文件」<br>同一批次的视频与封面共用，文案按平台各存一份</div>
+      </div>
+
+      <div class="batch-detail hidden" id="batchDetail">
+        <div class="batch-detail-top">
+          <div class="batch-media">
+            <div class="batch-video-wrap no-video" id="batchVideoWrap">
+              <video id="batchVideo" controls preload="metadata" playsinline></video>
+            </div>
+            <div class="batch-media-actions">
+              <button class="btn btn-ghost btn-sm" id="batchPickVideo" type="button" title="换掉这个批次的视频">换视频</button>
+              <button class="btn btn-ghost btn-sm" id="batchFramePoster" type="button" title="把视频当前播放位置的那一帧存成海报">当前帧做海报</button>
+              <button class="btn btn-ghost btn-sm" id="batchDelete" type="button" title="删除批次和它的素材文件">删除批次</button>
+            </div>
+            <div class="batch-asset-line" id="batchAssetLine"></div>
+            <div class="batch-cover-box">
+              <div class="batch-cover-thumb" id="batchCoverThumb">
+                <img id="batchCoverImg" alt="批次封面" class="hidden">
+                <span id="batchCoverEmpty">没有封面</span>
+              </div>
+              <div style="min-width:0;display:flex;flex-direction:column;gap:6px">
+                <span class="muted-sm" id="batchCoverMeta">封面会按平台比例自动裁切预览</span>
+                <div class="batch-cover-actions">
+                  <label class="batch-cover-drop" for="batchCoverInput">换封面</label>
+                  <input type="file" id="batchCoverInput" accept="image/*" style="display:none">
+                  <button class="btn btn-ghost btn-sm" id="batchCoverView" type="button">大图</button>
+                  <button class="btn btn-ghost btn-sm" id="batchCoverClear" type="button">清除</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="batch-fields">
+            <div class="batch-title-row">
+              <input id="batchTitle" maxlength="200" placeholder="批次名称">
+              <span class="muted-sm" id="batchSaveState"></span>
+            </div>
+            <div class="batch-field">
+              <label>基准标题 <span class="batch-charcount" id="batchBaseTitleCount"></span></label>
+              <input id="batchBaseTitle" placeholder="这一批视频的统一标题（只用来铺底，不会自动覆盖平台差异）">
+            </div>
+            <div class="batch-field">
+              <label>基准正文 <span class="batch-charcount" id="batchBaseDescCount"></span></label>
+              <textarea id="batchBaseDesc" placeholder="统一正文；各平台可以在此基础上改"></textarea>
+            </div>
+            <div class="batch-field">
+              <label>基准话题</label>
+              <input id="batchBaseTopics" placeholder="#话题1 #话题2">
+            </div>
+            <div class="batch-toolbar">
+              <button class="btn btn-soft btn-sm" id="batchApplyBase" type="button">把基准文案填入所选平台</button>
+              <span class="muted-sm">只覆盖勾选的平台；没勾选的行保持原样</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="batch-rows-head">
+          <h3>平台文案与待办</h3>
+          <button class="btn btn-ghost btn-sm" id="batchManagePlatforms" type="button" title="增加/减少这个批次要发的平台">管理平台</button>
+          <button class="btn btn-ghost btn-sm" id="batchSelectAll" type="button">全选</button>
+          <button class="btn btn-ghost btn-sm" id="batchSelectNone" type="button">清空</button>
+          <select id="batchRowFilter" class="batch-row-status" title="按状态筛选">
+            <option value="">全部状态</option>
+            <option value="todo">待办</option>
+            <option value="ready">已就绪</option>
+            <option value="uploaded">已上传</option>
+            <option value="skipped">跳过</option>
+          </select>
+          <span class="muted-sm" id="batchSelectedCount"></span>
+        </div>
+
+        <div class="batch-toolbar">
+          <button class="btn btn-primary btn-sm" id="batchCopySelected" type="button">复制选中文案</button>
+          <button class="btn btn-ghost btn-sm" id="batchMarkReady" type="button">标为就绪</button>
+          <button class="btn btn-ghost btn-sm" id="batchMarkUploaded" type="button">标为已上传</button>
+          <button class="btn btn-ghost btn-sm" id="batchVerifyUploads" type="button" title="用 MediaCrawler 读取账号最近作品，核对视频是否真的发上去了">核对已上传</button>
+          <button class="btn btn-ghost btn-sm" id="batchCheckSelected" type="button">校验选中链接</button>
+          <button class="btn btn-ghost btn-sm" id="batchOpenPublish" type="button">打开发布页</button>
+        </div>
+
+        <div class="batch-upload-results hidden" id="batchUploadResults"></div>
+
+        <div class="batch-platforms" id="batchPlatforms"></div>
+      </div>
+
+      <div class="batch-check-panel hidden" id="batchCheckPanel">
+        <p class="batch-check-intro">
+          把已经发出去的链接连平台名一起粘进来（一行一个），会自动识别平台、检查重复与平台错配，
+          再抓取公开页核对标题和封面。封面按每个平台的封面位比例分别比对，不是只比一张原图。
+        </p>
+        <textarea id="batchCheckText" class="batch-check-text" spellcheck="false" placeholder="抖音 https://www.douyin.com/video/7xxxxxxxxxx&#10;小红书 https://www.xiaohongshu.com/explore/xxxxxxxx&#10;B站 https://www.bilibili.com/video/BVxxxxxxxx"></textarea>
+        <div class="batch-check-engine" id="batchCheckEngine"></div>
+        <div class="batch-check-toolbar">
+          <button class="btn btn-primary" id="batchCheckRun" type="button">开始校验</button>
+          <button class="btn btn-ghost" id="batchCheckClipboard" type="button">读剪贴板并校验</button>
+          <button class="btn btn-ghost" id="batchCheckFill" type="button">填入当前批次链接</button>
+          <label class="muted-sm" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+            <input type="checkbox" id="batchCheckOffline"> 只做本地检查（不联网）
+          </label>
+          <span class="muted-sm" id="batchCheckState"></span>
+        </div>
+        <div class="batch-check-summary" id="batchCheckSummary"></div>
+        <div class="batch-results" id="batchResults"></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="batch-platform-modal hidden" id="batchPlatformModal">
+    <div class="batch-platform-dialog">
+      <div class="batch-platform-dialog-head">
+        <strong>这个批次要发的平台</strong>
+        <button class="batch-head-btn close" id="batchPlatformClose" type="button" title="关闭">×</button>
+      </div>
+      <p class="batch-platform-hint">只给勾选的平台建文案行；取消勾选会删掉那一行的文案和链接。</p>
+      <div class="batch-platform-list" id="batchPlatformList"></div>
+      <div class="batch-platform-dialog-foot">
+        <button class="btn btn-ghost btn-sm" id="batchPlatformAll" type="button">全选</button>
+        <button class="btn btn-ghost btn-sm" id="batchPlatformNone" type="button">全不选</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost btn-sm" id="batchPlatformCancel" type="button">取消</button>
+        <button class="btn btn-primary btn-sm" id="batchPlatformApply" type="button">应用</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="batch-resize" id="batchResize" title="拖动缩放"></div>
+</div>
+<!-- batch-window:end -->
+
 <div class="toasts" id="toasts"></div>
 <script src="cover-guidance.js"></script>
+<script src="article-cover.js"></script>
 <script src="media-spec-core.js"></script>
 <script src="cover-resolve.js"></script>
+<!-- 本地识图取景（肤色/细节/饱和度 + 三分法重要性，纯本地、不联网）：裁剪器与自动补裁共用 -->
+<script src="cover-focus.js"></script>
 <script src="cover-studio.js"></script>
 <script src="account-groups.js"></script>
 <script src="schedule-picker.js"></script>
@@ -991,11 +1372,13 @@
 <script src="article-import.js"></script>
 <script src="platform-sync.js"></script>
 <script src="app.js"></script>
-<script src="inbox.js"></script>
+<script src="wechat-media.js"></script>
+<script src="batch-window.js"></script>
+<script src="dist-batch.js"></script>
+<script src="proprietary.js"></script>
+<script src="ai-monitor.js"></script>
 <script src="phone.js"></script>
-<script src="materials.js"></script>
 <script src="platform-window.js"></script>
-<script src="storage.js"></script>
 <script src="updates.js"></script>
 </body>
 </html>

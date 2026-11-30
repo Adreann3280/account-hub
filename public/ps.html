@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Photoshop 图层替换 · AccountHub</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='12' font-family='sans-serif' fill='white' text-anchor='middle'%3EPS%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/styles.css" />
+<style>
+  /* styles.css 的 body 是「左侧导航 + 只滚动右侧主区」的 flex 布局；这一页是独立长页，
+     改成普通文档流，否则整页会被压成 100% 高、内容直接看不到滚动条。 */
+  body.ps-page { display: block; overflow: auto; background: var(--bg); }
+  .ps-wrap { max-width: 1560px; margin: 0 auto; padding: 18px 20px 44px; }
+
+  /* ---------------- 顶栏 ---------------- */
+  .ps-top {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow); padding: 12px 16px; margin-bottom: 14px;
+  }
+  .ps-back { color: var(--muted); text-decoration: none; font-size: 13px; }
+  .ps-back:hover { color: var(--brand); }
+  .ps-title { margin: 0; font-size: 15px; font-weight: 650; }
+  .ps-top-doc { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; color: var(--text-2); }
+  .ps-top-doc b { font-weight: 600; color: var(--text); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ps-top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ps-top-right select { height: 30px; font-size: 12.5px; max-width: 240px; }
+  /* 导出结果：点一下直接在浏览器里打开导出的 PNG（/api/ps/export-file?name=…） */
+  .ps-export-link { font-size: 12.5px; color: var(--brand-dark); text-decoration: underline; }
+  .ps-guide-actions { margin-top: 14px; }
+  .ps-guide-actions .btn { margin-right: 8px; }
+
+  /* ---------------- 打开 PSD ---------------- */
+  .ps-openbar { margin-bottom: 14px; }
+  .ps-openbar-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .ps-openbar-row input { flex: 1; min-width: 240px; height: 34px; font-size: 12.5px; font-family: ui-monospace, Consolas, monospace; }
+  /* 模板列表复用 tool-grid 的自动排布，只是把列宽压窄一点 */
+  .ps-tpl-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); margin-top: 12px; }
+  .ps-tpl {
+    display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
+    border: 1px solid var(--line); border-radius: 10px; background: #fbfcfe;
+    padding: 9px 11px; cursor: pointer; text-align: left;
+  }
+  .ps-tpl:hover { border-color: var(--brand); background: var(--brand-soft); }
+  .ps-tpl b { font-size: 12.5px; font-weight: 620; }
+  .ps-tpl span { font-size: 11px; color: var(--muted); word-break: break-all; text-align: left; }
+
+  /* ---------------- PS 不可用时的引导 ---------------- */
+  .ps-guide-steps { margin: 0; padding-left: 20px; font-size: 13px; color: var(--text-2); line-height: 1.95; }
+  .ps-guide-steps b { color: var(--text); }
+  .ps-guide-steps code {
+    background: #f3f5f9; border: 1px solid var(--line); border-radius: 6px;
+    padding: 1px 6px; font-size: 12px; font-family: ui-monospace, Consolas, monospace;
+  }
+  .ps-guide-note { margin: 14px 0 0; }
+
+  /* ---------------- 三栏布局 ---------------- */
+  .ps-kpis { grid-template-columns: repeat(4, 1fr); }
+  .ps-layout { display: grid; grid-template-columns: 272px minmax(0, 1fr) 334px; gap: 14px; align-items: start; }
+  .ps-card { margin-bottom: 0; }
+  @media (max-width: 1180px) {
+    .ps-layout { grid-template-columns: 250px minmax(0, 1fr); }
+    .ps-inspector { grid-column: 1 / -1; }
+    .ps-kpis { grid-template-columns: repeat(2, 1fr); }
+  }
+
+  /* ---------------- 图层树 ---------------- */
+  .ps-tree { max-height: 58vh; overflow: auto; margin: 0 -6px; padding: 0 6px; }
+  .ps-layer-row {
+    display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 8px;
+    border-radius: 8px; cursor: pointer; font-size: 12.5px; color: var(--text-2);
+    user-select: none; white-space: nowrap;
+  }
+  .ps-layer-row:hover { background: #f5f7fb; }
+  .ps-layer-row.is-selected { background: var(--brand-soft); color: var(--brand-dark); font-weight: 620; }
+  .ps-layer-row.is-group .ps-layer-name { color: var(--muted); font-weight: 500; }
+  .ps-layer-row.is-dim .ps-layer-name { opacity: .45; }
+  .ps-layer-vis {
+    width: 16px; height: 16px; padding: 0; border: 0; background: none; cursor: pointer;
+    color: var(--brand); font-size: 11px; line-height: 16px; flex: 0 0 16px;
+  }
+  .ps-layer-vis.off { color: var(--muted); opacity: .55; }
+  .ps-layer-type { width: 15px; flex: 0 0 15px; text-align: center; font-size: 11.5px; color: var(--muted); }
+  .ps-layer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .ps-layer-op { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+
+  /* ---------------- 画布 ---------------- */
+  .ps-stage-wrap {
+    position: relative; overflow: auto; min-height: 460px; max-height: 68vh;
+    border-radius: 10px; background: #f0f3f7;
+  }
+  /* 用 flex + margin:auto 居中：内容比容器大时从左上角开始排，不会像 place-items:center 那样把左边裁掉 */
+  .ps-stage-scroll { display: flex; padding: 18px; min-width: 100%; box-sizing: border-box; min-height: 460px; }
+  .ps-canvas-empty { margin: auto; text-align: center; color: var(--muted); font-size: 13px; line-height: 2; }
+  .ps-stage {
+    margin: auto; position: relative; flex: none; overflow: hidden;
+    border-radius: 3px; box-shadow: 0 8px 26px rgba(16, 24, 40, .16);
+    /* 棋盘格底 = 表示透明；PS 图层图是整张文档大小的透明 PNG，没有它就看不出边界 */
+    background-color: #fff;
+    background-image:
+      linear-gradient(45deg, #eef1f6 25%, transparent 25%),
+      linear-gradient(-45deg, #eef1f6 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #eef1f6 75%),
+      linear-gradient(-45deg, transparent 75%, #eef1f6 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    touch-action: none;
+  }
+  .ps-layer-img { position: absolute; display: block; pointer-events: auto; user-select: none; -webkit-user-drag: none; }
+  .ps-layer-img.is-dragging { cursor: grabbing; }
+  .ps-sel-box { position: absolute; border: 1.5px dashed var(--brand); pointer-events: none; z-index: 9998; }
+  .ps-handle {
+    position: absolute; width: 13px; height: 13px; border-radius: 3px; background: var(--brand);
+    border: 2px solid #fff; box-shadow: 0 1px 5px rgba(16, 24, 40, .35);
+    cursor: nwse-resize; z-index: 9999; touch-action: none;
+  }
+  .ps-drop {
+    position: absolute; inset: 8px; display: none; align-items: center; justify-content: center;
+    border: 2px dashed var(--brand); border-radius: 10px; background: rgba(44, 98, 246, .08);
+    color: var(--brand-dark); font-size: 13px; font-weight: 620; pointer-events: none;
+  }
+  .ps-drop.on { display: flex; }
+  .ps-status {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
+    font-size: 12.5px; color: var(--muted); min-height: 34px; word-break: break-all;
+  }
+  .ps-status.good { color: var(--ok); }
+  .ps-status.bad { color: var(--danger); }
+  .ps-status.warn { color: var(--warn); }
+  .ps-status a { color: var(--brand-dark); text-decoration: underline; }
+
+  /* ---------------- 右侧属性/操作 ---------------- */
+  .ps-kv { display: grid; grid-template-columns: 62px 1fr; gap: 7px 10px; font-size: 12.5px; color: var(--text-2); }
+  .ps-kv b { color: var(--muted); font-weight: 500; }
+  .ps-kv span { word-break: break-all; }
+  .ps-form { display: flex; align-items: center; gap: 7px; margin-top: 12px; flex-wrap: wrap; }
+  .ps-form-label { width: 100%; font-size: 11.5px; color: var(--muted); }
+  .ps-form input { width: 74px; height: 30px; font-size: 12.5px; }
+  .ps-times { color: var(--muted); font-size: 12px; }
+  .ps-replace { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .ps-sub-title { margin: 0 0 10px; font-size: 12.5px; font-weight: 640; }
+  .ps-replace input { width: 100%; height: 32px; margin-top: 8px; font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  .ps-row { display: flex; gap: 8px; margin-top: 8px; }
+  .ps-row select { flex: 1; height: 30px; font-size: 12.5px; }
+  .ps-replace .btn-block { margin-top: 8px; }
+  .ps-text-form label { display: block; }
+  .ps-text-form textarea { display: block; width: 100%; min-height: 92px; resize: vertical; }
+  .ps-hint { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.75; }
+  .ps-replace .ps-hint { margin-top: 8px; color: var(--warn); }
+</style>
+</head>
+<body class="ps-page">
+<div class="ps-wrap">
+
+  <!-- ============ 顶栏：后端徽标 / 文档 / 刷新 / 导出 / 打开 PSD ============ -->
+  <header class="ps-top">
+    <a class="ps-back" href="/">← 返回 AccountHub</a>
+    <h1 class="ps-title">Photoshop 图层替换</h1>
+    <span class="pill pill-gray" id="psBackendBadge" title="正在检测 PS 桥接后端">检测中…</span>
+    <span class="ps-top-doc">
+      <b id="psDocName">未打开文档</b>
+      <span class="muted-sm" id="psDocSize"></span>
+    </span>
+    <div class="ps-top-right">
+      <select id="psDocSelect" class="hidden" aria-label="切换文档" title="Photoshop 里打开的多份 PSD"></select>
+      <!-- 后端是 mock 时才出现：运行期切回真实 PS（POST /api/ps/mock {enabled:false}） -->
+      <button type="button" class="btn btn-ghost btn-sm hidden" id="psMockOff" title="关掉演示后端，回去连真实 Photoshop">退出模拟</button>
+      <a class="ps-export-link hidden" id="psExportLink" target="_blank" rel="noopener" title="在浏览器里打开刚导出的 PNG">导出结果</a>
+      <button type="button" class="btn btn-ghost btn-sm" id="psRefresh" title="重新读取后端状态与图层">刷新</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="psExport" title="把当前文档合成导出成 PNG">导出 PNG</button>
+      <button type="button" class="btn btn-soft btn-sm" id="psOpenToggle" title="填一份本机 PSD 的绝对路径打开">打开 PSD</button>
+    </div>
+  </header>
+
+  <!-- ============ 打开 PSD（默认收起） ============ -->
+  <section class="card ps-openbar hidden" id="psOpenBar">
+    <div class="card-head">
+      <div>
+        <h2>打开 PSD</h2>
+        <p class="card-sub">填 Photoshop 所在机器上的绝对路径。下面列出接口给出的模板（GET /api/ps/templates）。</p>
+      </div>
+    </div>
+    <div class="ps-openbar-row">
+      <input id="psOpenPath" placeholder="例如 C:\素材\banner.psd" spellcheck="false" aria-label="PSD 绝对路径" />
+      <button type="button" class="btn btn-primary btn-sm" id="psOpenRun">打开</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="psOpenCancel">取消</button>
+    </div>
+    <div class="tool-grid ps-tpl-grid" id="psTemplates"></div>
+  </section>
+
+  <!-- ============ PS 不可用：整页引导 ============ -->
+  <section class="card hidden" id="psGuide">
+    <div class="card-head">
+      <div>
+        <h2>Photoshop 还连不上</h2>
+        <p class="card-sub" id="psGuideReason">正在检查本机的 Photoshop…</p>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="psRetry">重试连接</button>
+    </div>
+    <ol class="ps-guide-steps">
+      <li><b>先把 Photoshop 打开</b>：桥接连的是「已经在运行」的 Photoshop（COM / ExtendScript），它不会替你拉起 PS。把要改的 PSD 在 PS 里打开，再回这一页点「重试连接」。</li>
+      <li><b>只想先看界面和拖动效果</b>：点下面的「切到模拟模式试跑」就能直接切过去（<code>POST /api/ps/mock</code>，不用重启）。也可以用环境变量启动服务：<code>AH_PS=mock</code>，cmd 是 <code>set AH_PS=mock &amp;&amp; npm start</code>，PowerShell 是 <code>$env:AH_PS='mock'; npm start</code>。演示后端有虚拟文档和图层，拖动 / 换图 / 导出都走同一套接口，但不会碰真实的 PSD。</li>
+      <li><b>改完启动参数要重启 node 进程</b>（或者另开一个 <code>AH_PORT=5180</code> 的实例）。<b>不要</b>点侧边栏的「重启服务」——那会把你所有账号的浏览器一起关掉。</li>
+    </ol>
+    <!-- 服务端 status.hint 里的原始建议（PS 版本 / 正版校验之类），比模板文案更贴近现场 -->
+    <p class="ps-hint ps-guide-note hidden" id="psGuideHint"></p>
+    <div class="ps-row ps-guide-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="psMockToggle" title="运行期切到演示后端，虚拟文档上跑通整套流程">切到模拟模式试跑</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="psLaunch" title="让服务端尝试拉起本机 Photoshop（POST /api/ps/connect {launch:true}）">自动启动 Photoshop</button>
+    </div>
+    <p class="ps-hint ps-guide-note" id="psGuideNote">PS 里如果弹出「是否允许外部脚本访问」，请选允许；单次脚本默认 60 秒超时，可以用 <code>AH_PS_TIMEOUT_MS</code> 调整。</p>
+  </section>
+
+  <!-- ============ 主体 ============ -->
+  <div class="hidden" id="psMain">
+    <div class="kpi-row ps-kpis" id="psKpis">
+      <div class="kpi">
+        <div class="kpi-label">后端</div>
+        <div class="kpi-value" id="psKpiBackend">—</div>
+        <div class="kpi-foot" id="psKpiBackendFoot">正在检测…</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">文档尺寸</div>
+        <div class="kpi-value" id="psKpiSize">—</div>
+        <div class="kpi-foot" id="psKpiSizeFoot">像素</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">图层</div>
+        <div class="kpi-value" id="psKpiLayers">—</div>
+        <div class="kpi-foot" id="psKpiLayersFoot">按 PS 堆栈顺序</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">选中图层</div>
+        <div class="kpi-value" id="psKpiSelected">—</div>
+        <div class="kpi-foot" id="psKpiSelectedFoot">在左边点一层</div>
+      </div>
+    </div>
+
+    <div class="ps-layout">
+      <!-- 左：文档 / 图层树 -->
+      <aside class="card ps-card">
+        <div class="card-head">
+          <div>
+            <h2>文档与图层</h2>
+            <p class="card-sub" id="psLayerCount">还没读到文档</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="psReload" title="重新读一遍图层（不改任何内容）">重读</button>
+        </div>
+        <div class="ps-tree" id="psLayerTree">
+          <p class="ps-hint">还没有读到文档。</p>
+        </div>
+      </aside>
+
+      <!-- 中：画布 -->
+      <main class="card ps-card ps-canvas">
+        <div class="card-head">
+          <div>
+            <h2>画布</h2>
+            <p class="card-sub" id="psCanvasHint">点一层选中它，拖动移动；右下角方块缩放；把图片拖进来替换选中层。</p>
+          </div>
+          <span class="pill pill-pick" id="psZoomBadge">—</span>
+        </div>
+        <div class="ps-stage-wrap" id="psStageWrap">
+          <div class="ps-stage-scroll">
+            <div class="ps-canvas-empty" id="psCanvasEmpty">还没有打开文档。<br />用顶栏「打开 PSD」填一份 .psd 的绝对路径。</div>
+            <div class="ps-stage hidden" id="psStage"></div>
+          </div>
+          <div class="ps-drop" id="psDrop">松手，替换当前选中图层</div>
+        </div>
+        <div class="ps-status" id="psStatus">准备就绪。</div>
+      </main>
+
+      <!-- 右：选中图层属性 + 操作 -->
+      <aside class="card ps-card ps-inspector">
+        <div class="card-head">
+          <div>
+            <h2>选中图层</h2>
+            <p class="card-sub" id="psSelHint">在左边点一层</p>
+          </div>
+        </div>
+        <div id="psProps"></div>
+
+        <div class="ps-replace" id="psReplaceImage">
+          <h3 class="ps-sub-title">替换选中层图片</h3>
+          <button type="button" class="btn btn-primary btn-sm btn-block" id="psReplacePick" disabled>选择图片…</button>
+          <p class="ps-hint" id="psReplaceWhy">先选一个图层。</p>
+          <input id="psImagePath" placeholder="图片绝对路径：C:\素材\banner.png" spellcheck="false" aria-label="替换图片的绝对路径" disabled />
+          <div class="ps-row">
+            <select id="psFit" aria-label="填充方式" disabled>
+              <option value="cover">等比铺满（cover，裁掉多余）</option>
+              <option value="contain">完整放入（contain，留白）</option>
+              <option value="fill">拉伸铺满（fill，会变形）</option>
+              <option value="none">原始大小（none，不缩放）</option>
+            </select>
+            <select id="psAlign" aria-label="对齐方式" disabled>
+              <option value="center">居中</option>
+              <option value="top-left">左上</option>
+              <option value="top">上</option>
+              <option value="top-right">右上</option>
+              <option value="left">左</option>
+              <option value="right">右</option>
+              <option value="bottom-left">左下</option>
+              <option value="bottom">下</option>
+              <option value="bottom-right">右下</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm btn-block" id="psReplacePath" disabled>用上面的路径替换</button>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 文件选择框：必须由 openFilePicker() 打开（项目规则），这里只负责收结果 -->
+  <input type="file" id="psFileInput" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" />
+</div>
+<div class="toasts" id="psToasts"></div>
+<script src="/ps.js"></script>
+</body>
+</html>

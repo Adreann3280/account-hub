@@ -116,7 +116,13 @@ function progressTest() {
     fmtNum: String, fmtDate: String, DIST_MODES: {}, PLATFORM_STATUS: {}, autoPendingItems: () => [],
     // renderDistJob 现在会经过 displayItemMessage 展示说明列；这里给同语义的桩
     displayItemMessage: item => String((item && item.message) || '—'),
-    platformOf: () => ({ name: 'Fixture' }), platIcon: () => '', shotUrl: () => '', esc: String };
+    platformOf: () => ({ name: 'Fixture' }), platIcon: () => '', shotUrl: () => '', esc: String,
+    /* 新增的「目标 / 运行」与「自校验」两列各自查一张映射表，原表格没有这两列。
+     * 本用例只关心进度条文案与百分比，两列桩成固定值即可。 */
+    goalStatusOf: () => ['后台上传', 'pill-gray'],
+    validationSummaryOf: () => ['—', 'pill-gray'],
+    modeToGoal: (m) => ({ preview: 'preview', fill: 'upload', submit: 'submit' }[m] || 'upload'),
+    stageLabelOf: () => '' };
   vm.runInNewContext(raw.slice(start, end), sandbox);
   sandbox.renderDistJob({ status: 'running', items: [
     { accountId: 'a', accountName: '账号甲', status: 'running' },

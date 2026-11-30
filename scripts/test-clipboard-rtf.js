@@ -67,9 +67,12 @@ const errors = (value, expected) => assert.throws(() => read(value), error => ex
 
   errors(rtf(Array.from({ length: 21 }, () => pict('pngblip', PNG)).join('')), /20 张/);
   errors(rtf('{'.repeat(256) + 'text' + '}'.repeat(256)), /嵌套过深/);
-  errors(rtf('x'.repeat(25 * 1024 * 1024)), /25MB/);
-  errors(' '.repeat(25 * 1024 * 1024 + 1), /25MB/);
-  errors(rtf('中'.repeat(9 * 1024 * 1024)), /25MB/);
+  const limit = 100 * 1024 * 1024;
+  assert.equal(read(rtf('中'.repeat(9 * 1024 * 1024))).length, 0, 'RTF over the former 25MB UTF-8 limit is accepted');
+  assert.equal(read(rtf(' '.repeat(limit - rtf('').length))).length, 0, 'exactly 100MB is accepted');
+  errors(rtf('x'.repeat(limit)), /100MB/);
+  errors(' '.repeat(limit + 1), /100MB/);
+  errors(rtf('中'.repeat(Math.floor(limit / 3) + 1)), /100MB/);
   errors(rtf('{\\pict\\pngblip ' + '00'.repeat(10 * 1024 * 1024 + 1) + '}'), /10MB/);
-  console.log('PASS RTF limits: 20 images, 10MB single image, 25MB UTF-8 input (including whitespace) and bounded nesting.');
+  console.log('PASS RTF limits: 20 images, 10MB single image, 100MB UTF-8 input including the exact boundary, multibyte text and whitespace, and bounded nesting.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

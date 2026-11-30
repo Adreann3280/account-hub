@@ -13,6 +13,7 @@ async function stateTests() {
     ['0.54MB / 1.87MB', 'uploading'], ['512KB/1MB', 'uploading'],
     ['上传完成', 'ready'], ['视频上传成功', 'ready'], ['上传完成，请填写标题', 'ready'],
     ['视频处理完成', 'ready'], ['转码完成', 'ready'],
+    ['正在处理文件', 'uploading'],
     ['上传失败', 'failed'], ['上传成功\n上传失败', 'failed'],
     ['上传成功\n上传中', 'uploading'], ['上传成功\n转码中', 'uploading'],
     ['上传成功\n视频处理失败', 'failed'], ['转码发生错误', 'failed'],
@@ -24,6 +25,14 @@ async function stateTests() {
   assert.equal(classifyUpload(snapshot('上传完成', [80])).state, 'uploading');
   assert.equal(classifyUpload(snapshot('', [100])).state, 'ready');
   assert.equal(classifyUpload(snapshot('', [100, 20])).state, 'uploading');
+  const staleProgress = { text: '', progress: [0], status: 'ready' };
+  assert.equal(classifyUpload(staleProgress).state, 'uploading');
+  assert.equal(classifyUpload(staleProgress, { statusOverridesProgress: true }).state, 'ready');
+  assert.equal(classifyUpload({ ...staleProgress, text: '转码中' }, { statusOverridesProgress: true }).state, 'uploading');
+  assert.equal(classifyUpload({ ...staleProgress, text: '上传失败' }, { statusOverridesProgress: true }).state, 'failed');
+  assert.equal(classifyUpload({ ...staleProgress, status: 'uploading' }, { statusOverridesProgress: true }).state, 'uploading');
+  const stalePage = { frames: () => [{ evaluate: async () => staleProgress }], waitForTimeout: async () => {} };
+  assert.equal((await waitForUploadComplete(stalePage, { timeoutMs: 100, stepMs: 1, statusOverridesProgress: true })).state, 'ready');
 
   let index = 0;
   const sequence = ['上传中 1%', '上传完成', '上传中 99%', '上传完成', '上传完成'];
@@ -68,12 +77,12 @@ async function engineTests() {
       waitForUploadComplete: async () => { await gate; return { state: 'ready', detail: '上传完成' }; },
       coverUpload: {
         waitForReady: async () => { assert.ok(completed); return { ready: true, detail: 'fixture cover ready' }; },
-        uploadCover: async () => { assert.ok(completed, 'cover confirmation must wait'); covers++; return { ok: true, detail: 'cover confirmed' }; },
+        uploadCover: async () => { assert.ok(completed, 'cover confirmation must wait'); covers++; return { ok: true, verified: true, detail: 'cover confirmed' }; },
       },
       click: async () => { assert.ok(completed, 'publish/confirmation must wait'); clicks++; },
       mainText: () => clicks ? '发布成功' : '上传中',
     });
-    const job = f.create('slow-' + platform, 'submit'); job.content.cover = { path: 'cover.png' };
+    const job = f.create('slow-' + platform, 'submit'); job.content.covers = { portrait: { path: 'cover.png', width: 1080, height: 1440 }, landscape: { path: 'cover.png', width: 1920, height: 1080 } };
     const executing = f.run(job.id);
     await flush();
     assert.equal(job.status, 'running'); assert.equal(job.items[0].videoUpload, 'uploading');

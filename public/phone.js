@@ -9,6 +9,7 @@
     active: false, timer: null, loading: false, busy: false, stale: true,
     devices: [], platforms: [], bindings: [], preparations: [], accounts: [],
     serial: '', matches: [], matchReason: '', matchSeq: 0, toolsDirty: false,
+    consolePlatform: '',
   };
 
   function selectedDevice() { return S.devices.find((device) => device.serial === S.serial); }
@@ -38,6 +39,15 @@
     return result;
   }
 
+  /* 复制操作台内容要带上视频/图片，走 multipart；大视频推送可能几分钟，超时给足。 */
+  async function apiForm(path, form) {
+    const response = await fetch('/api/phone' + path, { method: 'POST', body: form, signal: AbortSignal.timeout(10 * 60 * 1000) });
+    window.notifyStorageWarning?.(response);
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.ok === false) throw new Error(result.error || '请求失败，请稍后重试');
+    return result;
+  }
+
   function updateButtons() {
     const ready = deviceReady();
     const device = selectedDevice();
@@ -53,6 +63,7 @@
       const item = S.matches.find((match) => match.key === button.dataset.phonePrepare);
       button.disabled = S.busy || !ready || !!device?.scanning || !item?.ready || device?.current?.matchStatus !== 'matched' || !device.current.accountId;
     });
+    syncConsoleButtons();
   }
 
   function renderDevices() {
@@ -82,15 +93,19 @@
     const names = { matched: '已匹配账号', ambiguous: '需要确认关联', unmatched: '待关联账号' };
     let html = `<div class="phone-identity-heading"><strong>${esc(current.name || '当前账号')}</strong><span class="phone-state ${matched ? 'ready' : 'warning'}">${esc(names[current.matchStatus] || '待识别')}</span></div><p>${esc(platformName(current.platform))}${current.platformUid ? ' · ' + esc(current.platformUid) : ''}${current.recognitionMethod === 'screen-ocr' ? ' · 本机文字识别' : ''}</p>`;
     if (matched) {
-      html += `<p>内容将匹配到 AccountHub 账号「${esc(current.accountName || current.name)}」</p>`;
+      html += `<p>内容将匹配到 AccountHub 账号「${esc(current.accountName || current.name)}」${current.matchBasisLabel ? '（' + esc(current.matchBasisLabel) + '）' : ''}</p>`;
     } else {
-      const choices = S.accounts.filter((account) => account.platform === current.platform);
-      html += `<p>${esc(current.reason || '请确认手机账号对应的 AccountHub 账号，关联后会记录在这台手机上。')}</p>`;
+      const candidates = current.candidates || [];
+      const candidateMap = new Map(candidates.map((account) => [account.id, account]));
+      const choices = S.accounts.filter((account) => account.platform === current.platform && candidateMap.has(account.id));
+      html += `<p>${esc(current.reason || '请确认手机账号对应的 AccountHub 账号，只有名称或主页 ID 相符的账号才能关联。')}</p>`;
       if (choices.length) {
-        const candidateIds = new Set((current.candidates || []).map((account) => account.id));
-        html += `<div class="phone-bind-form"><select id="phoneBindAccount" aria-label="选择手机账号对应的 AccountHub 账号"><option value="">选择对应的 AccountHub 账号</option>${choices.map((account) => `<option value="${esc(account.id)}" ${account.id === selectedAccount ? 'selected' : ''}>${esc(account.name || account.nickname)}${candidateIds.has(account.id) ? ' · 名称相符' : ''} · ${esc(account.id.slice(-6))}</option>`).join('')}</select><button type="button" class="btn btn-sm btn-soft" data-phone-bind>确认关联</button></div>`;
+        html += `<div class="phone-bind-form"><select id="phoneBindAccount" aria-label="选择手机账号对应的 AccountHub 账号"><option value="">选择对应的 AccountHub 账号</option>${choices.map((account) => {
+          const candidate = candidateMap.get(account.id);
+          return `<option value="${esc(account.id)}" ${account.id === selectedAccount ? 'selected' : ''}>${esc(account.name || account.nickname)} · ${esc(candidate.matchBasisLabel || '已核对')}</option>`;
+        }).join('')}</select><button type="button" class="btn btn-sm btn-soft" data-phone-bind>确认关联</button></div>`;
       } else {
-        html += '<p class="phone-help">请先在账号管理中添加该平台账号，再刷新此页关联。</p>';
+        html += '<p class="phone-help">没有名称或主页 ID 相符的账号。请先在账号管理中添加该账号，或把账号昵称/主页 ID 改成与手机显示一致，再刷新此页。</p>';
       }
     }
     html += '<p class="phone-help">切换手机上的平台或账号后，请重新识别。传入素材时会再次核对当前账号。</p>';
@@ -123,10 +138,134 @@
     return value && !Number.isNaN(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '—';
   }
 
+  /* ---- 从电脑操作台复制内容 ---- */
+  /* 只读「一键分发」当前表单（app.js 的 window.DistWorkbench 出口），不提交、不改操作台。 */
+  function readConsole() {
+    try { return window.DistWorkbench?.snapshot?.() || null; } catch (_) { return null; }
+  }
+
+  function consoleTopics(value) {
+    const result = [];
+    for (const row of String(value || '').split(/[\s,，]+/)) {
+      const topic = String(row).replace(/^#+/, '').trim();
+      if (!topic || topic.length > 60 || result.includes(topic)) continue;
+      result.push(topic);
+      if (result.length >= 30) break;
+    }
+    return result;
+  }
+
+  /* 返回空串表示可以复制，否则是缺什么的中文原因。 */
+  function consoleBlockedReason(snapshot = readConsole()) {
+    if (!snapshot || (!snapshot.title && !snapshot.desc)) return '「一键分发」里还没有标题或文案';
+    if (snapshot.type === 'video' && !snapshot.video) return '请先在「一键分发」选择视频';
+    if (snapshot.type === 'imageText' && !(snapshot.images || []).length) return '请先在「一键分发」选择至少 1 张图片';
+    return '';
+  }
+
+  function syncConsoleButtons(snapshot = readConsole(), blocked = consoleBlockedReason(snapshot)) {
+    const button = $('#phoneConsoleCopy');
+    if (!button) return;
+    const ready = deviceReady();
+    button.disabled = S.busy || !ready || !!selectedDevice()?.scanning || !!blocked || !S.consolePlatform;
+    const select = $('#phoneConsolePlatform');
+    if (select) select.disabled = S.busy;
+    const hint = $('#phoneConsoleHint');
+    if (!hint) return;
+    if (!ready) hint.textContent = '先连接 USB 手机并等待设备就绪，再把操作台内容复制过去。';
+    else if (blocked) hint.textContent = blocked + '，补好后再来复制。';
+    else if (!S.consolePlatform) hint.textContent = '选择要发布到哪个手机 App。';
+    else hint.textContent = '素材会传入手机相册，文案复制后在投屏窗口粘贴；请确认手机当前登录的就是要发布的账号。';
+  }
+
+  function renderConsole() {
+    const summary = $('#phoneConsoleSummary');
+    const select = $('#phoneConsolePlatform');
+    if (!summary || !select) return;
+    const choices = S.platforms || [];
+    const devicePlatform = selectedDevice()?.current?.platform || '';
+    if (!S.consolePlatform || !choices.some((platform) => platform.id === S.consolePlatform)) {
+      S.consolePlatform = choices.some((platform) => platform.id === devicePlatform) ? devicePlatform : (choices[0]?.id || '');
+    }
+    const options = ['<option value="">选择要发布的 App</option>'].concat(choices.map((platform) =>
+      `<option value="${esc(platform.id)}" ${platform.id === S.consolePlatform ? 'selected' : ''}>${esc(platform.name)}</option>`));
+    if (select.innerHTML !== options.join('')) select.innerHTML = options.join('');
+    select.value = S.consolePlatform;
+
+    const snapshot = readConsole();
+    const blocked = consoleBlockedReason(snapshot);
+    if (blocked) {
+      summary.innerHTML = `<p class="phone-empty">${esc(blocked)}。先在电脑操作台填好，再回这里复制到手机。</p>`;
+    } else {
+      const mediaText = snapshot.type === 'video'
+        ? (snapshot.video ? '1 个视频' : '未选择视频')
+        : snapshot.type === 'article'
+          ? ((snapshot.images || []).length ? (snapshot.images || []).length + ' 张配图' : '无配图')
+          : (snapshot.images || []).length + ' 张图片';
+      const overrides = snapshot.overrides || {};
+      const overrideCount = Object.keys(overrides).length;
+      const overrideTag = overrides[S.consolePlatform] ? '<span class="phone-state ready">该平台已微调</span>'
+        : overrideCount ? `<span class="phone-state">已微调 ${overrideCount} 个平台</span>` : '';
+      const platformLabel = choices.find((platform) => platform.id === S.consolePlatform)?.name || '未选择 App';
+      const topics = consoleTopics(snapshot.topics);
+      summary.innerHTML = `<div class="phone-console-preview">
+        <div class="phone-content-top"><span class="phone-state">${esc(TYPE_NAMES[snapshot.type] || snapshot.type)}</span><span class="phone-state">${esc(mediaText)}</span>${overrideTag}</div>
+        <h3>${esc(snapshot.title || '未填写标题')}</h3>
+        ${snapshot.desc ? `<p class="phone-console-desc">${esc(snapshot.desc)}</p>` : ''}
+        <p class="phone-content-meta">${esc(platformLabel)} · ${topics.length ? esc(topics.map((topic) => '#' + topic).join(' ')) : '未设置话题'}</p>
+      </div>`;
+    }
+    syncConsoleButtons(snapshot, blocked);
+  }
+
+  async function copyConsole() {
+    if (S.busy) return;
+    const snapshot = readConsole();
+    if (!snapshot) return showNotice('请先在「一键分发」准备好要发布的内容。');
+    const blocked = consoleBlockedReason(snapshot);
+    if (blocked) return showNotice(blocked + '。');
+    if (!S.consolePlatform) return showNotice('请选择要发布的手机 App。');
+    if (!deviceReady()) return showNotice('先连接 USB 手机并等待设备就绪。');
+    const form = new FormData();
+    form.append('serial', S.serial);
+    form.append('platform', S.consolePlatform);
+    form.append('contentType', snapshot.type);
+    form.append('title', snapshot.title || '');
+    form.append('desc', snapshot.desc || '');
+    form.append('topics', JSON.stringify(consoleTopics(snapshot.topics)));
+    form.append('overrides', JSON.stringify(snapshot.overrides || {}));
+    if (snapshot.type === 'video') {
+      if (snapshot.video) form.append('video', snapshot.video, snapshot.video.name);
+    } else {
+      (snapshot.images || []).slice(0, 20).forEach((file) => form.append('images', file, file.name));
+    }
+    S.busy = true;
+    S.matchSeq++;
+    updateButtons();
+    showNotice('正在把操作台内容上传并传入手机，视频较大时需要等待…');
+    try {
+      const result = await apiForm('/copy', form);
+      $('#phonePreparedPanel').classList.remove('hidden');
+      $('#phonePreparedText').value = result.copyText || '';
+      $('#phonePreparedHint').textContent = '素材已传入手机相册。点「复制文案」后在投屏窗口粘贴，选好素材并完成发布。';
+      let copied = false;
+      try { await navigator.clipboard.writeText(result.copyText || ''); copied = true; } catch (_) {}
+      showNotice(result.warning || (copied
+        ? '素材已传入手机，文案已复制；请在投屏中粘贴并发布。'
+        : '素材已传入手机；请点「复制文案」后在投屏中粘贴并发布。'), 'success');
+    } catch (error) {
+      showNotice(error.message, 'error');
+    } finally {
+      S.busy = false;
+      await refresh();
+      updateButtons();
+    }
+  }
+
   function renderPreparations() {
     const records = S.preparations.filter((record) => record.serial === S.serial).slice(0, 15);
     const statusNames = { prepared: '已传入素材', confirmed: '已记录发布完成', failed: '准备失败', preparing: '正在传入' };
-    $('#phonePreparations').innerHTML = records.length ? records.map((record) => `<div class="phone-preparation"><div class="phone-record-head"><strong>${esc(record.title || '未填写标题')}</strong><span class="phone-state ${record.status === 'confirmed' ? 'ready' : record.status === 'failed' ? 'warning' : ''}">${esc(statusNames[record.status] || record.status)}</span></div><p class="phone-help">${esc(formatTime(record.at))}${record.accountName ? ' · ' + esc(record.accountName) : ''}</p>${record.error ? `<p class="phone-help">${esc(record.error)}</p>` : ''}${(record.files || []).map((file) => `<p class="phone-help">${esc(file.remotePath || file.name)}</p>`).join('')}${record.status === 'prepared' ? `<div><button type="button" class="btn btn-sm btn-ghost" data-phone-confirm="${esc(record.id)}">我已在手机发布，记录完成</button></div>` : ''}</div>`).join('') : '<p class="phone-empty">匹配内容传入手机后，会在这里记录素材与处理状态。</p>';
+    $('#phonePreparations').innerHTML = records.length ? records.map((record) => `<div class="phone-preparation"><div class="phone-record-head"><strong>${esc(record.title || '未填写标题')}</strong><span class="phone-state ${record.status === 'confirmed' ? 'ready' : record.status === 'failed' ? 'warning' : ''}">${esc(statusNames[record.status] || record.status)}</span></div><p class="phone-help">${esc(formatTime(record.at))}${record.accountName ? ' · ' + esc(record.accountName) : record.source === 'workbench' ? ' · 来自一键分发操作台 · ' + esc(platformName(record.platform)) : ''}</p>${record.error ? `<p class="phone-help">${esc(record.error)}</p>` : ''}${(record.files || []).map((file) => `<p class="phone-help">${esc(file.remotePath || file.name)}</p>`).join('')}${record.status === 'prepared' ? `<div><button type="button" class="btn btn-sm btn-ghost" data-phone-confirm="${esc(record.id)}">我已在手机发布，记录完成</button></div>` : ''}</div>`).join('') : '<p class="phone-empty">匹配内容传入手机后，会在这里记录素材与处理状态。</p>';
   }
 
   function render() {
@@ -134,6 +273,7 @@
     renderIdentity();
     renderBindings();
     renderPreparations();
+    renderConsole();
     renderMatches();
   }
 
@@ -162,12 +302,12 @@
     }
   }
 
-  async function refresh() {
+  async function refresh(recover = false) {
     if (S.loading || S.busy || !S.active) return;
     S.loading = true;
     updateButtons();
     try {
-      const status = await api('/status');
+      const status = await api('/status' + (recover ? '?recover=1' : ''));
       S.stale = false;
       S.devices = status.devices || [];
       S.platforms = status.platforms || [];
@@ -231,7 +371,7 @@
 
   function boot() {
     if (!$('#view-phone')) return;
-    $('#phoneRefresh').addEventListener('click', refresh);
+    $('#phoneRefresh').addEventListener('click', () => refresh(true));
     $('#phoneToolsForm').addEventListener('input', () => { S.toolsDirty = true; });
     $('#phoneToolsForm').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -247,6 +387,15 @@
       showNotice(current?.accountId ? '已识别「' + (current.name || current.accountName) + '」并匹配待发布内容。' : current?.reason || '识别结果已更新，请确认对应的 AccountHub 账号。', current?.accountId ? 'success' : '');
     }));
     $('#phoneCopyPrepared').addEventListener('click', () => copyText($('#phonePreparedText').value));
+    $('#phoneConsolePlatform').addEventListener('change', (event) => {
+      S.consolePlatform = event.target.value;
+      renderConsole();
+    });
+    $('#phoneConsoleCopy').addEventListener('click', copyConsole);
+    $('#phoneConsoleGo').addEventListener('click', () => {
+      const nav = document.querySelector('[data-view="distribute"]');
+      if (nav) nav.click();
+    });
     $('#view-phone').addEventListener('click', async (event) => {
       const deviceButton = event.target.closest('[data-phone-device]');
       if (deviceButton && !S.busy) {

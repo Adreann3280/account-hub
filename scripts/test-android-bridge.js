@@ -52,7 +52,7 @@ screenshot.writeUInt32BE(2400, 20);
 
 function fixture(options = {}) {
   const calls = [], children = [], ocrCalls = [];
-  let focusReads = 0, pushes = 0;
+  let focusReads = 0, pushes = 0, kills = 0;
   let currentPackage = options.currentPackage || douyinPackage;
   const bridge = createAndroidBridge({ root: temporary, env: {}, delay: async () => {},
     recognizeImage: async filename => {
@@ -67,8 +67,12 @@ function fixture(options = {}) {
       assert.equal(file, adb);
       assert.equal(settings.windowsHide, true);
       assert.equal(settings.shell, undefined);
+      // 荣耀等厂商 GUID 的 ADB 接口在 Windows 上只有 libusb 后端能看到。
+      if (process.platform === 'win32' && process.env.AH_ADB_LIBUSB !== '0') assert.equal(settings.env.ADB_LIBUSB, '1');
       let stdout = '';
-      if (args[0] === 'devices') stdout = options.devicesText || devicesText;
+      if (args[0] === 'kill-server') { kills++; return setImmediate(() => callback(null, '', '')); }
+      if (args[0] === 'devices') stdout = kills > 0 && options.devicesAfterKill !== undefined
+        ? options.devicesAfterKill : (options.devicesText !== undefined ? options.devicesText : devicesText);
       else if (args.includes('dumpsys') && args.includes('power')) stdout = 'mWakefulness=' + (options.sleeping ? 'Asleep' : 'Awake');
       else if (args.includes('dumpsys')) {
         focusReads++;
@@ -95,6 +99,7 @@ function fixture(options = {}) {
     spawn: (file, args, settings) => {
       assert.equal(file, scrcpy);
       assert.equal(settings.env.ADB, adb);
+      if (process.platform === 'win32' && process.env.AH_ADB_LIBUSB !== '0') assert.equal(settings.env.ADB_LIBUSB, '1');
       assert.equal(settings.shell, undefined);
       assert.equal(settings.windowsHide, true);
       const child = new EventEmitter();
@@ -301,6 +306,13 @@ async function main() {
   const partial = fixture({ failPush: 2 });
   await assert.rejects(partial.bridge.pushFiles('serial001', files), error => error.transferredFiles.length === 1
     && error.transferredFiles[0].name === 'AH_revision_video.mp4', 'partial transfers stay explicit for safe retry');
+  const recovering = fixture({ devicesText: '', devicesAfterKill: devicesText });
+  assert.equal((await recovering.bridge.status()).devices.length, 0, 'stale shared adb server lists no devices');
+  assert.equal(recovering.calls.some(call => call.args[0] === 'kill-server'), false, 'ordinary polling never restarts adb');
+  const recovered = await recovering.bridge.status({ recover: true });
+  assert.equal(recovered.devices.length, 4, 'explicit refresh restarts adb server and re-enumerates devices');
+  assert.ok(recovering.calls.some(call => call.args[0] === 'kill-server'), 'explicit refresh kills the stale shared adb server');
+  assert.equal(recovering.calls.filter(call => call.args[0] === 'devices').length, 3, 'refresh re-runs the device enumeration once');
   await f.bridge.close();
   console.log('test-android-bridge: USB discovery, self identity, scrcpy and transfer fixtures passed');
 }

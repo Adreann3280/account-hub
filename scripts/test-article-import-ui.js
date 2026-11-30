@@ -10,12 +10,13 @@ const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-article-import-ui-'))
 process.env.AH_DATA_DIR = isolated;
 const { PLATFORMS } = require('../lib/platforms');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+// 1×1 baseline JPEG（真实 JPEG 字节，用来构造「声明 png、字节 jpeg」）
+const jpegBytes = Buffer.from('/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD3+iiigD//2Q==', 'base64');
 const dataUrl = 'data:image/png;base64,' + png.toString('base64');
 const documentHtml = '<p>Word 开头</p><img src="' + dataUrl + '"><p>Word 中间</p><img src="' + dataUrl + '"><p>Word 结尾</p>';
 const clipboardRtf = '{\\rtf1{\\pict\\pngblip ' + png.toString('hex') + '}}';
 const accounts = [{ id: 'import-account', platform: 'toutiao', platformName: '今日头条', nickname: '导入测试', summary: {}, loginState: 'logged_in' }];
-const inbox = [{ id: 'layout-inbox', contentType: 'article', status: 'pending', title: '带位置草稿', desc: '前段后段', images: [{ name: 'saved.png', url: '/uploads/saved.png' }], articleBlocks: [{ type: 'text', text: '前段' }, { type: 'image', imageIndex: 0 }, { type: 'text', text: '后段' }], accountIds: [], topics: [] }];
-const patches = [], wordFiles = [], materialDrafts = [];
+const wordFiles = [];
 const app = express(); app.use(express.json());
 app.post('/api/article/import-word', express.raw({ type: () => true, limit: '25mb' }), async (req, res) => {
   const form = await new Response(req.body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
@@ -24,23 +25,13 @@ app.post('/api/article/import-word', express.raw({ type: () => true, limit: '25m
   if (document.name === 'large-result.docx') return res.json({ ok: true, html: '<p>合法的Word识别结果</p><!--' + ' '.repeat(25 * 1024 * 1024) + '-->', messages: [] });
   res.json({ ok: true, html: documentHtml, messages: [{ type: 'info', message: '已提取 Word 图片' }] });
 });
-app.post('/api/inbox', express.raw({ type: () => true, limit: '25mb' }), async (req, res) => {
-  const form = await new Response(req.body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
-  const images = form.getAll('images');
-  const item = { id: 'material-created-' + (materialDrafts.length + 1), status: 'pending', source: 'material-box',
-    contentType: form.get('contentType'), title: form.get('title'), desc: form.get('desc'), topics: [], accountIds: [],
-    articleBlocks: JSON.parse(form.get('articleBlocks') || 'null'),
-    images: images.map(file => ({ name: file.name, url: '/uploads/' + encodeURIComponent(file.name) })) };
-  materialDrafts.push(item); inbox.push(item); res.json({ ok: true, item });
-});
-app.patch('/api/inbox/:id', (req, res) => { patches.push(req.body); const item = inbox.find(row => row.id === req.params.id); Object.assign(item, req.body); res.json({ ok: true, item }); });
 app.get('/uploads/:name', (req, res) => res.type('png').send(png));
+// 声明为 png、内容其实是 SVG：模拟外链返回的「非图片」。
+app.get('/not-an-image.png', (req, res) => res.type('png').send(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')));
 app.use('/api', (req, res) => {
   if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
   if (req.path === '/accounts') return res.json({ ok: true, accounts });
-  if (req.path === '/inbox') return res.json({ ok: true, items: inbox, total: inbox.length });
   if (req.path === '/analytics') return res.json({ ok: true, totals: {}, series: [], platforms: [], top: [], days: 30 });
-  if (req.path === '/wechat-sync') return res.json({ ok: true, sync: { running: false, enabled: false } });
   return res.json({ ok: true, items: [], jobs: [], total: 0, scheduled: 0 });
 });
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -71,7 +62,7 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
       const form = buildDistForm(true);
       return { text: form.get('desc'), blocks: JSON.parse(form.get('articleBlocks')), images: form.getAll('images').map(file => ({ name: file.name, type: file.type })), raw: document.querySelector('#distDesc').value };
     });
-    const paste = (html, rtf = '', text = '') => page.evaluate(({ html, rtf, text }) => {
+    const paste = (html, rtf = '', text = '', files = []) => page.evaluate(({ html, rtf, text, files }) => {
       const textarea = document.querySelector(S.distType === 'article' ? '#distArticlePreview' : '#distDesc'); textarea.focus();
       if (S.distType === 'article') {
         const range = document.createRange(); range.selectNodeContents(textarea); range.collapse(false);
@@ -79,9 +70,42 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
       } else textarea.setSelectionRange(textarea.value.length, textarea.value.length);
       const data = new DataTransfer(); data.setData('text/html', html); if (rtf) data.setData('text/rtf', rtf);
       if (text) data.setData('text/plain', text);
+      // File 无法跨进程传，测试侧只传字节/名字/声明类型，在页面内重建剪贴板附件。
+      for (const spec of files) data.items.add(new File([new Uint8Array(spec.bytes)], spec.name, { type: spec.type }));
       const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data });
       textarea.dispatchEvent(event); return event.defaultPrevented;
-    }, { html, rtf, text });
+    }, { html, rtf, text, files });
+    // app.js 的素材清空函数在素材模型重构后已移除（生产代码不再调用），
+    // 这里按 HEAD 版 clearDistMedia 的同一套公开状态复位，避免依赖已删除的内部函数名。
+    const resetDistMedia = () => page.evaluate(() => {
+      S.mediaSeq += 1; // 让还在跑的旧探测结果作废
+      coverPickSeq += 1;
+      for (const selector of ['#distVideo', '#distCoverPortrait', '#distCoverLandscape', '#distImages']) {
+        const field = document.querySelector(selector);
+        if (field) { try { field.value = ''; } catch (_) {} }
+      }
+      distImageFiles = [];
+      distArticleModeDraft = null;
+      distArticleEditor?.clear();
+      refreshDistImagesPreview();
+      document.querySelector('#distVideoName').textContent = '';
+      document.querySelector('#distImagesName').textContent = '';
+      refreshDistMediaPreview('video');
+      COVER_SLOTS.forEach(slot => refreshDistMediaPreview(slot));
+      S.videoMeta = null;
+      S.coverMeta = null;
+      S.coversMeta = { portrait: null, landscape: null };
+      S.coverRoute = {};
+      S.mediaCheck = null;
+      S.mediaRejected = null;
+      renderCoverPanel();
+      renderMediaReport();
+      document.querySelector('#distDesc').value = '';
+    });
+    const clearNotice = () => page.evaluate(() => {
+      const status = document.querySelector('#distArticleImportStatus');
+      status.textContent = ''; status.classList.remove('error');
+    });
     await paste('<p onclick="window.BAD=1">开头</p><img src="' + dataUrl + '" onload="window.BAD=2"><p>中间</p><img src="' + dataUrl + '"><p>结尾</p><script>window.BAD=3</script><style>body{display:none}</style>');
     await page.waitForFunction(() => document.querySelector('#distImages').files.length === 2);
     let result = await state();
@@ -161,14 +185,36 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.equal(await page.inputValue('#distDesc'), beforeRtf);
     console.log('PASS: RTF-only or incomplete HTML cannot silently discard clipboard pictures.');
 
-    await page.evaluate(() => { clearDistMedia(); document.querySelector('#distDesc').value = ''; });
+    await resetDistMedia();
     await paste('<p>RTF 前</p><v:shape><v:imagedata src="file:///word/image001.png"></v:imagedata></v:shape><!--[if !vml]><img src="file:///word/image001.png"><![endif]--><p>RTF 后</p>', clipboardRtf);
     await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
     result = await state(); assert.deepEqual(result.blocks.map(block => block.type), ['text', 'image', 'text']);
     assert.ok(result.text.includes('RTF 前') && result.text.includes('RTF 后'));
     console.log('PASS: Word HTML VML file-path image recovers real PNG bytes from clipboard RTF in the actual paste handler.');
 
-    await page.evaluate(() => { clearDistMedia(); document.querySelector('#distDesc').value = ''; });
+    await resetDistMedia();
+    await page.evaluate(({ rtf }) => {
+      const preview = document.querySelector('#distArticlePreview'); preview.focus();
+      const data = new DataTransfer();
+      data.setData('text/html', '<p>大剪贴板正文</p><img src="file:///word/image001.png">');
+      data.setData('text/rtf', rtf.slice(0, -1) + ' '.repeat(26 * 1024 * 1024) + '}');
+      preview.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+    }, { rtf: clipboardRtf });
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1, { timeout: 60000 });
+    assert.match(await page.inputValue('#distDesc'), /大剪贴板正文/);
+    const beforeOversize = await page.inputValue('#distDesc');
+    await page.evaluate(() => {
+      const data = new DataTransfer();
+      data.setData('text/html', '<p>不能覆盖原正文</p>');
+      data.setData('text/rtf', ' '.repeat(100 * 1024 * 1024 + 1));
+      document.querySelector('#distArticlePreview').dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+    });
+    await page.waitForFunction(() => document.querySelector('#distArticleImportStatus').textContent.includes('100MB'));
+    assert.equal(await page.inputValue('#distDesc'), beforeOversize);
+    assert.equal(await page.locator('#distImages').evaluate(el => el.files.length), 1);
+    console.log('PASS: actual paste handler accepts 26MB Word RTF and preserves existing text/images above 100MB.');
+
+    await resetDistMedia();
     await page.setInputFiles('#distWordFile', { name: 'document.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from('fixture document converted by isolated route') });
     await page.waitForFunction(() => document.querySelector('#distImages').files.length === 2);
     result = await state(); assert.deepEqual(result.blocks.map(block => block.type), ['text', 'image', 'text', 'image', 'text']);
@@ -177,16 +223,20 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     await page.evaluate(() => handleDroppedFiles([new File(['legacy doc fixture'], 'legacy.doc')]));
     assert.equal(await page.inputValue('#distDesc'), beforeDoc); assert.match(await page.locator('#distArticleImportStatus').innerText(), /另存为.*docx/);
     assert.deepEqual(wordFiles, ['document.docx', 'legacy.doc']);
-    await page.evaluate(() => { clearDistMedia(); document.querySelector('#distDesc').value = ''; });
+    await resetDistMedia();
     await page.setInputFiles('#distWordFile', { name: 'large-result.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from('large converted HTML fixture') });
     await page.waitForFunction(() => document.querySelector('#distDesc').value.includes('合法的Word识别结果'));
+    const largePaste = await page.evaluate(async () => {
+      return (await ArticleImport.fromHTML('<p>大图文正文</p><!--' + ' '.repeat(26 * 1024 * 1024) + '-->')).text;
+    });
+    assert.match(largePaste, /大图文正文/);
     const cappedPaste = await page.evaluate(async () => {
-      try { await ArticleImport.fromHTML('<p>文字</p><!--' + ' '.repeat(25 * 1024 * 1024) + '-->'); return ''; }
+      try { await ArticleImport.fromHTML(' '.repeat(100 * 1024 * 1024 + 1)); return ''; }
       catch (error) { return error.message; }
     });
-    assert.match(cappedPaste, /25MB/);
+    assert.match(cappedPaste, /100MB/);
+    await resetDistMedia();
     await page.evaluate(() => {
-      clearDistMedia(); document.querySelector('#distDesc').value = '';
       const dataTransfer = new DataTransfer(); dataTransfer.items.add(new File(['dropped Word fixture'], 'dropped.docx'));
       document.querySelector('#distContent').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
     });
@@ -199,7 +249,108 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.deepEqual(ordered, ['text', 'image', 'text', 'image', 'text']);
     console.log('PASS: Word file field/import, structured messages, legacy DOC error preservation and inline popup snapshot preview.');
 
-    await page.evaluate(() => { clearDistMedia(); document.querySelector('#distDesc').value = ''; });
+    // 声明 image/png、字节其实是 JPEG：文件名与 type 都必须按真实内容归一化。
+    await resetDistMedia();
+    await paste('<p>JPEG 冒名 PNG</p><img src="data:image/png;base64,' + jpegBytes.toString('base64') + '">');
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
+    result = await state();
+    assert.match(result.images[0].name, /\.jpg$/);
+    assert.equal(result.images[0].type, 'image/jpeg');
+    assert.match(result.text, /JPEG 冒名 PNG/);
+    console.log('PASS: JPEG bytes declared as image/png are normalized to .jpg / image/jpeg in the submitted form.');
+
+    // 反向：声明 image/jpeg、字节其实是 PNG。
+    await resetDistMedia();
+    await paste('<p>PNG 冒名 JPEG</p><img src="data:image/jpeg;base64,' + png.toString('base64') + '">');
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
+    result = await state();
+    assert.match(result.images[0].name, /\.png$/);
+    assert.equal(result.images[0].type, 'image/png');
+    console.log('PASS: PNG bytes declared as image/jpeg are normalized to .png / image/png in the submitted form.');
+
+    // 非图片字节：中文格式错误必须到用户眼前，且不能泄漏 article-image-* 内部文件名。
+    await resetDistMedia();
+    await clearNotice();
+    await paste('<p>SVG 冒充 PNG</p><img src="data:image/png;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64') + '">');
+    await page.waitForFunction(() => document.querySelector('#distArticleImportStatus').textContent.includes('不是有效的'));
+    const invalidNotice = await page.locator('#distArticleImportStatus').innerText();
+    assert.match(invalidNotice, /图片「第 1 张」的内容不是有效的 PNG、JPG、GIF、WebP、BMP 或 AVIF 图片/);
+    assert.equal(invalidNotice.includes('article-image-'), false);
+    assert.equal(await page.locator('#distImages').evaluate(el => el.files.length), 0);
+    assert.equal(await page.inputValue('#distDesc'), '');
+    console.log('PASS: non-image bytes declared as image/png fail with a Chinese message that hides internal file names.');
+
+    // 外链图片：URL 后缀与响应字节不一致时以字节为准改名（CDN 协商返回别的格式的真实场景）。
+    await resetDistMedia();
+    await paste('<p>外链</p><img src="' + origin + '/uploads/cdn-photo.jpg">');
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
+    result = await state();
+    assert.equal(result.images[0].name, 'cdn-photo.png');
+    assert.equal(result.images[0].type, 'image/png');
+
+    // 外链返回的不是图片：格式错误文案必须透出，不能被「跨域/登录限制」的兜底文案盖掉。
+    await resetDistMedia();
+    await clearNotice();
+    await paste('<p>坏外链</p><img src="' + origin + '/not-an-image.png">');
+    await page.waitForFunction(() => document.querySelector('#distArticleImportStatus').textContent.includes('不是有效的'));
+    const externalNotice = await page.locator('#distArticleImportStatus').innerText();
+    assert.match(externalNotice, /图片「第 1 张」的内容不是有效的/);
+    assert.equal(externalNotice.includes('无法读取图文中的图片'), false);
+    assert.equal(externalNotice.includes('article-image-'), false);
+    console.log('PASS: external URL images are re-extensioned from real bytes, and format errors are not masked by the cross-origin fallback.');
+
+    // 直接核对魔数判定表与服务端一致。
+    const sniffed = await page.evaluate(() => {
+      const ascii = text => [...text].map(char => char.charCodeAt(0));
+      const sniff = bytes => ArticleImport.sniffImage(new Uint8Array(bytes));
+      return {
+        png: sniff([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        jpg: sniff([0xff, 0xd8, 0xff, 0xe0]),
+        gif: sniff(ascii('GIF87a')),
+        bmp: sniff(ascii('BM1234')),
+        webp: sniff([...ascii('RIFF'), 0, 0, 0, 0, ...ascii('WEBP')]),
+        avif: sniff([0, 0, 0, 24, ...ascii('ftyp'), ...ascii('avif'), 0, 0, 0, 0]),
+        svg: sniff(ascii('<svg xmlns="http://www.w3.org/2000/svg"></svg>')),
+        truncated: sniff([0x89, 0x50])
+      };
+    });
+    assert.deepEqual(sniffed, { png: 'png', jpg: 'jpg', gif: 'gif', bmp: 'bmp', webp: 'webp', avif: 'avif', svg: null, truncated: null });
+    console.log('PASS: ArticleImport.sniffImage follows the server magic table and rejects SVG/truncated bytes.');
+
+    // 纯文本 + 附件的剪贴板（没有 <img> 可定位）：附件同样按真实字节归一化，文件名不能被声明类型带偏。
+    await resetDistMedia();
+    await clearNotice();
+    await paste('', '', '纯文本剪贴板', [{ bytes: Array.from(jpegBytes), name: 'mislabeled.png', type: 'image/png' }]);
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
+    result = await state();
+    assert.deepEqual(result.images, [{ name: 'mislabeled.jpg', type: 'image/jpeg' }]);
+    assert.deepEqual(result.blocks.map(block => block.type), ['text', 'image']);
+    assert.match(result.text, /纯文本剪贴板/);
+    console.log('PASS: clipboard files without <img> are normalized from real bytes (mislabeled.png becomes mislabeled.jpg).');
+
+    // HTML 里没有 <img>、但剪贴板带了图片附件：fromHTML 的兜底追加同样按字节归一化。
+    await resetDistMedia();
+    await paste('<p>只有文字的 HTML</p>', '', '', [{ bytes: Array.from(jpegBytes), name: 'screenshot.png', type: 'image/png' }]);
+    await page.waitForFunction(() => document.querySelector('#distImages').files.length === 1);
+    result = await state();
+    assert.deepEqual(result.images, [{ name: 'screenshot.jpg', type: 'image/jpeg' }]);
+    assert.deepEqual(result.blocks.map(block => block.type), ['text', 'image']);
+    assert.match(result.text, /只有文字的 HTML/);
+    console.log('PASS: HTML without <img> appends clipboard attachments through the same byte sniffing fallback.');
+
+    // 附件字节不是图片：必须报同一条中文格式错误，不能静默丢弃，也不能泄漏内部文件名。
+    await resetDistMedia();
+    await clearNotice();
+    await paste('', '', '坏附件', [{ bytes: Array.from(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')), name: 'broken.png', type: 'image/png' }]);
+    await page.waitForFunction(() => document.querySelector('#distArticleImportStatus').textContent.includes('不是有效的'));
+    const fileNotice = await page.locator('#distArticleImportStatus').innerText();
+    assert.match(fileNotice, /图片「第 1 张」的内容不是有效的 PNG、JPG、GIF、WebP、BMP 或 AVIF 图片/);
+    assert.equal(fileNotice.includes('article-image-'), false);
+    assert.equal(await page.inputValue('#distDesc'), '');
+    assert.equal(await page.locator('#distImages').evaluate(el => el.files.length), 0);
+    console.log('PASS: clipboard files whose bytes are not images fail with the Chinese format error instead of being dropped silently.');
+
+    await resetDistMedia();
     await page.check('input[name="distType"][value="imageText"]');
     await page.fill('#distDesc', '图库文案');
     await paste('<p>粘贴的图文正文</p><img src="' + dataUrl + '"><img src="' + dataUrl + '">');
@@ -215,32 +366,8 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.match(overflow.error, /20/); assert.equal(overflow.unchanged, true); assert.equal(overflow.images, 2);
     console.log('PASS: rich paste respects gallery mode and rejects total image overflow before changing existing content.');
 
-    await page.click('[data-view="inbox"]');
-    const card = page.locator('[data-id="layout-inbox"]'), field = card.locator('[data-f="desc"]');
-    assert.equal(await field.inputValue(), '前段【图片 1】后段');
-    await field.fill('修改前段【图片 1】修改后段'); await card.locator('[data-act="save"]').click();
-    await page.waitForFunction(() => document.querySelector('[data-id="layout-inbox"] [data-role="msg"]').textContent.includes('已保存'));
-    assert.equal(patches[0].desc, '修改前段修改后段');
-    assert.deepEqual(patches[0].articleBlocks, [{ type: 'text', text: '修改前段' }, { type: 'image', imageIndex: 0 }, { type: 'text', text: '修改后段' }]);
-    await field.fill('错误【图片 99】'); await card.locator('[data-act="save"]').click();
-    assert.equal(patches.length, 1); assert.match(await card.locator('[data-role="msg"]').innerText(), /图片标记/);
-
-    await page.setInputFiles('#materialFiles', { name: 'materials.docx', buffer: Buffer.from('materials Word fixture') });
-    await page.waitForFunction(() => document.querySelectorAll('.material-selected-row').length === 3 && !document.querySelector('#materialCreate').disabled);
-    const selectedBeforeFailure = await page.locator('#materialSelection').innerText();
-    await page.setInputFiles('#materialFiles', { name: 'materials-legacy.doc', buffer: Buffer.from('legacy Word fixture') });
-    await page.waitForFunction(() => document.querySelector('#materialMessage').classList.contains('is-error'));
-    assert.equal(await page.locator('#materialSelection').innerText(), selectedBeforeFailure);
-    await page.locator('.material-selected-row').nth(1).locator('button').click();
-    await page.click('#materialCreate');
-    await page.locator('[data-id="material-created-1"]').waitFor();
-    assert.equal(materialDrafts.length, 1); assert.equal(materialDrafts[0].contentType, 'article');
-    assert.equal(materialDrafts[0].images.length, 1);
-    assert.deepEqual(materialDrafts[0].articleBlocks.filter(block => block.type === 'image'), [{ type: 'image', imageIndex: 0 }]);
-    assert.equal(materialDrafts[0].articleBlocks.filter(block => block.type === 'text').map(block => block.text).join(''), materialDrafts[0].desc.replace(/\r\n/g, '\n'));
-    console.log('PASS: materials Word import preserves existing selection on failure and remaps ordered image indexes after removal.');
     assert.deepEqual(errors, []);
-    console.log('PASS: inbox layout editing saves clean text plus blocks and rejects invalid markers without uncaught errors.');
+    console.log('PASS: article import from Word/clipboard keeps text-image order and stays free of uncaught errors.');
   } finally {
     if (browser) await browser.close(); await new Promise(resolve => server.close(resolve));
     const target = path.resolve(isolated), temporaryRoot = path.resolve(os.tmpdir()) + path.sep;

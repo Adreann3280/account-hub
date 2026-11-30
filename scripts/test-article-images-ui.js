@@ -13,24 +13,13 @@ const { PLATFORMS } = require('../lib/platforms');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 const file = name => ({ name, url: '/uploads/' + name, sizeMB: 0.1 });
 const accounts = [{ id: 'article-fixture', platform: 'toutiao', platformName: '今日头条', nickname: '文章测试账号', loginState: 'logged_in', summary: {} }];
-const inbox = [
-  { id: 'seed-article', contentType: 'article', title: '带图文章', desc: '正文第一段。\n正文第二段。', status: 'pending', source: 'local', accountIds: [], topics: [], images: [file('first.png'), file('second.png')] },
-  { id: 'image-source', contentType: 'imageText', title: '额外图片', desc: '', status: 'pending', source: 'local', accountIds: [], topics: [], images: [file('third.png')] },
-];
 const app = express();
 app.use(express.json());
-app.patch('/api/inbox/:id', (req, res) => {
-  const item = inbox.find(row => row.id === req.params.id);
-  Object.assign(item, req.body);
-  res.json({ ok: true, item });
-});
 app.get('/uploads/:name', (req, res) => res.type('png').send(png));
 app.use('/api', (req, res) => {
   if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
   if (req.path === '/accounts') return res.json({ ok: true, accounts });
-  if (req.path === '/inbox') return res.json({ ok: true, items: inbox, total: inbox.length });
   if (req.path === '/analytics') return res.json({ ok: true, totals: {}, series: [], platforms: [], top: [], days: 30 });
-  if (req.path === '/wechat-sync') return res.json({ ok: true, sync: { enabled: false, running: false, chat: '', lastBatch: null } });
   res.json({ ok: true, items: [], accounts: [], jobs: [], total: 0, scheduled: 0 });
 });
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -47,7 +36,7 @@ async function requestForm(request) {
   try {
     browser = await chromium.launch({ executablePath: require('../lib/browser').EXEC.path, headless: true });
     const context = await browser.newContext({ viewport: { width: 1460, height: 1050 } });
-    const errors = [], creates = [], sends = [], cache = new Map();
+    const errors = [], sends = [], cache = new Map();
     await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
     await context.route('**/api/distribute/media', async route => {
       const form = await requestForm(route.request()), mediaId = 'article-media-' + cache.size;
@@ -65,21 +54,9 @@ async function requestForm(request) {
       sends.push(await requestForm(route.request()));
       await route.fulfill({ json: { ok: false, error: 'This fixture never publishes' } });
     });
-    await context.route('**/api/inbox', async route => {
-      if (route.request().method() !== 'POST') return route.continue();
-      const form = await requestForm(route.request()); creates.push(form);
-      const item = { id: 'created-article', title: form.get('title'), desc: form.get('desc'), contentType: form.get('contentType'), status: 'pending', source: 'material-box', accountIds: [], topics: [], images: form.getAll('images').map(image => file(image.name)) };
-      inbox.unshift(item);
-      await route.fulfill({ json: { ok: true, item } });
-    });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(origin, { waitUntil: 'networkidle' });
-    await page.click('[data-view="inbox"]');
-    await page.locator('[data-kind="article"] [data-id="seed-article"]').waitFor();
-    assert.equal(await page.locator('[data-kind="image"] [data-id="seed-article"]').count(), 0);
-    assert.match(await page.locator('[data-id="seed-article"] .inbox-image-block').innerText(), /文章配图/);
-
     await page.click('[data-view="distribute"]');
     await page.check('input[name="distType"][value="article"]');
     await page.check('[data-acc="article-fixture"]');
@@ -94,10 +71,6 @@ async function requestForm(request) {
     await page.click('[data-remove-dist-image="0"]');
     await page.setInputFiles('#distImages', { name: 'first.png', mimeType: 'image/png', buffer: png });
     assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['second.png', 'first.png']);
-    const imageKey = await page.evaluate(() => window.AccountHubMaterials.list().find(asset => asset.name === 'third.png').key);
-    await page.evaluate(key => fillDistFromMaterial(key, 'auto'), imageKey);
-    assert.equal(await page.evaluate(() => S.distType), 'article', 'adding a material image must not turn an article into imageText');
-    assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['second.png', 'first.png', 'third.png']);
     const snapshot = await page.evaluate(() => {
       const video = new DataTransfer(), cover = new DataTransfer();
       video.items.add(new File(['old video'], 'unrelated.mp4')); cover.items.add(new File(['old cover'], 'unrelated-cover.png'));
@@ -105,9 +78,9 @@ async function requestForm(request) {
       const form = buildDistForm(true);
       return { type: form.get('contentType'), images: form.getAll('images').map(file => file.name), video: form.has('video'), cover: form.has('coverPortrait') };
     });
-    assert.deepEqual(snapshot, { type: 'article', images: ['second.png', 'first.png', 'third.png'], video: false, cover: false });
+    assert.deepEqual(snapshot, { type: 'article', images: ['second.png', 'first.png'], video: false, cover: false });
     await page.evaluate(() => previewDistribute(true));
-    assert.match(await page.locator('#distPreview').innerText(), /文章.*配图 3 张/);
+    assert.match(await page.locator('#distPreview').innerText(), /文章.*配图 2 张/);
     if (process.env.AH_TEST_OUTPUT_DIR) {
       fs.mkdirSync(process.env.AH_TEST_OUTPUT_DIR, { recursive: true });
       await page.locator('#distImageBox').screenshot({ path: path.join(process.env.AH_TEST_OUTPUT_DIR, 'article-images.png') });
@@ -118,37 +91,20 @@ async function requestForm(request) {
     ]), [...png]);
     assert.equal(await page.evaluate(() => S.distType), 'article');
     assert.equal(await page.evaluate(() => buildDistForm(true).get('desc').trim()), '同批文章正文。');
-    assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['second.png', 'first.png', 'third.png', 'fourth.png'], 'dropping text plus images keeps existing images and appends the new selection in order');
-    console.log('PASS: article image chooser, append/remove/order/preview, material-image addition, and clean article payload.');
-
-    await page.click('[data-view="inbox"]');
-    await page.setInputFiles('#materialFiles', [
-      { name: 'local-article.txt', mimeType: 'text/plain', buffer: Buffer.from('本地文章正文。') },
-      { name: 'first.png', mimeType: 'image/png', buffer: png },
-      { name: 'second.png', mimeType: 'image/png', buffer: png },
-    ]);
-    await page.waitForFunction(() => document.querySelector('#materialSelectedCount').textContent.includes('3'));
-    await page.click('#materialCreate');
-    await page.locator('[data-kind="article"] [data-id="created-article"]').waitFor();
-    assert.equal(creates[0].get('contentType'), 'article');
-    assert.deepEqual(creates[0].getAll('images').map(image => image.name), ['first.png', 'second.png']);
-    const card = page.locator('[data-id="created-article"]');
-    await card.locator('[data-select-name-group]').check(); await card.locator('[data-acc="article-fixture"]').check();
-    await card.locator('[data-act="stage"]').click();
-    await page.waitForFunction(() => S.distType === 'article' && document.querySelector('#distImages').files.length === 2);
-    assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['first.png', 'second.png']);
-    assert.equal(await page.locator('#distVideo').evaluate(input => input.files.length), 0);
-    console.log('PASS: local article plus images stays article through draft creation, inbox section and distribution basket.');
+    assert.deepEqual(await page.locator('#distImages').evaluate(input => [...input.files].map(file => file.name)), ['second.png', 'first.png', 'fourth.png'], 'dropping text plus images keeps existing images and appends the new selection in order');
+    console.log('PASS: article image chooser, append/remove/order/preview, and clean article payload.');
 
     const popupEvent = page.waitForEvent('popup');
     await page.locator('#distAccounts [data-platform-window="toutiao"]').first().click();
     const popup = await popupEvent; popup.on('pageerror', error => errors.push(error.message));
     await popup.waitForLoadState();
-    await popup.waitForFunction(() => document.querySelectorAll('#media img').length === 2 && !document.querySelector('#sendPreview').disabled);
-    assert.deepEqual(await popup.locator('#media figcaption').allTextContents(), ['1. first.png · 1 KB · 下载原图', '2. second.png · 1 KB · 下载原图']);
+    await popup.waitForFunction(() => document.querySelectorAll('#media img').length === 3 && !document.querySelector('#sendPreview').disabled);
+    assert.deepEqual(await popup.locator('#media figcaption').allTextContents(), ['1. second.png · 1 KB · 下载原图', '2. first.png · 1 KB · 下载原图', '3. fourth.png · 1 KB · 下载原图']);
     assert.equal(await popup.evaluate(() => !!(document.querySelector('#previewDesc').compareDocumentPosition(document.querySelector('#media')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
     await page.click('[data-remove-dist-image="0"]');
-    assert.deepEqual(await page.evaluate(() => distributionWindows.get('toutiao').form.getAll('images').map(file => file.name)), ['first.png', 'second.png'], 'popup snapshot retains its original ordered images after edits in the main window');
+    assert.deepEqual(await page.evaluate(() => distributionWindows.get('toutiao').form.getAll('images').map(file => file.name)), ['second.png', 'first.png', 'fourth.png'], 'popup snapshot retains its original ordered images after edits in the main window');
+    assert.equal(await page.evaluate(() => S.distType), 'article', 'removing an image from an article keeps the article identity');
+    await page.click('[data-remove-dist-image="0"]');
     await page.click('[data-remove-dist-image="0"]');
     assert.equal(await page.evaluate(() => S.distType), 'article', 'removing the final optional image keeps the article identity');
     assert.equal(await page.locator('#distImagesPreview').isHidden(), true);

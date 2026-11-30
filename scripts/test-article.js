@@ -26,13 +26,22 @@ ok(
   '每个都声明了 titleMax / descMax'
 );
 ok(
-  withArticle.every((p) => Array.isArray(p.publish.article.selectors.title) && Array.isArray(p.publish.article.selectors.body)),
-  '每个都有 title / body 选择器候选'
+  withArticle.filter((p) => !p.publish.article.api)
+    .every((p) => Array.isArray(p.publish.article.selectors.title) && Array.isArray(p.publish.article.selectors.body)),
+  '浏览器文章平台都有 title / body 选择器候选（API 平台不需要）'
 );
 ok(
   withArticle.every((p) => p.publish.article.verified === false),
   '全部 verified:false（选择器未实测）'
 );
+
+console.log('\n[1b] 星车场资讯（API 文章规则）');
+const xccqc = getPlatform('xccqc');
+ok(!!(xccqc.publish.article && xccqc.publish.article.api === true), '星车场配置了走 API 的文章规则');
+ok(xccqc.contentTypes.includes('article'), '星车场 contentTypes 含 article');
+const xa = adaptArticle({ title: '星车场资讯文章标题', desc: BODY }, xccqc);
+ok(xa.supported === true && xa.blocked === false, '星车场文章适配 supported 且正文合规时 blocked=false');
+ok(xa.limits.titleMin === 6 && xa.limits.titleMax === 30, '星车场文章标题 6~30 字');
 
 console.log('\n[2] 基础适配');
 const r1 = adaptArticle({ title: '矩阵运营的三个笨办法', desc: BODY, topics: ['矩阵运营', '效率'] }, getPlatform('toutiao'));

@@ -34,7 +34,7 @@ function queue(job, title = 'New video') { auto.enqueue(job, job.items[0], { sub
   return { reused: false, page, context: { pages: () => pages, close: async () => { closes++; } } };
  };
  browser.close = async () => { throw Error('Must not close a session by account ID'); };
- collector.probe = async () => ({ ok: true, items: [post] });
+ collector.probeAll = async () => ({ ok: true, items: [post] });
  share.getShareLink = async (a, opts) => { links++; assert.equal(opts.objectId, 'new-post'); assert.equal(opts.objectNonce, 'nonce'); return { ok: true, shortUrl: 'https://weixin.qq.com/s/test', objectNonce: 'nonce' }; };
  const job = makeJob(); queue(job);
  await auto.tick();

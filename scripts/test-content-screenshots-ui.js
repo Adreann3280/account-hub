@@ -153,7 +153,14 @@ const { PLATFORMS } = require('../lib/platforms');
     // 501 selected rows are rejected before a capture/export request; ordinary all-table CSV remains available.
     for (let i = rows.length; i < 501; i++) rows.push({ ...rows[0], id: 'fixture-' + i, title: '测试作品' + i });
     await page.evaluate(async () => { S.contentSelected.clear(); await loadContents(); });
-    await page.check('#selectAllContents'); await page.click('#btnContentExportSelected');
+    // 表头全选是「本页全选」：逐页勾选累积出 501 条，仍然走真实的勾选导出路径
+    await page.evaluate(() => { S.contentsPageSize = 200; S.contentsPage = 1; reRenderContentPage(); });
+    for (let p = 1; p <= 3; p++) {
+      await page.evaluate(n => { S.contentsPage = n; reRenderContentPage(); }, p);
+      await page.check('#selectAllContents');
+    }
+    assert.equal(await page.evaluate(() => S.contentSelected.size), 501);
+    await page.click('#btnContentExportSelected');
     await page.check('#csvCaptureScreenshots');
     const limitedExports = exports.length;
     await page.click('#csvExportConfirm');

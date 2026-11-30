@@ -36,6 +36,7 @@ function fixture(handler = () => response([])) {
     static now() { return NOW; }
   }
   const dependencies = {
+    './content-interaction': { scrollContentPage: page => page.evaluate(() => {}) },
     './browser': { open: async () => ({ context: ctx, reused: false,
       page: { close: async () => {} } }), checkLogin: async () => ({ state: 'logged_in' }) },
     './platforms': { getPlatform: () => platform },

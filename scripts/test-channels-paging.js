@@ -211,6 +211,7 @@ const page2 = (count, total, more, base = 100) => ({
     './browser': {}, './store': storeMock, './douyin': require('../lib/douyin'),
     './sohu': require('../lib/sohu'), './yiche': require('../lib/yiche'), './kuaishou': require('../lib/kuaishou'),
     './collect-policy': require('../lib/collect-policy'),
+    './content-interaction': require('../lib/content-interaction'),
   };
   const sandbox = {
     module: { exports: {} },

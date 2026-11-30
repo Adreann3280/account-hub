@@ -34,6 +34,8 @@ function fakePage(o) {
   const menuTexts = o.menuTexts || [];
   const clickTo = o.clickTo || TARGET;
   const page = {
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    mouse: { move: async () => {} },
     url: () => state.url,
     goto: async (url) => {
       state.gotos.push(url);
@@ -64,8 +66,11 @@ function fakePage(o) {
         return {
           count: async () => (hit ? 1 : 0),
           scrollIntoViewIfNeeded: async () => {},
-          click: async () => {
+          boundingBox: async () => ({ x: 100, y: 100, width: 180, height: 40 }),
+          evaluate: async () => ({ left: 1, top: 1, width: 178, height: 38 }),
+          click: async options => {
             if (!hit) throw new Error('元素不存在');
+            if (options?.trial) return;
             state.clicks.push(text);
             state.url = clickTo;
           },

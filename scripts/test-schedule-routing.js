@@ -31,6 +31,9 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/scheduler.js'), 
     parseAccountIds: raw => JSON.parse(raw), parseOverrides: () => ({}), parseTopicsInput: () => [],
     // server.js 只截取路由片段，模块级小工具要手动注入
     normalizeDeclaration: (raw) => (raw == null ? '' : String(raw).trim()),
+    // 版权归一化：路由新增的 normalizeCopyright（server.js:1534 的真实现）不在片段里，
+    // 语义照抄 —— 只有「非原创」保持原样，其余（含空值）都算原创。
+    normalizeCopyright: (raw) => (String(raw == null ? '' : raw).trim() === '非原创' ? '非原创' : '原创'),
     platformSync: { checking: () => false, plan: () => ({ covered: [], conflicts: [] }), assertPlan() {} },
     pickFile: () => null, pickFiles: () => [], fileInfo: () => null,
     getPlatform: () => ({ id: 'toutiao', name: '今日头条' }), accountDisplayName: () => '模拟账号',
@@ -38,13 +41,28 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/scheduler.js'), 
     requestArticleBlocks: () => null,
     // 分步断点：路由里用 publishStages.normalizeBreakAt 做白名单校验，注入真实现（纯逻辑）
     publishStages: require('../lib/publish-stages'),
+    /* 路由新增的三项目标语义依赖（executionMode / goal / 平台能力闸）。
+     * server.js 里是模块级 require，vm 只截取路由片段拿不到，必须手动注入。
+     * 注入真实现而不是桩：这里要验的正是"新参数不影响定时路由"这个行为。 */
+    jobStatus: require('../lib/job-status'),
+    jobCheckpoint: require('../lib/job-checkpoint'),
+    platformCapability: require('../lib/platform-capability'),
+    /* 文章封面闸门（工作区里已有的并行改动，依赖 mediaSpec/pickFile 一整条链）。
+     * 本用例只验定时解析与执行器路由，封面校验由 test-article-cover-flow.js 覆盖，
+     * 这里桩成"没有封面问题"，避免为了跑通一条路由把半个 server.js 都搬进沙箱。 */
+    articleCoversForRequest: () => ({}),
+    articleCoverErrors: () => [],
     store: { getAccount: () => ({ platform: 'toutiao' }), createJob: data => { const job = { ...data, id: 'fixture-' + created.length }; created.push(job); return job; } },
-    require: id => { if (id === './lib/schedule-time') return { parseScheduledAt }; return { runArticleJob() {} }; },
+    require: id => {
+      if (id === './lib/schedule-time') return { parseScheduledAt };
+      if (id === './lib/browser-display') return require('../lib/browser-display');
+      return { runArticleJob() {} };
+    },
     runJob() {}, setImmediate: fn => queued.push(fn), console };
   vm.runInNewContext(source.slice(start, end), context);
-  async function request(scheduledAt) {
+  async function request(scheduledAt, executionMode) {
     const response = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
-    await handler({ body: { accountIds: '["fixture"]', contentType: 'article', title: '测试标题', desc: '测试正文', scheduledAt } }, response);
+    await handler({ body: { accountIds: '["fixture"]', contentType: 'article', title: '测试标题', desc: '测试正文', scheduledAt, executionMode } }, response);
     return response;
   }
   assert.equal((await request('2020-01-01T09:00')).code, 400);
@@ -53,6 +71,10 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../lib/scheduler.js'), 
   const future = await request('2099-01-01T09:00');
   assert.equal(future.body.scheduledAt, '2099-01-01T01:00:00.000Z');
   assert.equal(created[0].status, 'scheduled'); assert.equal(queued.length, 0);
+  assert.equal(created[0].executionMode, 'virtual-display');
   assert.equal((await request('')).code, 200); assert.equal(queued.length, 1);
+  assert.equal((await request('2099-01-01T09:00', 'headless')).body.executionMode, 'virtual-display');
+  assert.equal((await request('2099-01-01T09:00', 'headed')).body.executionMode, 'headed');
+  assert.equal((await request('2099-01-01T09:00', 'invalid')).code, 400);
   console.log('PASS: Beijing-time parsing, invalid/past schedule rejection, correct video/image/article runner routing. No live jobs.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -7,8 +7,9 @@
  *   2. server.js       —— 建任务时把 covers 按平台解析成 item.cover
  *   3. lib/publish.js  —— 每个账号执行前再解析一次（定时任务 / 重试也走同一条规则）
  *
- * 优先级：人为指定（route）> 平台封面展示位默认方向 > 另一方向兜底。
- * 平台默认方向来自 media-spec-core 的 cover.primary，不在这里另存一份表，避免两边漂移。
+ * 优先级：人为指定（route）> 平台封面展示位方向。缺少目标图时返回缺项。
+ * 平台展示位方向来自 media-spec-core 的 cover.primary，不在这里另存一份表，避免两边漂移；
+ * 微博这类封面框跟视频画幅走的平台（cover.frameFollowsVideo），方向还要带上本次视频方向。
  */
 (function (root, factory) {
   const spec = typeof module === 'object' && module.exports ? require('./media-spec-core') : root.MediaSpec;
@@ -25,7 +26,7 @@
   };
   const SLOT_META = (spec && spec.COVER_SLOTS) || FALLBACK_META;
 
-  const other = (slot) => (slot === 'portrait' ? 'landscape' : 'portrait');
+
 
   /** 图片实际方向 → 槽位（导入一张图时按"它本来是横的还是竖的"放进对应槽） */
   function slotOfImage(width, height) {
@@ -35,15 +36,19 @@
     return w < h ? 'portrait' : 'landscape';
   }
 
-  /** 平台封面展示位的默认槽位：portrait / landscape */
-  function autoSlot(platformId) {
-    if (spec && typeof spec.coverSlotId === 'function') return spec.coverSlotId(platformId);
+  /**
+   * 平台封面展示位的槽位：portrait / landscape
+   * @param {string} platformId
+   * @param {object|string} [video] { width, height } 或 'portrait'/'landscape'；不传=按平台默认方向
+   */
+  function autoSlot(platformId, video) {
+    if (spec && typeof spec.coverSlotId === 'function') return spec.coverSlotId(platformId, video);
     return 'landscape';
   }
 
-  /** 平台封面展示位的主比例（裁剪器默认选中它） */
-  function autoRatio(platformId) {
-    if (spec && typeof spec.coverSlotRatio === 'function') return spec.coverSlotRatio(platformId);
+  /** 平台封面展示位的比例（裁剪器默认选中它）；微博竖版视频会返回 9:16 */
+  function autoRatio(platformId, video) {
+    if (spec && typeof spec.coverSlotRatio === 'function') return spec.coverSlotRatio(platformId, video);
     return SLOT_META.landscape.ratio;
   }
 
@@ -53,21 +58,23 @@
 
   /**
    * 这个平台该用哪一张封面
+   * @param {object} covers { portrait, landscape }
+   * @param {string} platformId
+   * @param {object} [route] { [platformId]: 'portrait'|'landscape' } 人为指定
+   * @param {object|string} [video] { width, height } 或 'portrait'/'landscape'；封面框随视频方向的平台要用它
    * @returns {{slot:string, wanted:string, cover:object|null, fallback:boolean, meta:object, ratio:string}}
    */
-  function resolve(covers, platformId, route) {
+  function resolve(covers, platformId, route, video) {
     const src = covers && typeof covers === 'object' ? covers : {};
     const want = route && (route[platformId] === 'portrait' || route[platformId] === 'landscape')
       ? route[platformId]
-      : autoSlot(platformId);
-    const back = other(want);
+      : autoSlot(platformId, video);
+    const ratio = autoRatio(platformId, video);
     if (has(src[want])) {
-      return { slot: want, wanted: want, cover: src[want], fallback: false, meta: SLOT_META[want], ratio: autoRatio(platformId) };
+      return { slot: want, wanted: want, cover: src[want], fallback: false, meta: SLOT_META[want], ratio };
     }
-    if (has(src[back])) {
-      return { slot: back, wanted: want, cover: src[back], fallback: true, meta: SLOT_META[back], ratio: autoRatio(platformId) };
-    }
-    return { slot: '', wanted: want, cover: null, fallback: false, meta: SLOT_META[want], ratio: autoRatio(platformId) };
+
+    return { slot: '', wanted: want, cover: null, fallback: false, meta: SLOT_META[want], ratio };
   }
 
   /**
@@ -75,12 +82,13 @@
    * @param {object} covers { portrait, landscape }
    * @param {Array}  platforms [{ id, name, count }]
    * @param {object} route { [platformId]: slot }
+   * @param {object|string} [video] 本次视频 { width, height } 或方向字符串
    */
-  function table(covers, platforms, route) {
+  function table(covers, platforms, route, video) {
     const rows = Array.isArray(platforms) ? platforms : [];
     return rows.map((row) => {
       const id = String((row && (row.id || row.platform)) || '');
-      const r = resolve(covers, id, route);
+      const r = resolve(covers, id, route, video);
       return {
         platform: id,
         name: (row && (row.name || row.platformName)) || (spec ? spec.getSpec(id).name : id),

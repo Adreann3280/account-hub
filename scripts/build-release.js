@@ -7,6 +7,22 @@ const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { ROOT, git, assertNoProtectedFiles, verifyRelease } = require('./verify-release');
 
+/**
+ * 拒绝打包"有未纳入 Git 的新文件"的工作区。
+ *
+ * 为什么必须拦：git archive 只打 HEAD 里的**已跟踪**文件，而 git diff --exit-code 也只看得见
+ * 已跟踪文件的改动。于是最坏的情况是无声的：新模块（比如 lib/xccqc-live-page.js）没 add，
+ * 依赖它的路由提交了，打出来的包里缺这个文件 —— 打包成功、校验通过、装到机器上 server.js
+ * require 时报 ENOENT 直接起不来。让打包在这里失败，比让线上启动失败便宜得多。
+ */
+function assertNoUntrackedFiles() {
+  const untracked = git(['ls-files', '--others', '--exclude-standard'])
+    .split('\n').map((line) => line.trim()).filter(Boolean);
+  if (!untracked.length) return 0;
+  throw new Error('有未纳入 Git 的文件，打出的包会缺它们（require 时 ENOENT 直接启动崩溃）。' +
+    '请先 git add 或确认不需要后清理：\n' + untracked.map((file) => '  ' + file).join('\n'));
+}
+
 function buildRelease(outputDir) {
   const { version, tag } = verifyRelease({
     tag: process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : '',
@@ -15,6 +31,8 @@ function buildRelease(outputDir) {
   });
   // git archive reads HEAD, so refuse to silently omit local tracked changes.
   git(['diff', '--exit-code', '--quiet', 'HEAD', '--']);
+  // 已跟踪文件的改动上面已经拦了；这里拦"压根没进 Git 的新文件"
+  assertNoUntrackedFiles();
   const committedPackage = JSON.parse(git(['show', 'HEAD:package.json']));
   if (committedPackage.version !== version) throw new Error('请先提交版本号变更再打包');
   assertNoProtectedFiles(git(['ls-tree', '-r', '--name-only', '-z', 'HEAD']).split('\0').filter(Boolean));
@@ -66,4 +84,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { buildRelease };
+module.exports = { buildRelease, assertNoUntrackedFiles };

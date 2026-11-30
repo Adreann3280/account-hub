@@ -14,7 +14,7 @@ const platform = { id: 'channels', homeUrl: home };
 const post = { extId: 'fixture-post', nonceId: 'fixture-nonce', title: 'Fixture video', publishedAt: new Date().toISOString() };
 
 function load(file, dependencies) {
-  const sandbox = { module: { exports: {} }, console, URL,
+  const sandbox = { module: { exports: {} }, console, URL, AbortController, setTimeout, clearTimeout,
     require(id) {
       if (!(id in dependencies)) throw Error('Unexpected dependency: ' + id);
       return dependencies[id];
@@ -53,10 +53,10 @@ function browserFixture(options = {}) {
     request: { async post(url) {
       state.posts++;
       if (options.onRequest) options.onRequest({ newPage, state });
-      if (url.endsWith('/post_list')) return { json: async () => ({ data: { list: options.missingPost ? [] : [{ objectId: post.extId, nonceId: post.nonceId }] } }) };
+      if (url.endsWith('/post_list')) return { status: () => 200, json: async () => ({ data: { list: options.missingPost ? [] : [{ objectId: post.extId, nonceId: post.nonceId }] } }) };
       if (options.requestError) throw Error('Fixture API unavailable');
       const body = options.fallback ? { errCode: 300333 } : { data: { shortUrl } };
-      return { text: async () => JSON.stringify(body) };
+      return { status: () => 200, text: async () => JSON.stringify(body) };
     } } };
   const browser = {
     async open(acc, opts) {
@@ -88,12 +88,30 @@ function fixture(options = {}) {
   const store = { DATA_DIR: 'fixture-data', getAccount: () => account, load: () => ({ jobs: [job] }),
     updateJobItem: (id, accId, patch) => Object.assign(item, patch), upsertContents() {}, addLog() {}, flush() {} };
   const platformModule = { getPlatform: () => platform };
-  const share = load('lib/share.js', { './store': store, './browser': browser.browser, './platforms': platformModule });
+  const share = load('lib/share.js', { './store': store, './browser': browser.browser, './platforms': platformModule,
+    './collect-policy': require('../lib/collect-policy'), './platform-risk': require('../lib/platform-risk'), './account-lease': require('../lib/account-lease') });
+  const reconcile = {
+    matchContent(items, state, claimed = new Set()) {
+      const matches = items.filter(item => !claimed.has(item.extId) && state.expectedTexts.includes(item.title));
+      return matches.length === 1 ? matches[0] : null;
+    },
+    stateOfItem(job, item, state) { return { ...state, queryKey: job.id, contentType: 'video' }; },
+    classifyContent() { return { platformStatus: 'submitted' }; },
+  };
+  const query = load('lib/work-query.js', {
+    './platforms': platformModule, './work-record': require('../lib/work-record'),
+    './collect-policy': require('../lib/collect-policy'), './platform-risk': require('../lib/platform-risk'),
+    './account-lease': require('../lib/account-lease'), './browser': browser.browser, './job-reconcile': reconcile,
+    './collect': { ADAPTERS: { channels: { probes: [{}] } },
+      probeAll: async () => ({ ok: true, items: options.noMatch ? [] : [{ ...post, ...(options.noNonce ? { nonceId: '' } : {}) }] }) },
+  });
+  reconcile.lookupPublished = query.lookup;
   const auto = load('lib/auto-share.js', {
     fs: { existsSync: file => files.has(file), readFileSync: file => files.get(file), mkdirSync() {},
       writeFileSync: (file, data) => files.set(file, data), renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); } },
     path, './store': store, './platforms': platformModule, './account-name': { accountDisplayName: () => 'Fixture account' },
     './platform-risk': require('../lib/platform-risk'),
+    './account-lease': require('../lib/account-lease'), './job-reconcile': reconcile,
     './browser': browser.browser, './share': share, './auto-confirm': { isBusy: () => false },
     './collect': { ADAPTERS: { channels: { probes: [{}] } },
       probe: async () => ({ ok: true, items: options.noMatch ? [] : [{ ...post, ...(options.noNonce ? { nonceId: '' } : {}) }] }) } });
@@ -147,7 +165,7 @@ function fixture(options = {}) {
     if (!state.addedPage) { state.addedPage = newPage(true); }
   } });
   await active.auto.tick();
-  assert.equal(active.state.contextCloses, 0, 'new activity in the original context prevents broad cleanup');
+  assert.equal(active.state.contextCloses, 1, 'the empty list-query context closes before short-link lookup, while new activity remains open');
   assert.equal(active.state.addedPage.closed, false);
   assert.equal(active.state.addedPage.url, editorUrl);
   active.assertPreserved();

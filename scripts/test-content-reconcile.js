@@ -33,8 +33,8 @@ function scopeTests() {
     row('other-account', { accountId: second.id }), row('other-platform', { platform: 'douyin' }),
     row('demo', { source: 'demo' }), row('article', { contentType: 'article' }),
     row('image-text', { contentType: 'imageText' }));
-  assert.equal(reconcile([observed('001', { title: '平台已修改标题' })]).removed, 1);
-  assert.deepEqual(ids(), ['article', 'demo', 'image-text', 'other-account', 'other-platform', 'present']);
+  assert.equal(reconcile([observed('001', { title: '平台已修改标题' })]).removed, 3);
+  assert.deepEqual(ids(), ['demo', 'other-account', 'other-platform', 'present']);
   assert.equal(reconcile([observed('001')]).removed, 0, 'repeating the same refresh is idempotent');
 
   const guarded = [
@@ -51,7 +51,43 @@ function scopeTests() {
   reset(row('preserved'));
   assert.equal(reconcile(null).removed, 0);
   assert.deepEqual(ids(), ['preserved']);
-  console.log('PASS scope: exact IDs, account/platform boundaries, demo/non-video protection, invalid/incomplete evidence and idempotence');
+  console.log('PASS scope: exact IDs, account/platform boundaries, all content types, demo protection, invalid/incomplete evidence and idempotence');
+}
+
+function linkAndDayTests() {
+  reset(row('work-link', { url: 'https://example.invalid/work/1' }),
+    row('share-link', { source: 'distribution', extId: '', shareUrl: 'https://example.invalid/share/1' }),
+    row('both-links', { url: 'https://example.invalid/work/2', shareUrl: 'https://example.invalid/share/2' }),
+    row('empty-link', { url: '  ', shareUrl: '' }),
+    row('invalid-link', { url: 'javascript:void(0)', shareUrl: '-' }),
+    row('linked-article', { contentType: 'article', url: 'https://example.invalid/article/1' }));
+  assert.equal(reconcile([]).removed, 2, 'only unbound records can be deleted');
+  assert.deepEqual(ids(), ['both-links', 'linked-article', 'share-link', 'work-link']);
+
+  const pending = (id, date) => row(id, { source: 'distribution', extId: '', publishedAt: null,
+    uploadedAt: date, collectedAt: null });
+  reset(pending('same-day-long-gap', '2026-11-08T00:01:00+08:00'),
+    pending('same-utc-day', '2026-11-07T16:00:00Z'),
+    pending('previous-day', '2026-11-07T23:59:59.999+08:00'),
+    pending('midnight-crossing', '2026-11-08 23:59:59'),
+    pending('local-date', '2026-11-08'),
+    pending('missing-platform-date', '2026-11-08T12:00:00+08:00'));
+  const items = [
+    observed('long-gap', { title: 'same-day-long-gap', publishedAt: '2026-11-08T23:59:59.999+08:00' }),
+    observed('utc', { title: 'same-utc-day', publishedAt: '2026-11-08T15:59:59.999Z' }),
+    observed('previous', { title: 'previous-day', publishedAt: '2026-11-08T00:00:00+08:00' }),
+    observed('midnight', { title: 'midnight-crossing', publishedAt: '2026-11-09 00:00:00' }),
+    observed('local', { title: 'local-date', publishedAt: '2026-11-08 23:59:59' }),
+    observed('undated', { title: 'missing-platform-date', publishedAt: null }),
+  ];
+  assert.equal(reconcile(items).removed, 3);
+  assert.deepEqual(ids(), ['local-date', 'same-day-long-gap', 'same-utc-day'],
+    'matching uses the entire Beijing calendar day, including legacy unzoned dates');
+  assert.equal(reconcile(items).removed, 0, 'repeated traversal is idempotent');
+  reset(row('dated-id', { extId: 'same-id', publishedAt: '2026-11-07T23:59:59+08:00' }));
+  assert.equal(reconcile([observed('same-id', { publishedAt: '2026-11-08T00:00:00+08:00' })]).removed, 1,
+    'ID matches also belong to the requested Beijing day');
+  console.log('PASS links/days: work/share links, invalid placeholders, same-day long gaps, UTC/Beijing midnight boundaries and legacy dates');
 }
 
 function windowAndConcurrencyTests() {
@@ -174,7 +210,7 @@ function durableDeletionTests() {
   console.log('PASS durability: all task links tombstoned, other account preserved, no resurrection on reads/status updates/restart, later live evidence restored');
 }
 
-try { scopeTests(); windowAndConcurrencyTests(); matchingTests(); durableDeletionTests(); }
+try { scopeTests(); linkAndDayTests(); windowAndConcurrencyTests(); matchingTests(); durableDeletionTests(); }
 finally {
   store.flush();
   const resolved = path.resolve(directory);

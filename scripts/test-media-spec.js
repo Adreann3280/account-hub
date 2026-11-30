@@ -337,8 +337,9 @@ ok('可分发平台的体积/时长/封面主比例与 publish 配置完全一�
     if (spec.video.maxMB !== p.publish.video.maxMB) diffs.push(`${p.id} maxMB ${spec.video.maxMB} ≠ ${p.publish.video.maxMB}`);
     if (spec.video.maxSec !== p.publish.video.maxSec) diffs.push(`${p.id} maxSec ${spec.video.maxSec} ≠ ${p.publish.video.maxSec}`);
     if (spec.cover.primary !== p.publish.coverRatio) diffs.push(`${p.id} coverRatio ${spec.cover.primary} ≠ ${p.publish.coverRatio}`);
-    if (!spec.video.ratios.includes(spec.cover.primary)) {
-      diffs.push(`${p.id} 封面主比例 ${spec.cover.primary} 不在视频比例白名单内`);
+    // 封面主比例可以不是视频比例（如懂车帝封面 3:4、视频 9:16/16:9），但必须在封面可选比例内。
+    if (!spec.cover.ratios.includes(spec.cover.primary)) {
+      diffs.push(`${p.id} 封面主比例 ${spec.cover.primary} 不在封面比例白名单内`);
     }
   }
   assert.deepEqual(diffs, [], diffs.join('; '));
@@ -348,6 +349,52 @@ ok('规格表不多不少：未接入分发的平台不参与校验', () => {
     Object.keys(core.SPECS).sort(),
     publishable.map((p) => p.id).sort()
   );
+});
+ok('封面槽位与实测方向一致：懂车帝只有竖版 3:4，百家号/汽车之家是 16:9 + 3:4 双槽', () => {
+  const dcd = core.SPECS.dongchedi.cover;
+  assert.equal(dcd.primary, '3:4');
+  assert.deepEqual(dcd.slots.map((s) => s.direction), ['portrait'], '懂车帝不得要求横版封面');
+  assert.equal(core.coverSlotFor('dongchedi'), 'portrait');
+  for (const id of ['baijiahao', 'autohome']) {
+    const cover = core.SPECS[id].cover;
+    assert.deepEqual(cover.slots.map((s) => `${s.direction}:${s.ratio}`), ['landscape:16:9', 'portrait:3:4'], id + ' 应为横竖双槽');
+    assert.equal(core.coverSlotFor(id), 'landscape', id + ' 主槽仍是横版');
+  }
+});
+ok('封面框随视频画幅的平台按视频方向取槽：头条/知乎/微博竖版视频用 9:16 竖封面', () => {
+  for (const id of ['toutiao', 'zhihu', 'weibo']) {
+    assert.equal(core.coverFollowsVideo(id), true, id + ' 应标记 frameFollowsVideo');
+    assert.equal(core.coverSlotFor(id, { width: 1080, height: 1920 }), 'portrait', id + ' 竖版视频用竖封面');
+    assert.equal(core.coverSlotId(id, { width: 1080, height: 1920 }), 'portrait', id + ' 竖版视频的槽位是 portrait');
+    assert.equal(core.coverSlotRatio(id, { width: 1080, height: 1920 }), '9:16', id + ' 竖版视频应取 9:16 封面');
+    assert.equal(core.coverSlotFor(id, { width: 1920, height: 1080 }), 'landscape', id + ' 横版视频仍用横封面');
+    assert.equal(core.coverSlotRatio(id, { width: 1920, height: 1080 }), '16:9', id + ' 横版视频应取 16:9 封面');
+    assert.equal(core.coverSlotId(id), 'landscape', id + ' 读不出视频方向时回落平台主比例，不猜');
+  }
+});
+ok('知乎封面框跟视频画幅走：竖版视频取 9:16 竖槽（2026-11-14 真机 job_03aa7c034eae）', () => {
+  const cover = core.SPECS.zhihu.cover;
+  assert.equal(cover.frameFollowsVideo, true, '知乎和微博同理，封面框随视频画幅');
+  assert.ok(cover.ratios.includes('9:16'), '竖版视频的封面比例必须有 9:16 可选');
+  assert.equal(core.coverSlotFor('zhihu', { width: 1080, height: 1920 }), 'portrait');
+  assert.equal(core.coverSlotRatio('zhihu', { width: 1080, height: 1920 }), '9:16');
+  assert.equal(core.coverSlotFor('zhihu', { width: 1920, height: 1080 }), 'landscape');
+  assert.equal(core.coverSlotRatio('zhihu', { width: 1920, height: 1080 }), '16:9');
+  assert.equal(core.coverSlotFor('zhihu'), 'landscape', '拿不到视频尺寸时回落平台主槽');
+  // 竖版视频 + 只有横版封面 → 校验应提示缺竖版，而不是把横图喂给知乎
+  const r = core.validateMedia({
+    video: { name: '竖版.mp4', width: 1080, height: 1920, sizeMB: 30, durationSec: 30 },
+    covers: { landscape: { width: 1920, height: 1080, sizeMB: 1 } },
+    platforms: [{ id: 'zhihu', name: '知乎' }],
+  });
+  assert.ok(r.warnings.some((w) => w.id === 'cover_slot_missing' && w.platform === 'zhihu'), '只有横版封面时应提示知乎缺竖版');
+  const ok2 = core.validateMedia({
+    video: { name: '竖版.mp4', width: 1080, height: 1920, sizeMB: 30, durationSec: 30 },
+    covers: { portrait: { width: 1080, height: 1920, sizeMB: 1 } },
+    platforms: [{ id: 'zhihu', name: '知乎' }],
+  });
+  assert.ok(!ok2.warnings.some((w) => w.id === 'cover_slot_missing'), '竖版封面就够用，不该再要横版');
+  assert.ok(!ok2.warnings.some((w) => w.id.startsWith('cover_crop_') && w.platform === 'zhihu'), '9:16 竖版封面不该报裁剪提醒');
 });
 
 console.log('\n[6] 整链路：文件 → 校验 → 内容存档');

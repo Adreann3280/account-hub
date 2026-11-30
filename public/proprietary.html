@@ -3,58 +3,16 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>专有外部链接平台 · account-hub</title>
+<title>星车场管理 · AccountHub</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
 <link rel="stylesheet" href="/styles.css" />
-<style>
-  /* styles.css 的 body 是给左侧栏 flex 布局用的，独立页要改回普通文档流 */
-  body.pp-page { display: block; overflow: auto; background: var(--bg); }
-  .pp-wrap { max-width: 1180px; margin: 0 auto; padding: 26px 24px 64px; }
-  .pp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
-  .pp-title { font-size: 20px; font-weight: 700; margin: 0 0 6px; }
-  .pp-sub { color: var(--muted); font-size: 13px; line-height: 1.7; max-width: 720px; }
-  .pp-head-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .pp-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px; margin-bottom: 16px; }
-  .pp-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
-  .pp-card-head h2 { margin: 0; font-size: 14.5px; font-weight: 640; }
-  .pp-card-head p { margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.7; }
-
-  /* 开关：原生 checkbox 藏起来，视觉用轨道 + 圆点，键盘仍然可达 */
-  .pp-switch { display: inline-flex; align-items: center; gap: 12px; cursor: pointer; user-select: none; }
-  .pp-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
-  .pp-track { width: 46px; height: 25px; border-radius: 999px; background: #d5dae4; position: relative; transition: background .18s; flex: 0 0 auto; }
-  .pp-track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 19px; height: 19px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.24); transition: transform .18s; }
-  .pp-switch input:checked + .pp-track { background: var(--brand); }
-  .pp-switch input:checked + .pp-track::after { transform: translateX(21px); }
-  .pp-switch input:focus-visible + .pp-track { box-shadow: 0 0 0 3px rgba(44,98,246,.25); }
-  .pp-switch input:disabled + .pp-track { opacity: .55; }
-  .pp-switch-label { font-size: 13.5px; font-weight: 600; }
-  .pp-switch-hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-
-  .pp-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; padding: 7px 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; transition: .15s; }
-  .pp-check:hover { border-color: var(--brand); }
-  .pp-check.on { border-color: var(--brand); background: var(--brand-soft); color: var(--brand-dark); }
-  .pp-check input { accent-color: var(--brand); }
-
-  .pp-role { margin: 0; color: var(--muted); font-size: 12.5px; }
-  .pp-meta { display: flex; flex-direction: column; gap: 5px; }
-  .pp-meta-row { display: flex; gap: 8px; font-size: 12.5px; color: var(--text-2); align-items: baseline; }
-  .pp-meta-row b { color: var(--muted); font-weight: 500; flex: 0 0 62px; }
-  .pp-links { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
-  .pp-alert { margin-top: 10px; padding: 8px 11px; border-radius: 8px; font-size: 12.5px; line-height: 1.7; background: var(--warn-soft); color: var(--warn); }
-  .pp-alert.bad { background: var(--danger-soft); color: var(--danger); }
-  .pp-alert.ok { background: var(--ok-soft); color: var(--ok); }
-  .pp-empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 28px 0; font-size: 13px; }
-  .pp-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #161b22; color: #fff; padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; z-index: 99; }
-  .pp-toast.show { opacity: 1; }
-  .pp-toast.bad { background: var(--danger); }
-</style>
+<link rel="stylesheet" href="/proprietary.css" />
 </head>
 <body class="pp-page">
 <div class="pp-wrap">
   <div class="pp-head">
     <div>
-      <h1 class="pp-title">专有外部链接平台</h1>
+      <h1 class="pp-title">星车场管理</h1>
       <p class="pp-sub">星车场这类「只有自家后台链接、走 HTTP 接口直连」的平台：不开浏览器、不读 Cookie。
         默认不参与一键分发，勾选之后即可与其他大众平台一起发布。</p>
     </div>

@@ -23,13 +23,19 @@ function engineFixture(file, hooks = {}) {
     getAttribute: n => (n === 'accept' ? 'video/*' : null),
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 200, height: 40 }),
    };
+   const bodyEl = { ...el };
    const loc = {
     first() { return this; }, nth() { return this; }, count: async () => 1, isVisible: async () => true,
     evaluate: async fn => fn(el),
-    fill: async text => { el.value = text; }, setInputFiles: async file => { if (hooks.upload) await hooks.upload(accountId, file); },
+    fill: async text => { if (hooks.fill) await hooks.fill(text); el.value = text; }, setInputFiles: async file => { if (hooks.upload) await hooks.upload(accountId, file); },
     click: async () => { if (hooks.click) return hooks.click(); throw new Error('Test must never click publish'); },
    };
-   return { locator: () => loc, url: () => 'https://fixture.invalid/editor', waitForLoadState: async () => {}, waitForTimeout: async () => {},
+   const bodyLoc = { ...loc, evaluate: async fn => fn(bodyEl), fill: async text => {
+    if (hooks.fill) await hooks.fill(text);
+    bodyEl.value = text;
+   } };
+   return { isClosed: () => hooks.isClosed ? hooks.isClosed() : false,
+    locator: selector => selector === 'body' ? bodyLoc : loc, url: () => 'https://fixture.invalid/editor', waitForLoadState: async () => {}, waitForTimeout: async () => {},
     // 上传判据会扫页面文案：给一句"上传中"，让 waitUploadStarted 立刻成立（不靠计时器）
     frames: () => [{ evaluate: async () => hooks.pageText ? hooks.pageText() : 'Fixture 上传中 0.1MB/1.0MB' }],
     context: () => ({ newCDPSession: async () => { throw new Error('fixture: no cdp'); } }),
@@ -37,10 +43,13 @@ function engineFixture(file, hooks = {}) {
   };
   const browser = {
     async open(acc, options) {
+      if (hooks.beforeOpen) await hooks.beforeOpen(acc);
       opened.push(options);
       if (gate) await gate;
-      return { reused: opened.length > 1, page: makePage(acc.id) };
+      return { reused: opened.length > 1, page: makePage(acc.id), actualMode: 'headed',
+        windowPlacement: { kind: options.background ? 'virtual' : 'primary' } };
     },
+    async openStrict(acc, options) { return this.open(acc, options); },
     checkLogin: async () => { if (fail) throw new Error('Fixture page closed'); return { state: 'logged_in' }; },
     close: async id => { closed.push(id); return true; },
   };
@@ -50,6 +59,11 @@ function engineFixture(file, hooks = {}) {
   const store = { DATA_DIR: 'fixture', getJob: id => jobs.get(id), getAccount: id => ({ id, platform: 'fixture' }), listContents: () => [],
     updateJob: (id, patch) => Object.assign(jobs.get(id), patch),
     updateJobItem(id, accountId, patch) {
+      // 与 lib/store.js 一致：已经在取消作用域里的执行，迟到的回写一律丢弃
+      // （否则取消之后引擎收尾的 failed/steps 会把用户看到的「已终止」覆盖掉）
+      if (require('../lib/task-control').cancelled()) {
+        return jobs.get(id).items.find(i => i.accountId === accountId) || null;
+      }
       const item = jobs.get(id).items.find(i => i.accountId === accountId);
       Object.assign(item, patch);
       if (hooks.updateItem) hooks.updateItem(id, accountId, patch);
@@ -58,6 +72,8 @@ function engineFixture(file, hooks = {}) {
     }, addLog() {}, flush() {} };
   const adapt = c => ({ ...c, blocked: false, warnings: [], topics: [], charCount: { title: c.title.length, desc: c.desc.length }, images: { count: 1 } });
   const engine = load(file, { fs: { existsSync: () => true, mkdirSync() {} }, path, './store': store, './browser': browser,
+    './browser-display': require('../lib/browser-display'),
+    './media-spec': { validateContent: () => ({ errors: [], warnings: [] }), describeFile: () => null },
     './cover-upload': { markVideoInput: async () => {}, ...hooks.coverUpload },
     './cover-derive': { deriveCover: async source => ({ path: source, derived: false, reason: 'fixture cover' }) },
     './publish-entry': { enterPublishPage: async () => ({ ok: true, via: 'fixture' }), routeMatches: () => true },
@@ -65,9 +81,11 @@ function engineFixture(file, hooks = {}) {
     './article-images': { findArticleBody: async page => page.locator('body'),
       insertArticleImages: async (page, body, images) => ({ ok: true, inserted: images.length, detail: 'fixture body images inserted' }),
       verifyArticleImages: async () => ({ ok: true, detail: 'fixture body images verified' }) },
+    './article-word-upload': { usesWordImport: () => false },
     // 平台必选项钩子（微博类型/内容声明）；本用例的平台不是微博，钩子不会命中
     './weibo-form': { fillRequired: async () => ({ ok: true, detail: 'fixture' }) },
-    './yiche-form': { fillRequired: async () => ({ ok: true, detail: 'fixture' }) },
+    './yiche-form': { fillRequired: async () => ({ ok: true, detail: 'fixture' }), ...hooks.yicheForm },
+    './sohu': { fillRequired: async () => ({ ok: true, detail: 'fixture' }) },
     './autohome-video': hooks.autohomeVideo || {},
     './video-upload': { waitForUploadComplete: hooks.waitForUploadComplete || (async () => ({ state: 'ready', detail: '上传完成' })) },
     './video-upload-queue': { concurrency: 3, enqueue: require('../lib/video-upload-queue').createUploadQueue(3) },
@@ -78,15 +96,28 @@ function engineFixture(file, hooks = {}) {
     // 页面风控词表：用真实现，保证三条发布链用的是同一套判定
     './page-risk': require('../lib/page-risk'),
     // 三引擎共用的叶子函数（shortText / pickSelector / shotPath 等），用真实现
-    './publish-common': require('../lib/publish-common'),
+    './publish-common': { ...require('../lib/publish-common'),
+      clickElement: async (page, locator, options) => locator.click(options),
+      setFilesFromDataTransfer: hooks.uploadFiles || (async (locator, files, options) => locator.setInputFiles(files, options)) },
     // 分步断点：引擎里是延迟 require 的，这里必须给出真实现（纯逻辑，无外部依赖）。
     // 不传 breakAt 时它只往 stageTrace 记一行，本用例的断言（fill/preview/失败恢复）与它无关。
     './publish-stages': require('../lib/publish-stages'),
+    // 任务作用域：引擎用 control.run 包住每条执行，store 也靠这个作用域丢弃迟到的回写。
+    // 不给真实现的话引擎会退化成「没有作用域」，取消后的迟到回写就测不出来。
+    './task-control': require('../lib/task-control'),
+    // 任务终止（刷新）：引擎里是延迟 require + try/catch 的，这里给真实现 ——
+    // 不给的话引擎会把它当成"没人要求终止"，用例就测不到"取消后不许再写终态"这条
+    './job-cancel': require('../lib/job-cancel'),
+    ...(hooks.validation ? {
+      './job-validation': require('../lib/job-validation'),
+      './job-status': require('../lib/job-status'),
+    } : {}),
     // 封面分槽规则：引擎按平台方向解析 covers，和前端/服务端共用同一份纯函数
     '../public/cover-resolve': require('../public/cover-resolve'),
     // 封面本地预裁（按平台展示位比例）：夹具不做文件 IO，一律当"裁不出来"，引擎会走原图软失败分支
     './platforms': { getPlatform: () => platform }, './adapt': { adapt, adaptImageText: adapt, adaptArticle: adapt },
     './auto-share': { kick() {}, enqueue() {} },
+    './publish-receipt': { start() { return { async stop() {} }; }, track() {} },
     './platform-sync': hooks.platformSync,
     // 发布后自动核验：这个用例只跑 fill/preview，不该触发登记
     './auto-confirm': { register() { return false; }, canVerify() { return false; }, kick() {} } });
@@ -94,7 +125,7 @@ function engineFixture(file, hooks = {}) {
   const create = (id, mode) => {
     // nativeSyncEnabled 显式 false：这些用例验证的是并发路径（Promise.allSettled + 槽位）。
     // 生产默认已改为 true（串行），要测并发必须显式关掉。
-    const job = { id, mode, status: 'pending', nativeSyncEnabled: false, items: [{ accountId: 'fixture-account', status: 'pending' }],
+    const job = { id, mode, executionMode: mode === 'preview' ? 'virtual-display' : 'headed', status: 'pending', nativeSyncEnabled: false, items: [{ accountId: 'fixture-account', status: 'pending' }],
       content: { title: 'Fixture title', desc: 'Fixture body', video: { path: 'fixture.mp4' }, images: [{ path: 'fixture.png' }] } };
     jobs.set(id, job); return job;
   };
@@ -105,9 +136,9 @@ async function engineTests() {
     const f = engineFixture(file);
     const first = f.create('first', 'fill');
     await f.run(first.id);
-    assert.equal(first.status, 'finished', file);
+    assert.equal(first.status, 'finished', file + ': ' + JSON.stringify(first));
     assert.equal(first.items[0].status, 'need_confirm', JSON.stringify(first.items[0]));
-    assert.equal(f.opened[0].headless, false, 'fill must be visible');
+    assert.equal(f.opened[0].background, false, 'explicit main-display fill stays visible');
     assert.equal(f.opened[0].newPage, true);
     assert.equal(f.closed.length, 0, 'fill editor must stay open');
     assert.ok(first.items[0].steps.some(s => s.name === '保留窗口'));
@@ -124,8 +155,16 @@ async function engineTests() {
 
     const p = engineFixture(file), preview = p.create('preview', 'preview');
     await p.run(preview.id);
-    assert.equal(p.opened[0].headless, true);
+    assert.equal(p.opened[0].background, true);
     assert.equal(p.closed.length, 1, 'own preview browser can close');
+
+    const v = engineFixture(file), virtualJob = v.create('virtual', 'fill');
+    virtualJob.executionMode = 'virtual-display';
+    await v.run(virtualJob.id);
+    assert.equal(v.opened[0].background, true, file + ' uses the virtual display');
+    assert.equal(virtualJob.items[0].status, 'need_confirm');
+    assert.equal(virtualJob.items[0].actualMode, 'headed');
+    assert.equal(virtualJob.items[0].windowPlacement.kind, 'virtual');
 
     const d = engineFixture(file), duplicate = d.create('duplicate', 'fill');
     let release;
@@ -140,6 +179,7 @@ async function engineTests() {
 }
 async function browserTests() {
   const b = load('lib/browser.js', { fs: { existsSync: () => false }, path, os: require('node:os'),
+    './task-control': require('../lib/task-control'),
     'playwright-core': { chromium: {} }, './inject': {}, './fingerprint': {}, './platforms': {}, './authlike': {}, './store': {},
     './human-pacing': require('../lib/human-pacing'), './page-risk': require('../lib/page-risk'), './platform-risk': require('../lib/platform-risk') }, { process: { env: {} } });
   let originalNavigations = 0, newNavigations = 0, newPages = 0;
@@ -154,7 +194,7 @@ async function browserTests() {
 }
 function frontendFixture() {
   const raw = fs.readFileSync(path.join(root, 'public/app.js'), 'utf8').replace(/\r\n/g, '\n');
-  const names = ['autoPendingItems', 'isJobDone', 'isDistJobRunning', 'startDistPoll', 'stopDistPoll'];
+  const names = ['autoPendingItems', 'isJobDone', 'isDistJobRunning', 'distPollInterval', 'startDistPoll', 'stopDistPoll'];
   const source = names.map(name => {
     const start = raw.indexOf('function ' + name + '(');
     const end = raw.indexOf('\n}\n', start) + 2;
@@ -206,25 +246,88 @@ async function retryTests() {
   const raw = fs.readFileSync(path.join(root, 'server.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = raw.indexOf("app.post('/api/jobs/:id/retry'");
   const source = raw.slice(start, raw.indexOf('\n}));', start) + 6);
+  const normalizationSource = ['normalizeDeclaration', 'normalizeCopyright'].map(name => {
+    const from = raw.indexOf('function ' + name + '(');
+    return raw.slice(from, raw.indexOf('\n}', from) + 2);
+  }).join('\n');
   let handler, job, ran = 0;
-  vm.runInNewContext(source, { app: { post: (_, fn) => { handler = fn; } }, wrap: fn => fn,
+  vm.runInNewContext(normalizationSource + '\n' + source, { app: { post: (_, fn) => { handler = fn; } }, wrap: fn => fn,
+    require: id => { assert.ok(['./lib/task-control', './lib/declaration'].includes(id)); return require('../' + id); },
+    // 重试要清掉「已终止」标志（刷新终止过的任务仍可重跑），这里用真实现
+    jobCancel: require('../lib/job-cancel'),
+    jobCheckpoint: require('../lib/job-checkpoint'),
+    jobStatus: require('../lib/job-status'),
     getPlatform: () => null,
     store: { getAccount: () => ({ platform: 'fixture' }), getJob: () => job, updateJob: (_, patch) => Object.assign(job, patch),
       updateJobItem: (_, id, patch) => Object.assign(job.items.find(i => i.accountId === id), patch) },
     runJob: async () => { ran++; }, setImmediate: fn => fn(), console });
-  async function request(accountId) {
+  async function request(accountId, patch = {}) {
     const response = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
-    await handler({ params: { id: 'j' }, body: accountId ? { accountId } : {} }, response); return response;
+    await handler({ params: { id: 'j' }, body: { ...patch, ...(accountId ? { accountId } : {}) } }, response); return response;
   }
   job = { id: 'j', status: 'running', items: [{ accountId: 'a', status: 'failed' }] };
   assert.equal((await request()).code, 409); assert.equal(job.items[0].status, 'failed');
   job = { id: 'j', status: 'finished', items: ['success', 'need_confirm', 'failed', 'skipped'].map(status => ({ accountId: status, status })) };
   assert.equal((await request('success')).code, 400);
-  assert.equal((await request('need_confirm')).code, 400);
-  const result = await request(); assert.equal(result.body.count, 2); assert.equal(ran, 1);
-  assert.equal(job.items[0].status, 'success'); assert.equal(job.items[1].status, 'need_confirm');
+  job.mode = 'submit';
+  assert.equal((await request('need_confirm')).code, 409);
+  job.mode = 'fill';
+  const result = await request(); assert.equal(result.body.count, 3); assert.equal(ran, 1);
+  assert.equal(job.items[0].status, 'success'); assert.equal(job.items[1].status, 'pending');
   assert.equal((await request()).code, 409, 'double retry must not reset executing queue');
+  job = { id: 'j', schemaVersion: 2, goal: 'submit', mode: 'submit', status: 'finished', content: { title: 'Existing content' },
+    items: [{ accountId: 'blocked', status: 'need_confirm', platformStatus: 'none', stage: 'describe' }] };
+  assert.equal((await request('blocked', { declaration: '无需声明', copyright: '原创' })).code, 200);
+  assert.equal(job.items[0].status, 'pending', 'pre-submit copy failure can be retried');
+  assert.equal(job.content.declaration, '无需声明');
+  assert.equal(job.content.copyright, '原创');
+  assert.equal(job.content.title, 'Existing content');
+  job.status = 'finished';
+  job.items[0] = { accountId: 'blocked', status: 'need_confirm', platformStatus: 'submitted' };
+  const settled = await request('blocked');
+  assert.equal(settled.body.count, 0, 'settled platform content must never be reset for a second upload');
+  assert.equal(job.items[0].platformStatus, 'submitted');
+  /* 刷新终止过的任务必须还能重跑：重试前的 clear 要把进程内的「已终止」标志摘掉，
+   * 否则重跑会在第一条就被自己的取消检查丢掉。 */
+  const cancelLib = require('../lib/job-cancel');
+  const storeStub = { getJob: () => job, updateJob: (_, patch) => Object.assign(job, patch),
+    updateJobItem: (_, id, patch) => Object.assign(job.items.find(i => i.accountId === id), patch) };
+  job = { id: 'j', mode: 'fill', status: 'cancelled', items: [{ accountId: 'cancelled-acc', status: 'cancelled', platformStatus: 'none' }] };
+  cancelLib.cancelJob(storeStub, job, { force: true });
+  assert.equal(cancelLib.isCancelled('j', storeStub), true, 'before retry the job is known as stopped');
+  assert.equal((await request('cancelled-acc')).body.count, 1, 'a cancelled account can be dispatched again');
+  assert.equal(job.status, 'pending');
+  assert.equal(job.cancelledAt, null);
+  assert.equal(cancelLib.isCancelled('j', storeStub), false, 'retry clears the stop flag so the runner may start');
   console.log('PASS retry API: active task refusal and confirmed/pending-confirmation preservation');
+}
+async function recheckTests() {
+  const raw = fs.readFileSync(path.join(root, 'server.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = raw.indexOf("app.post('/api/jobs/:id/items/:accountId/recheck'");
+  const source = raw.slice(start, raw.indexOf('\n}));', start) + 6);
+  let handler, item;
+  const job = { id: 'j', items: [] };
+  vm.runInNewContext(source, {
+    app: { post: (_, fn) => { handler = fn; } }, wrap: fn => fn,
+    store: { getJob: () => job, addLog() {} },
+    jobCheckpoint: require('../lib/job-checkpoint'), jobStatus: require('../lib/job-status'),
+    accountLease: { acquire: async () => ({}), release() {} }, recheckInflight: new Set(),
+    jobValidation: { redact: value => value },
+    jobReconcile: { reconcile: async () => ({ ok: true, action: 'confirmed', platformStatus: item.platformStatus }) },
+  });
+  for (const platformStatus of ['submitted', 'reviewing', 'scheduled', 'published']) {
+    item = { accountId: 'a', status: 'success', platformStatus };
+    job.items = [item];
+    const res = { status() { return this; }, json(body) { this.body = body; } };
+    await handler({ params: { id: 'j', accountId: 'a' } }, res);
+    assert.equal(res.body.rechecked, platformStatus !== 'published', platformStatus);
+    if (platformStatus === 'published') {
+      item.validationReport = { requiredMissing: [{ key: 'submit', status: 'pending' }] };
+      await handler({ params: { id: 'j', accountId: 'a' } }, res);
+      assert.equal(res.body.rechecked, true, 'published works can settle an old pending submission check');
+    }
+  }
+  console.log('PASS recheck API: accepted works remain queryable and stale result checks can be settled');
 }
 async function previewTests() {
   const child = { closed: false, location: { origin: 'http://fixture.invalid' }, focus() {} };
@@ -241,6 +344,14 @@ async function previewTests() {
       if (url.endsWith('/preview')) return { items: [{ accountId: 'a', platform: 'fixture', title: form.get('title') }] };
       submissions.push(form.get('title')); return { jobId: 'job-' + submissions.length };
     } });
+  const appSource = fs.readFileSync(path.join(root, 'public/app.js'), 'utf8').replace(/\r\n/g, '\n');
+  const helpers = ['distExecutionMode', 'goalToMode'].map(name => {
+    const start = appSource.indexOf('function ' + name + '(');
+    const end = appSource.indexOf('\n}\n', start) + 2;
+    assert.ok(start >= 0 && end > start);
+    return appSource.slice(start, end);
+  });
+  vm.runInContext(helpers.join('\n'), c);
   vm.runInContext(fs.readFileSync(path.join(root, 'public/platform-window.js'), 'utf8'), c);
   c.openPlatformWindow('fixture'); await c.reloadDistributionPreview(child);
   await c.sendDistributionPreview(child);
@@ -258,5 +369,5 @@ async function previewTests() {
   console.log('PASS platform preview: completed task can prepare and send next content');
 }
 module.exports = { engineFixture };
-if (require.main === module) (async () => { await engineTests(); await browserTests(); await frontendTests(); await retryTests(); await previewTests(); })()
+if (require.main === module) (async () => { await engineTests(); await browserTests(); await frontendTests(); await retryTests(); await recheckTests(); await previewTests(); })()
   .catch(e => { console.error(e); process.exitCode = 1; });

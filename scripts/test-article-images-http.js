@@ -7,8 +7,12 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const zlib = require('node:zlib');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
+const ffmpeg = require('ffmpeg-static');
+const pixelRGB = file => [...execFileSync(ffmpeg, ['-nostdin', '-hide_banner', '-loglevel', 'error',
+  '-i', file, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+{ maxBuffer: 1024 * 1024, windowsHide: true })];
 
 function png(r, g, b) {
   const crc32 = buffer => {
@@ -123,9 +127,11 @@ function png(r, g, b) {
     assert.deepEqual(job.content.images.map(file => file.name), names);
     assert.equal(job.items[0].status, 'pending');
     assert.deepEqual(job.items[0].steps, [], 'no account browser or publishing steps were executed');
+    const expectedColors = [[255, 0, 0], [0, 0, 255]];
     job.content.images.forEach((image, index) => {
       assert.equal(path.dirname(image.path).toLowerCase(), uploads.toLowerCase());
-      assert.deepEqual(fs.readFileSync(image.path), files[index].data, 'persisted image bytes match their original order');
+      assert.ok(image.imageNormalize, '正文图入库前应记录统一化信息');
+      assert.deepEqual(pixelRGB(image.path), expectedColors[index], '统一化后像素与顺序都与原文一致');
     });
     await settle(() => JSON.parse(fs.readFileSync(dbFile, 'utf8')).jobs.some(row => row.id === run.body.jobId));
     const saved = JSON.parse(fs.readFileSync(dbFile, 'utf8')).jobs.find(row => row.id === run.body.jobId);

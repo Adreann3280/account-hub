@@ -91,29 +91,33 @@ const kuaishou = getPlatform('kuaishou');
   probe.stop();
   ok(!handlers.request, 'stop() 会摘掉监听');
 
-  console.log('\n[7] dropFileOnPage：CDP 不可用时如实失败，不抛异常');
+  console.log('\n[7] dropFileOnPage：精准定位并派发 File/DataTransfer 拖拽');
   const badPage = {
-    locator: () => ({ first: () => ({ count: async () => 0 }) }),
-    viewportSize: () => ({ width: 1280, height: 800 }),
-    waitForTimeout: async () => {},
-    context: () => ({ newCDPSession: async () => { throw new Error('no cdp'); } }),
+    locator: () => ({ count: async () => 0 }),
   };
   const bad = await publish.dropFileOnPage(badPage, ['#nope'], 'a.mp4');
-  ok(bad.ok === false && /拖拽派发失败/.test(bad.detail), '无 CDP 时返回 ok:false：' + bad.detail);
+  ok(bad.ok === false && /未定位/.test(bad.detail), '未命中上传区时停止派发：' + bad.detail);
 
-  const sent = [];
-  const goodPage = {
-    locator: () => ({ first: () => ({ count: async () => 1, boundingBox: async () => ({ x: 100, y: 50, width: 200, height: 100 }) }) }),
-    viewportSize: () => ({ width: 1280, height: 800 }),
-    waitForTimeout: async () => {},
-    context: () => ({ newCDPSession: async () => ({ send: async (type, args) => { sent.push({ type, args }); } }) }),
-  };
-  const good = await publish.dropFileOnPage(goodPage, ['#area_video_button_upload'], 'C:/tmp/a.mp4');
-  ok(good.ok === true, '命中拖拽区时成功：' + good.detail);
-  ok(sent.every((s) => s.type === 'Input.dispatchDragEvent'), '走 CDP Input.dispatchDragEvent');
-  ok(sent.map((s) => s.args.type).join(',') === 'dragEnter,dragOver,drop', '派发 dragEnter→dragOver→drop');
-  ok(sent[2].args.data.files[0] === 'C:/tmp/a.mp4', 'drop 携带真实文件路径');
-  ok(sent[0].args.x === 200 && sent[0].args.y === 100, '落点取元素中心');
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-dom-drop-'));
+  const file = path.join(directory, 'a.mp4'); fs.writeFileSync(file, 'fixture');
+  const browser = await require('playwright-core').chromium.launch({ executablePath: require('../lib/browser').EXEC.path, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<div id="area_video_button_upload" style="position:absolute;left:100px;top:50px;width:200px;height:100px"></div>');
+    await page.evaluate(() => {
+      window.sent = [];
+      for (const type of ['dragenter', 'dragover', 'drop']) document.addEventListener(type, event => {
+        window.sent.push({ type, names: [...event.dataTransfer.files].map(file => file.name) });
+      });
+    });
+    const good = await publish.dropFileOnPage(page, ['#area_video_button_upload'], file);
+    const sent = await page.evaluate(() => window.sent);
+    ok(good.ok === true, '命中拖拽区时成功：' + good.detail);
+    ok(sent.map(event => event.type).join(',') === 'dragenter,dragover,drop', '派发 DOM dragenter→dragover→drop');
+    ok(sent.at(-1).names[0] === 'a.mp4', 'drop 携带 File 对象');
+    ok(good.at.x === 200 && good.at.y === 100, '落点取元素中心');
+  } finally { await browser.close(); }
 
   console.log(`\n共 ${pass} 项：全部通过 ✓`);
 })().catch((e) => {

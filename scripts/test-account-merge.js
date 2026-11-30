@@ -27,7 +27,6 @@ store.createJob({ title: '合并任务', status: 'finished', items: [
   { accountId: original.id, status: 'success', message: '已发布', steps: [{ name: '原账号', ok: true }] },
   { accountId: duplicate.id, status: 'pending', message: '待执行', steps: [{ name: '重复账号', ok: true }] },
 ] });
-store.createInboxItem({ sourceMsgId: 'merge-message', accountIds: [original.id, duplicate.id] });
 fs.writeFileSync(path.join(process.env.AH_DATA_DIR, 'share-links.json'), JSON.stringify([
   { jobId: 'job-a', accountId: original.id, extId: 'same-post', savedAt: '2026-01-02T00:00:00.000Z' },
   { jobId: 'job-a', accountId: duplicate.id, extId: 'same-post', savedAt: '2026-01-03T00:00:00.000Z' },
@@ -62,7 +61,6 @@ assert.equal(job.items.length, 1, '同一任务不会保留两个相同账号目
 assert.equal(job.items[0].accountId, original.id);
 assert.equal(job.items[0].status, 'success', '合并不让已成功任务回退');
 assert.equal(job.items[0].steps.length, 2, '保留双方执行步骤');
-assert.deepEqual(store.load().inbox[0].accountIds, [original.id], '收件箱目标重映射并去重');
 const archive = JSON.parse(fs.readFileSync(path.join(process.env.AH_DATA_DIR, 'share-links.json'), 'utf8'));
 assert.equal(archive.length, 1);
 assert.equal(archive[0].accountId, original.id);
@@ -72,4 +70,4 @@ assert.equal(store.mergeDuplicateAccounts(blankId.id).merged, false, '空平台 
 assert.equal(store.mergeDuplicateAccounts(otherPlatform.id).merged, false, '不同平台不会误并');
 assert.equal(store.mergeDuplicateAccounts(otherId.id).merged, false, '不同平台账号 ID 不会误并');
 store.flush();
-console.log('PASS: same platform + same external ID merges into earliest account; contents, metrics, jobs, inbox, logs/share archive and merge notice retained; cross-platform/different/blank IDs untouched.');
+console.log('PASS: same platform + same external ID merges into earliest account; contents, metrics, jobs, logs/share archive and merge notice retained; cross-platform/different/blank IDs untouched.');

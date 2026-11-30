@@ -88,8 +88,15 @@ function stateOf(item) {
   assert.equal(job.items[0].confirmSource, 'auto');
   assert.equal(job.items[0].publishedExtId, 'new-post');
   assert.equal(job.items[0].shareUrl, 'https://v.douyin.com/test');
-  assert.equal(job.items[0].autoConfirm.status, 'saved');
-  assert.match(job.items[0].message, /自动核验通过/);
+  assert.equal(job.items[0].autoConfirm.status, 'pending', '状态未明示公开时继续后台跟踪');
+  /* 作品列表里出现这条记录、但平台没给状态字段 —— 只能证明"平台收下了"，
+   * 证明不了"公开可见"。所以结论是 submitted + 一句如实的话，不是"已发布"。
+   * 这条断言是被改的语义本身：旧实现在这里硬写 platformStatus:'success'，
+   * 前端会把它显示成「已发布」，而实际可能还在审核。 */
+  assert.equal(job.items[0].platformStatus, 'submitted');
+  assert.equal(job.items[0].executionStatus, 'completed');
+  assert.match(job.items[0].message, /已提交，作品状态未明示公开/);
+  assert.equal(job.items[0].message.includes('已发布'), false, '没有公开可见证据时不许出现「已发布」');
   assert.equal(store.getJob(job.id).status, 'finished');
   ok('作品列表命中即自动确认为成功，链接回填，任务状态收敛为已结束');
 

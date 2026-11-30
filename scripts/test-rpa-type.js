@@ -19,7 +19,7 @@
  *   7) 鼠标点击 5 次，至少 4 次落点偏离元素几何中心 ±10% 区域（打印 5 组相对偏移）
  *   8) rpa.enabled 为假时 fillEditorField 仍返回 'fill'（vm + 桩 locator，纯逻辑，不开浏览器）
  *   9) 图文链 fillField：未启用时 contenteditable 仍走 click + insertText（原逻辑一字未动）
- *  10) 平台开关：只有 xiaohongshu 带 rpa 且 enabled 为真
+ *  10) 平台开关：小红书与百家号的现有拟人输入配置
  *
  * 跑法：node scripts/test-rpa-type.js   （失败退出码 1）
  */
@@ -365,12 +365,12 @@ function loadImageEngine(rpaStub) {
     ok((await imageEngine.fillField(onDiv.loc, '正文', { rpa: { enabled: true } })) === 'human:keydown',
       "启用 + contenteditable → 'human:keydown'");
 
-    section('[10] 平台开关：rpa 只在 xiaohongshu 上开');
+    section('[10] 平台拟人输入配置');
     const xhs = platforms.getPlatform('xiaohongshu');
     ok(!!(xhs && xhs.rpa && xhs.rpa.enabled === true), 'xiaohongshu.rpa.enabled === true');
     const withRpa = platforms.PLATFORMS.filter((p) => p && p.rpa).map((p) => p.id);
-    ok(withRpa.length === 1 && withRpa[0] === 'xiaohongshu',
-      '全部 ' + platforms.PLATFORMS.length + ' 个平台里只有 xiaohongshu 带 rpa（实际 [' + withRpa.join(', ') + ']）');
+    ok(withRpa.length === 2 && withRpa.includes('xiaohongshu') && withRpa.includes('baijiahao'),
+      '现有拟人输入平台为 xiaohongshu 与 baijiahao（实际 [' + withRpa.join(', ') + ']）');
 
     console.log('\n通过 ' + pass + ' 项');
     console.log('PASS: human typing keeps keydown traces, human rhythm and off-center clicks on real Edge (' +

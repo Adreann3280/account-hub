@@ -25,8 +25,7 @@ function updateDistributionSync(state) {
 function distributionSendReasons(state) {
   const reasons = [...(state.reasons || [])];
   if (state.loading) reasons.push('正在生成预览');
-  if (state.syncState?.loading) reasons.push('正在核对本窗口的同步计划');
-  if (state.syncState?.plan?.conflicts?.length) reasons.push('请先在平台调整冲突的同步路径');
+  if (state.syncState?.loading) reasons.push('正在计算同步计划');
   if (state.scheduledAt && (!Number.isFinite(Date.parse(state.scheduledAt)) || Date.parse(state.scheduledAt) <= Date.now() + 5000)) reasons.push('定时时间已过或太近，请在主窗口调整后刷新预览');
   if (!state.selectedIds.length) reasons.push('请勾选接收账号');
   for (const id of state.selectedIds) {
@@ -48,7 +47,8 @@ function getDistributionPreview(source) {
     // 分步断点：阶段定义来自服务端（预览接口回传），痕迹在 item.stageTrace / job.items[].stageTrace 上
     stages: state.stages || [],
     syncSummary: window.PlatformSync ? PlatformSync.describe(state.syncState, ensureDistSyncManager()?.getAccounts() || activeAccounts()) : [],
-    media: state.media || [], articleBlocks: state.articleBlocks || null, contentType: state.contentType, loading: state.loading, sending: state.sending,
+    media: state.media || [], articleBlocks: state.articleBlocks || null, contentType: state.contentType,
+    goal: state.goal, executionMode: state.executionMode, loading: state.loading, sending: state.sending,
     sent: state.sent, uncertain: state.uncertain, message: state.message || '', error: state.error || '',
     canPrepareNext: !!(state.sent && !state.sending && (state.scheduledAt || (state.job && isJobDone(state.job)))),
     scheduledAt: state.scheduledAt || '', reasons: distributionSendReasons(state),
@@ -98,6 +98,8 @@ async function reloadDistributionPreview(source) {
   state.accounts = activeAccounts().filter(a => a.platform === state.platform);
   state.selectedIds = state.selectedIds.filter(id => state.accounts.some(a => a.id === id));
   state.contentType = S.distType;
+  state.goal = S.distGoal === 'submit' ? 'submit' : 'upload';
+  state.executionMode = distExecutionMode(state.goal);
   try { state.form = buildDistForm(false, state.accounts.map(a => a.id)); }
   catch (error) { state.loading = false; state.error = error.message; state.reasons = ['请先修正正文中的图片标记']; state.version++; return; }
   state.articleBlocks = state.contentType === 'article' ? JSON.parse(state.form.get('articleBlocks') || 'null') : null;
@@ -114,7 +116,7 @@ async function reloadDistributionPreview(source) {
       if (file && file.size) covers[slot] = { file };
     }
     const route = JSON.parse(state.form.get('coverRoute') || '{}');
-    const picked = window.CoverResolve && CoverResolve.resolve(covers, state.platform, route);
+    const picked = window.CoverResolve && CoverResolve.resolve(covers, state.platform, route, S.videoMeta);
     addMedia(picked && picked.cover ? picked.cover.file : state.form.get('cover'), 'cover');
   }
   if (state.contentType === 'imageText' || state.contentType === 'article') state.form.getAll('images').forEach(file => addMedia(file, 'image'));
@@ -151,13 +153,17 @@ async function sendDistributionPreview(source) {
   S.distBusy = true; syncDistGuard();
   const form = cloneDistributionForm(state.form);
   form.set('accountIds', JSON.stringify(state.selectedIds));
-  form.set('mode', 'submit');
+  form.set('mode', goalToMode(state.goal));
+  form.set('goal', state.goal);
+  form.set('executionMode', state.executionMode);
   try {
     const result = await apiForm('/api/distribute/run', form);
     if (result.syncPlan) state.syncController?.accept(result.syncPlan, state.selectedIds, state.contentType);
     if (!result.jobId) throw new Error('服务未返回任务编号');
     state.jobId = result.jobId; state.sent = true;
-    state.message = result.scheduledAt ? '已加入定时发送队列：' + SchedulePicker.format(result.scheduledAt) : state.contentType === 'video' ? '发送任务已提交，不同平台并行处理，同平台排队' : '发送任务已提交，不同平台并行发布，同平台依次执行';
+    state.message = result.scheduledAt ? '已加入定时发送队列：' + SchedulePicker.format(result.scheduledAt)
+      : state.goal === 'submit' ? '后台全自动任务已提交，可从任务中接管到前台'
+      : '前台上传任务已提交，上传和校验完成后由你确认发布';
     S.distJobId = result.jobId;
     if (result.scheduledAt) { S.distJob = null; loadSchedulerBadge(); loadDistHistory(); }
     else {

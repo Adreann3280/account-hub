@@ -1,6 +1,6 @@
 'use strict';
 /**
- * account-hub MCP 工具注册表（13 个工具）
+ * account-hub MCP 工具注册表（18 个工具 = 12 个账号/分发/星车场 + 6 个 Photoshop 图层）
  *
  * 设计取舍：
  *   - 所有列表类工具只回精简字段 + 受控条数，文本用紧凑 JSON（不美化），
@@ -8,6 +8,7 @@
  *     所以成功返回在任何情况下都是合法 JSON（错误回执由入口层给中文说明，不走这里）——
  *     别把 500 条作品塞进上下文，也别把 JSON 切成残片。
  *   - 只读工具永远不碰 cookie/token/fingerprint/session 等敏感字段（白名单式取值）。
+ *     Photoshop 的 imageUrl 同理：那是给编辑器 <img> 用的，MCP 里一律裁掉。
  *   - 写操作的安全规则在**这一层**实现，不能只靠提示词：confirm / 账号存在性校验
  *     全部在发请求之前完成，不满足就一个字节都不发给服务端。
  */
@@ -433,7 +434,7 @@ async function toolAccountDetail(args) {
   const contents = Array.isArray(data.contents) ? data.contents : [];
   const metrics = Array.isArray(data.metrics) ? data.metrics.slice(0, limit).map(slimMetricRow) : [];
   const shown = contents.slice(0, limit).map((c) => slimContent(c));
-  // total = **服务端返回条数**（上限 200），不是账号真实作品数：实测 acc_ca4de067b33f 的 works=2000，
+  // total = **服务端返回条数**（上限 200），不是账号真实作品数：实测 acc_example 的 works=2000，
   // 而 /api/accounts/:id 只回 200 条。所以 truncNote 里"共 N 条"要带服务端上限口径，别说成"全部作品"。
   const contentsHolder = {
     total: contents.length,
@@ -471,32 +472,6 @@ async function toolListContents(args) {
   return packList({ ok: true, serverLimit: 500 }, items, total);
 }
 
-async function toolListInbox(args) {
-  const limit = intArg(args.limit, 30, 1, 200);
-  const status = str(args.status);
-  // 服务端 limit 会连带砍掉 total，这里先按上限取全，再自己 slice，保证 total 是真的
-  const data = await get('/api/inbox' + query({ status, limit: 500 }));
-  const rows = Array.isArray(data.items) ? data.items : [];
-  const items = rows.slice(0, limit).map((item) => {
-    const row = {
-      id: item.id,
-      title: clip(item.title, 120),
-      contentType: item.contentType,
-      status: item.status,
-      accountIds: Array.isArray(item.accountIds) ? item.accountIds : [],
-      receivedAt: item.receivedAt,
-      hasVideo: !!item.video,
-      hasCover: !!item.cover,
-      imageCount: Array.isArray(item.images) ? item.images.length : 0,
-    };
-    if (item.source) row.source = item.source;
-    if (item.jobId) row.jobId = item.jobId;
-    return row;
-  });
-  const total = Number.isFinite(data.total) ? data.total : rows.length;
-  const pending = Number.isFinite(data.pending) ? data.pending : rows.filter((x) => x.status === 'pending').length;
-  return packList({ ok: true, pending }, items, total);
-}
 
 async function toolListJobs() {
   const data = await get('/api/jobs');
@@ -627,7 +602,7 @@ async function toolRiskStatus() {
   });
 }
 
-/** 同步计划精简：同步冲突是"多发一条"的根源，必须单独拎出来 */
+/** 同步计划精简：手工关联覆盖了哪些账号、哪些关联配置要提醒，必须单独拎出来 */
 function slimSyncPlan(plan) {
   const p = plan || {};
   return {
@@ -699,7 +674,7 @@ async function toolDistributePreview(args) {
   const blockedCount = items.filter((r) => r.blocked).length;
   const headlines = [];
   if (mediaErrors.total) headlines.push('素材有 ' + mediaErrors.total + ' 个致命问题，真发会被服务端 422 拦下');
-  if (syncPlan.conflicts.length) headlines.push('检测到 ' + syncPlan.conflicts.length + ' 处平台同步冲突，真发会被拦下（PLATFORM_SYNC_CONFLICT）');
+  if (syncPlan.conflicts.length) headlines.push('检测到 ' + syncPlan.conflicts.length + ' 处关联配置提醒（同步环或多源指向同一账号），不会阻断发送，但可能重复投递');
   if (blockedCount) headlines.push(blockedCount + ' 个账号当前不可发（见 items.errors）');
   if (mediaIdIgnored) headlines.push('已忽略 mediaId，以本地文件为准（服务端只在纯 JSON 的 preview 请求里读 mediaId）');
   if (!headlines.length) headlines.push('全部 ' + items.length + ' 个账号可发（无阻断项）');
@@ -750,8 +725,26 @@ function modeArg(value) {
   return mode;
 }
 
+/** confirm 参数在错误文本里的样子（没传时是 null，不是 undefined 拼出来的字符串） */
+function shownConfirm(args) {
+  const confirm = args && args.confirm;
+  return JSON.stringify(confirm === undefined ? null : confirm);
+}
+
 /**
- * 确认闸门。放在任何 HTTP 请求之前 —— 没有显式确认，网络上一个字节都不发。
+ * 写操作确认闸门的**唯一核心**：confirm 不是 true 就抛 ToolError。
+ * 调用方必须保证它在任何 HTTP 请求之前执行 —— 没确认就一个字节都不发给服务端。
+ *   effect 这次写到底会动什么（人话，模型要能原样转述给用户）
+ *   note   附加说明，**自带"（当前收到：xxx）"与建议动作**，让每个工具都能说清自己的后果
+ * ah_distribute_run（真发）与 ah_ps_* 的写工具共用它，不各写一份。
+ */
+function requireConfirm(args, effect, note) {
+  if (args.confirm === true) return;
+  throw new ToolError(effect + '，需要显式确认：请把 confirm 设为 true 再调用' + (note || ''), 'CONFIRM_REQUIRED');
+}
+
+/**
+ * 分发确认闸门。放在任何 HTTP 请求之前 —— 没有显式确认，网络上一个字节都不发。
  * submit 要逐字 "PUBLISH"：一句话说不清"点发布"的后果，那就让用户手动敲。
  */
 function assertConfirm(args, mode) {
@@ -763,11 +756,8 @@ function assertConfirm(args, mode) {
     }
     return;
   }
-  if (confirm !== true) {
-    throw new ToolError('真发会打开浏览器并点发布按钮，需要显式确认：请把 confirm 设为 true 再调用' +
-      '（mode=' + mode + '，当前收到：' + JSON.stringify(confirm === undefined ? null : confirm) + '）。' +
-      '建议先用 ah_distribute_preview 做干跑。', 'CONFIRM_REQUIRED');
-  }
+  requireConfirm(args, '真发会打开浏览器并点发布按钮',
+    '（mode=' + mode + '，当前收到：' + shownConfirm(args) + '）。建议先用 ah_distribute_preview 做干跑。');
 }
 
 async function toolDistributeRun(args) {
@@ -838,9 +828,358 @@ async function toolXccqcList(args) {
   return packList({ ok: true, kind, page, pageSize: data.pageSize || limit }, items, total);
 }
 
+/* ---------------- Photoshop 图层（/api/ps/*，契约见 docs/photoshop-bridge.md） ----------------
+ * 三条纪律：
+ *   1. 读工具只回模型做决定真正要用的字段：inspect 一律裁掉 imageUrl（那是给编辑器 <img> 用的，
+ *      MCP 里既显示不了、每层还要白吃几百字符）。图层字段走白名单，服务端以后加字段也漏不进来。
+ *   2. ah_ps_status 永远不抛错：PS 起不来（Adobe 正版校验 → CO_E_SERVER_EXEC_FAILURE）是
+ *      **可预期的业务状态**，不是异常。available:false 时把中文原因和下一步动作放进返回文本，
+ *      模型才可能原样转述给用户（"请先手动打开 Photoshop"）。
+ *   3. 写操作（replace / move / export）的 confirm 闸门与 ah_distribute_run 共用 requireConfirm()。
+ */
+
+const PS_FITS = ['cover', 'contain', 'stretch', 'none'];
+const PS_ALIGNS = ['center', 'left', 'right', 'top', 'bottom', 'topleft', 'topright', 'bottomleft', 'bottomright'];
+const PS_FORMATS = ['png', 'jpeg'];
+const PS_DESC_HINT = ' 若 ah_ps_status 返回 available:false（本机 Photoshop 因 Adobe 正版校验起不来时就是这样），'
+  + '不要反复重试：先让用户手动打开 Photoshop，或用 AH_PS=mock 重启 account-hub 服务（mock 下几何/替换/导出都能演示）。';
+const PS_NEXT_WHEN_UNAVAILABLE = '请先手动打开 Photoshop（桥接不做、也不能做正版校验绕过），然后再调一次 ah_ps_status；'
+  + '只想先走通流程的话，用 AH_PS=mock 重启 account-hub 服务。';
+
+/**
+ * PS 端点错误 → ToolError：http-client 已经把 {ok:false,code,error} 解析成 ApiError，
+ * 这里统一成 ToolError（只带 code、不带 HTTP 状态），MCP 侧读到的就是
+ * 「[PS_LAYER_NOT_FOUND] 找不到图层…」这种中文码 + 原因，而不是一个 HTTP 状态码。
+ */
+async function psCall(pathname, options) {
+  try {
+    return await request(pathname, options);
+  } catch (error) {
+    if (!error || error.name !== 'ApiError') throw error;
+    throw new ToolError(String(error.message || ''),
+      error.code || (error.status ? 'HTTP_' + error.status : 'PS_REQUEST_FAILED'));
+  }
+}
+
+/** 文档元信息（inspect 用）：只留身份与尺寸字段 */
+function slimPsDocument(doc) {
+  const d = doc || {};
+  const out = {};
+  if (d.index !== undefined && d.index !== null) out.index = d.index;
+  const name = str(d.name) || str(d.title);
+  if (name) out.name = clip(name, 160);
+  if (str(d.path)) out.path = str(d.path);
+  if (Number.isFinite(d.width)) out.width = d.width;
+  if (Number.isFinite(d.height)) out.height = d.height;
+  if (Number.isFinite(d.resolution)) out.resolution = d.resolution;
+  if (str(d.mode)) out.mode = str(d.mode);
+  if (str(d.profile)) out.profile = clip(str(d.profile), 80);
+  return out;
+}
+
+/** status.documents 的一行：只要 index/name/尺寸/是否活动文档 */
+function slimPsDocBrief(doc) {
+  const d = doc || {};
+  const out = {};
+  if (d.index !== undefined && d.index !== null) out.index = d.index;
+  const name = str(d.name) || str(d.title);
+  if (name) out.name = clip(name, 160);
+  if (Number.isFinite(d.width)) out.width = d.width;
+  if (Number.isFinite(d.height)) out.height = d.height;
+  if (d.active !== undefined) out.active = !!d.active;
+  return out;
+}
+
+/**
+ * 图层行（白名单）：**绝不带 imageUrl**（省 token，见文件头纪律 1）。
+ * 也不编造缺省值：服务端没给的字段就不要凭空补，否则回显里会冒出 type:"normal"/depth:0 这种假信息。
+ */
+function slimPsLayer(layer) {
+  const l = layer || {};
+  const out = {};
+  if (l.id !== undefined && l.id !== null) out.id = String(l.id);
+  if (str(l.name)) out.name = clip(str(l.name), 120);
+  if (str(l.type)) out.type = str(l.type);
+  if (l.visible !== undefined) out.visible = !!l.visible;
+  if (Number.isFinite(l.opacity)) out.opacity = l.opacity;
+  if (str(l.blendMode)) out.blendMode = str(l.blendMode);
+  if (Number.isFinite(l.depth)) out.depth = l.depth;
+  if (l.parentId !== undefined && l.parentId !== null) out.parentId = String(l.parentId);
+  if (Array.isArray(l.bounds)) {
+    out.bounds = l.bounds.slice(0, 4).map((v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0));
+  }
+  if (l.editable !== undefined) out.editable = !!l.editable;
+  if (l.hasImage !== undefined) out.hasImage = !!l.hasImage;
+  return out;
+}
+
+/** layer 参数：id（首选）或唯一图层名；空值直接参数错误 —— 不做"当前选中层"这种隐式默认。 */
+function psLayerArg(args) {
+  const layer = str(args.layer);
+  if (!layer) {
+    throw new ToolError('layer 必填：填 ah_ps_inspect 返回的图层 id（如 "12"，最稳），或唯一匹配的图层名（如 "主图"）。'
+      + '不给就默认"当前选中层"这种隐式行为不做 —— 改错图层的代价比多传一个参数大。', 'INVALID_LAYER');
+  }
+  return layer;
+}
+
+function psFitArg(value) {
+  const fit = str(value) || 'cover';
+  if (!PS_FITS.includes(fit)) {
+    throw new ToolError('fit 只能是 ' + PS_FITS.join(' / ') + '（收到：' + String(value) + '）。'
+      + 'cover=填满并裁掉溢出（默认，最接近"只换内容不改版式"）、contain=完整放进去、stretch=拉伸、none=原始大小居中。',
+    'INVALID_FIT');
+  }
+  return fit;
+}
+
+function psFormatArg(value) {
+  const format = str(value) || 'png';
+  if (!PS_FORMATS.includes(format)) {
+    throw new ToolError('format 只能是 ' + PS_FORMATS.join(' / ') + '（收到：' + String(value) + '），默认 png。', 'INVALID_FORMAT');
+  }
+  return format;
+}
+
+/** 坐标参数：undefined / null / '' / 非数字都算"没给"（给了但写错比没给更危险，所以宁可报错） */
+function hasCoord(args, key) {
+  const value = args[key];
+  if (value === undefined || value === null || value === '') return false;
+  return Number.isFinite(Number(value));
+}
+
+function psCoordsText(args) {
+  const show = (key) => JSON.stringify(args[key] === undefined ? null : args[key]);
+  return 'x=' + show('x') + ' y=' + show('y') + ' dx=' + show('dx') + ' dy=' + show('dy');
+}
+
+async function toolPsStatus() {
+  let data = null;
+  let unavailable = null;
+  try {
+    data = await psCall('/api/ps/status');
+  } catch (error) {
+    // 契约里 status 用 ok:true + available:false 报"PS 起不来"，但服务端也可能直接回 503 PS_UNAVAILABLE。
+    // status 的职责就是**报告状态**：两种都必须回给模型看，不能变成"工具调用失败"。
+    if (!(error instanceof ToolError) || error.code !== 'PS_UNAVAILABLE') throw error;
+    unavailable = error;
+  }
+
+  if (unavailable) {
+    return fitJson({
+      ok: true,
+      backend: 'photoshop',
+      available: false,
+      running: false,
+      attached: false,
+      version: null,
+      documentCount: 0,
+      documents: [],
+      activeDocument: null,
+      note: '',
+      error: clip(String(unavailable.message || ''), 600),
+      nextAction: PS_NEXT_WHEN_UNAVAILABLE,
+    });
+  }
+
+  const docs = (Array.isArray(data.documents) ? data.documents : []).map(slimPsDocBrief);
+  const available = data.available !== false;
+  const out = {
+    ok: true,
+    backend: str(data.backend) || 'unknown',
+    available,
+    running: !!data.running,
+    attached: !!data.attached,
+    version: data.version === undefined ? null : data.version,
+    documentCount: docs.length,
+    documents: docs,
+    activeDocument: data.activeDocument === undefined ? null : data.activeDocument,
+    note: clip(str(data.note), 300),
+  };
+  if (!available) {
+    // 不抛错：把中文原因原样带出来，模型才可能说"请先手动打开 Photoshop"
+    out.error = clip(str(data.error) || 'Photoshop 当前不可用（服务端没给具体原因）', 600);
+    out.nextAction = PS_NEXT_WHEN_UNAVAILABLE;
+  } else if (!docs.length) {
+    out.nextAction = 'PS 已连上但没有打开的文档：让用户在 Photoshop 里打开目标 PSD（内置模板见 ah_ps_templates），再跑 ah_ps_inspect。';
+  } else {
+    out.nextAction = '文档已就绪：先 ah_ps_inspect（用 documents[].index 填 document）拿到图层 id，再做替换/拖动/导出。';
+  }
+  return fitJson(out);
+}
+
+async function toolPsInspect(args) {
+  const document = intArg(args.document, 0, 0, 999);
+  const limit = intArg(args.layersLimit, 300, 1, 2000);
+  // inspect 会顺带为每层导出 PNG（imageUrl 的 v 会因此变化），层多时远超 60s，所以用长超时
+  const data = await psCall('/api/ps/inspect' + query({ document }), { timeoutMs: LONG_TIMEOUT_MS });
+  const all = Array.isArray(data.layers) ? data.layers : [];
+  const layers = all.slice(0, limit).map(slimPsLayer);
+  const out = {
+    ok: true,
+    document: slimPsDocument(data.document),
+    total: all.length,
+    returned: layers.length,
+    truncated: all.length > layers.length,
+    layers,
+  };
+  if (out.truncated) {
+    out.truncNote = '已截断，仅返回前 ' + layers.length + ' 层，共 ' + all.length + ' 层（用 layersLimit 放大，上限 2000）';
+  }
+  const meta = data.meta;
+  if (meta && typeof meta === 'object') {
+    const m = {};
+    if (str(meta.exportedAt)) m.exportedAt = str(meta.exportedAt);
+    if (meta.layerImages && typeof meta.layerImages === 'object') {
+      const counts = {};
+      if (Number.isFinite(meta.layerImages.ok)) counts.ok = meta.layerImages.ok;
+      if (Number.isFinite(meta.layerImages.failed)) counts.failed = meta.layerImages.failed;
+      if (Object.keys(counts).length) m.layerImages = counts;
+    }
+    if (str(meta.note)) m.note = clip(str(meta.note), 200);
+    if (Object.keys(m).length) out.meta = m;
+  }
+  return fitJson(out);
+}
+
+async function toolPsReplaceLayer(args) {
+  // 顺序与 ah_distribute_run 一致：参数形状 → confirm → 才发请求
+  const document = intArg(args.document, 0, 0, 999);
+  const layer = psLayerArg(args);
+  const imagePath = str(args.imagePath);
+  if (!imagePath) {
+    throw new ToolError('imagePath 必填：替换进去的图片在本机的绝对路径（支持 jpg/png/webp/psd/tiff；文件不存在服务端回 400 PS_IMAGE_MISSING）。'
+      + '请先把文件放到本机可读的位置再调用。', 'INVALID_IMAGE_PATH');
+  }
+  const fit = psFitArg(args.fit);
+  const align = str(args.align);
+  if (align && !PS_ALIGNS.includes(align)) {
+    throw new ToolError('align 只能是 ' + PS_ALIGNS.join(' / ') + '（收到：' + align + '）；不传则服务端按 center 处理。', 'INVALID_ALIGN');
+  }
+  requireConfirm(args, '替换图层「' + layer + '」的内容会真的改掉 Photoshop 里打开的文档',
+    '（当前收到：' + shownConfirm(args) + '）。写操作没有干跑模式，替换后该层内容会按 fit=' + fit + ' 重排；'
+    + '执行前先用 ah_ps_inspect 确认目标图层的 id/name。');
+
+  const body = { document, layer, imagePath, fit };
+  if (align) body.align = align;
+  const data = await psCall('/api/ps/replace-layer', { method: 'POST', json: body, timeoutMs: LONG_TIMEOUT_MS });
+  const out = { ok: true, document, target: layer, fit };
+  if (align) out.align = align;
+  if (data.layer && typeof data.layer === 'object') out.layer = slimPsLayer(data.layer);
+  if (str(data.method)) out.method = str(data.method);
+  if (str(data.note)) out.note = clip(str(data.note), 300);
+  out.nextAction = '内容已换、版式没动：需要微调用 ah_ps_move_layer，满意后 ah_ps_export 落盘；想复核就再跑一次 ah_ps_inspect。';
+  return fitJson(out);
+}
+
+async function toolPsMoveLayer(args) {
+  const document = intArg(args.document, 0, 0, 999);
+  const layer = psLayerArg(args);
+  const absolute = hasCoord(args, 'x') && hasCoord(args, 'y');
+  const relative = hasCoord(args, 'dx') && hasCoord(args, 'dy');
+  const coords = psCoordsText(args);
+  if (absolute && relative) {
+    throw new ToolError('(x,y) 绝对定位与 (dx,dy) 相对位移只能二选一，不能同时给 —— 同时给时该听谁的没有正确答案。'
+      + '当前收到：' + coords, 'AMBIGUOUS_MOVE_TARGET');
+  }
+  if (!absolute && !relative) {
+    throw new ToolError('需要 (x,y) 绝对定位或 (dx,dy) 相对位移二选一，且两个轴给齐。当前收到：' + coords
+      + '。只给一个轴不算数（多半是写漏了），宁可直接报错也不猜你要移到哪。', 'INVALID_MOVE_TARGET');
+  }
+  const applied = absolute
+    ? { x: Math.round(Number(args.x)), y: Math.round(Number(args.y)) }
+    : { dx: Math.round(Number(args.dx)), dy: Math.round(Number(args.dy)) };
+  requireConfirm(args, '移动图层「' + layer + '」会真的改掉 Photoshop 里打开的文档几何',
+    '（当前收到：' + shownConfirm(args) + '）。写操作没有干跑模式，先 ah_ps_inspect 确认目标图层。');
+
+  const data = await psCall('/api/ps/move-layer', {
+    method: 'POST', json: Object.assign({ document, layer }, applied), timeoutMs: LONG_TIMEOUT_MS,
+  });
+  const out = {
+    ok: true,
+    document,
+    target: layer,
+    mode: absolute ? 'absolute' : 'relative',
+    applied,
+  };
+  if (data.layer && typeof data.layer === 'object') out.layer = slimPsLayer(data.layer);
+  out.nextAction = '位置已提交：用 ah_ps_inspect 复核 bounds，满意后 ah_ps_export 落盘。';
+  return fitJson(out);
+}
+
+async function toolPsExport(args) {
+  const document = intArg(args.document, 0, 0, 999);
+  const format = psFormatArg(args.format);
+  let width = null;
+  if (args.width !== undefined && args.width !== null && args.width !== '') {
+    // 先按原值判范围：intArg 会把 0 夹到下限 1，静默导出 1px 图比报错更难查
+    const numeric = Number(args.width);
+    if (!Number.isFinite(numeric) || numeric < 1 || numeric > 20000) {
+      throw new ToolError('width 必须是 1~20000 的整数像素（收到：' + JSON.stringify(args.width) + '）；不传就按文档原始尺寸导出。',
+        'INVALID_WIDTH');
+    }
+    width = intArg(args.width, 0, 1, 20000);
+  }
+  requireConfirm(args, '导出会在磁盘上真的生成文件（默认写 data/ps/exports/，并让 Photoshop 跑一次合成）',
+    '（当前收到：' + shownConfirm(args) + '）。只读查询（status/inspect/templates）不需要 confirm，导出因为落盘所以要。');
+
+  const body = { document, format };
+  if (width) body.width = width;
+  const data = await psCall('/api/ps/export', { method: 'POST', json: body, timeoutMs: LONG_TIMEOUT_MS });
+  const out = {
+    ok: true,
+    document,
+    format: str(data.format) || format,
+    path: str(data.path),
+    url: str(data.url),
+    // 服务端回的是 size（文件字节数），有些版本用 bytes：两个都认，别把回执写成 null
+    bytes: Number.isFinite(data.size) ? data.size : (Number.isFinite(data.bytes) ? data.bytes : null),
+    width: Number.isFinite(data.width) ? data.width : null,
+    height: Number.isFinite(data.height) ? data.height : null,
+  };
+  out.nextAction = out.path ? '文件已落盘：' + out.path : '导出完成但服务端没回路径：去 data/ps/exports/ 找最新文件。';
+  return fitJson(out);
+}
+
+async function toolPsTemplates() {
+  const data = await psCall('/api/ps/templates');
+  // 契约写的是"返回 [{ name, path, ... }]"，但服务端也可能包一层 { templates: [...] }：两种都认
+  const rows = Array.isArray(data)
+    ? data
+    : (Array.isArray(data.templates) ? data.templates : (Array.isArray(data.items) ? data.items : []));
+  const items = rows.map((row) => {
+    const t = row || {};
+    const out = {};
+    if (str(t.name)) out.name = clip(str(t.name), 160);
+    if (str(t.path)) out.path = str(t.path);
+    if (Number.isFinite(t.width)) out.width = t.width;
+    if (Number.isFinite(t.height)) out.height = t.height;
+    if (Number.isFinite(t.size)) out.size = t.size;
+    if (str(t.mtime)) out.mtime = str(t.mtime);
+    return out;
+  });
+  return packList({
+    ok: true,
+    hint: '内置模板在 data/ps/templates/：先在 Photoshop 里打开目标 PSD（或用 /api/ps/open），再用 ah_ps_inspect 看图层。',
+  }, items, items.length);
+}
+
 /* ---------------- 注册表 ---------------- */
 
 const ACCOUNT_ID_ITEM = { type: 'string', description: '账号 id，形如 acc_xxxxxxxxxxxx' };
+
+const PS_LAYER_ITEM = {
+  type: 'string',
+  description: '图层 id（ah_ps_inspect 返回的 layers[].id，如 "12"，最稳）或唯一匹配的图层名（如 "主图"；重名会报 PS_LAYER_AMBIGUOUS）',
+};
+const PS_DOCUMENT_ITEM = {
+  type: 'number',
+  description: '文档序号（ah_ps_status 的 documents[].index），默认 0 = 列表里第一个文档',
+};
+const PS_CONFIRM_ITEM = {
+  type: 'boolean',
+  description: '写操作闸门：必须显式传 true 才执行；缺了或为 false 时 MCP 层直接拒绝，不会向服务端发任何请求',
+};
 
 const TOOLS = [
   {
@@ -907,19 +1246,6 @@ const TOOLS = [
     handler: toolListContents,
   },
   {
-    name: 'ah_list_inbox',
-    description: '收件箱（待分发的素材/选题）列表：状态、内容形态、关联账号、是否有视频/封面/图片。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', description: '状态过滤，如 pending' },
-        limit: { type: 'number', description: '最多返回多少条，默认 30' },
-      },
-      additionalProperties: false,
-    },
-    handler: toolListInbox,
-  },
-  {
     name: 'ah_list_jobs',
     description: '最近 20 个分发任务 + 全局汇总计数（成功/失败/待确认）。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -953,7 +1279,7 @@ const TOOLS = [
   },
   {
     name: 'ah_distribute_preview',
-    description: '【干跑·无副作用】按目标账号预演一次分发：逐平台返回是否可以发、字数/封面槽位、素材规格问题（mediaErrors）、平台同步冲突（syncPlan）。真发前必须先跑这个。素材可传本地文件，或用 mediaId 复用已上传素材（mediaId 只在**没有本地文件**时生效，同时传了文件会被忽略并在返回里注明）。',
+    description: '【干跑·无副作用】按目标账号预演一次分发：逐平台返回是否可以发、字数/封面槽位、素材规格问题（mediaErrors）、平台同步关联（syncPlan，来自账号管理页手工维护的关联表，覆盖的账号本次不直发）。真发前必须先跑这个。素材可传本地文件，或用 mediaId 复用已上传素材（mediaId 只在**没有本地文件**时生效，同时传了文件会被忽略并在返回里注明）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1022,6 +1348,100 @@ const TOOLS = [
       additionalProperties: false,
     },
     handler: toolXccqcList,
+  },
+  {
+    name: 'ah_ps_status',
+    description: 'Photoshop 桥接状态：后端（photoshop/mock）、是否可用（available）、是否 attach 到用户已打开的 PS、版本、已打开的文档列表与活动文档。'
+      + '做图层操作前先调它。available:false 时返回文本里带中文原因（本机 PS 因 Adobe 正版校验起不来就是这样），本工具不报错。' + PS_DESC_HINT,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolPsStatus,
+  },
+  {
+    name: 'ah_ps_inspect',
+    description: '读取已打开文档的尺寸 + 图层树（扁平列表，按上→下顺序；字段 id/name/type/bounds/visible/opacity/blendMode/depth/parentId/editable/hasImage）。'
+      + 'bounds 是文档坐标 [left,top,right,bottom]（像素）。默认裁掉 imageUrl（那是给编辑器 <img> 用的，MCP 里用不上又费 token），但保留 id/name/bounds。'
+      + '替换/拖动前先用它拿到准确的图层 id：group 不可拖动/替换，只读层（editable:false）要先在 PS 里栅格化。' + PS_DESC_HINT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        document: PS_DOCUMENT_ITEM,
+        layersLimit: { type: 'number', description: '最多返回多少层，默认 300，上限 2000；超过时返回 truncated:true 并带 truncNote' },
+      },
+      additionalProperties: false,
+    },
+    handler: toolPsInspect,
+  },
+  {
+    name: 'ah_ps_replace_layer',
+    description: '【写操作·需 confirm:true】把某图层的图片内容换成 imagePath 指向的新图：普通像素层会先转智能对象再替换，'
+      + '替换后按 fit 把新内容规整回操作前的图层可视框（换图不改版式）。layer 传图层 id（首选）或唯一图层名。'
+      + '文件不存在 / 扩展名不支持 / 图层找不到，分别以 [PS_IMAGE_MISSING] / [PS_IMAGE_UNSUPPORTED] / [PS_LAYER_NOT_FOUND] 返回。' + PS_DESC_HINT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: PS_LAYER_ITEM,
+        imagePath: { type: 'string', description: '新图的本机绝对路径（服务端可读；支持 jpg/png/webp/psd/tiff）' },
+        fit: {
+          type: 'string',
+          enum: PS_FITS,
+          description: '新图怎么放进原可视框：cover（默认，填满并裁掉溢出）/ contain（完整放进去）/ stretch（拉伸）/ none（原始大小居中）',
+        },
+        align: {
+          type: 'string',
+          enum: PS_ALIGNS,
+          description: 'fit 之后的对齐方式，默认 center（服务端契约里的可选参数）',
+        },
+        document: PS_DOCUMENT_ITEM,
+        confirm: PS_CONFIRM_ITEM,
+      },
+      required: ['layer', 'imagePath', 'confirm'],
+      additionalProperties: false,
+    },
+    handler: toolPsReplaceLayer,
+  },
+  {
+    name: 'ah_ps_move_layer',
+    description: '【写操作·需 confirm:true】在文档坐标系里移动图层：绝对定位给 (x,y)（图层可视框左上角，像素），相对位移给 (dx,dy)；'
+      + '两组只能二选一，且两个轴都要给齐，否则本机直接报参数错误、不向服务端发请求。' + PS_DESC_HINT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: PS_LAYER_ITEM,
+        x: { type: 'number', description: '绝对定位：目标图层可视框左上角的 X（像素），必须与 y 一起给' },
+        y: { type: 'number', description: '绝对定位：目标图层可视框左上角的 Y（像素），必须与 x 一起给' },
+        dx: { type: 'number', description: '相对位移：水平像素（负=左移），必须与 dy 一起给，且不能与 x/y 同时出现' },
+        dy: { type: 'number', description: '相对位移：垂直像素（负=上移），必须与 dx 一起给' },
+        document: PS_DOCUMENT_ITEM,
+        confirm: PS_CONFIRM_ITEM,
+      },
+      required: ['layer', 'confirm'],
+      additionalProperties: false,
+    },
+    handler: toolPsMoveLayer,
+  },
+  {
+    name: 'ah_ps_export',
+    description: '【写操作·需 confirm:true】把文档合成导出成 png/jpeg 并落盘，返回完整路径（默认 data/ps/exports/，返回的 url 可在浏览器直接打开）。'
+      + 'width 可选，不给就按文档原始尺寸；高度按文档比例自动算。' + PS_DESC_HINT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', enum: PS_FORMATS, description: 'png（默认）/ jpeg' },
+        width: { type: 'number', description: '导出宽度像素（可选，1~20000；高度按文档比例自动算）' },
+        document: PS_DOCUMENT_ITEM,
+        confirm: PS_CONFIRM_ITEM,
+      },
+      required: ['confirm'],
+      additionalProperties: false,
+    },
+    handler: toolPsExport,
+  },
+  {
+    name: 'ah_ps_templates',
+    description: '列出内置 PSD 模板（data/ps/templates/*.psd）：name/path/宽高/大小/修改时间。只读，不需要 confirm。'
+      + '模板要先在 Photoshop 里打开（或用 POST /api/ps/open）才能 inspect / 替换。' + PS_DESC_HINT,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolPsTemplates,
   },
 ];
 

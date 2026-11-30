@@ -69,17 +69,19 @@ console.log('PASS: profile path boundaries, version/UA alignment, credential-fre
 
 async function launchTests() {
   let launches = 0, outside = false, alias = false, failProxy = false;
+  const launchOptions = [];
   const pages = [{ addInitScript: async () => {}, bringToFront: async () => {}, goto: async () => {} }];
   const handlers = {};
   const context = { pages: () => pages, addInitScript: async () => {}, on: (event, fn) => { handlers[event] = fn; },
     newCDPSession: async () => ({ send: async () => {} }), close: async () => handlers.close?.() };
   const fakeFs = { existsSync: () => true, mkdirSync() {}, realpathSync: p => p === base ? p : outside ? path.resolve('outside', 'foreign') : alias ? path.join(base, 'another_account') : p };
   const dependencies = { fs: fakeFs, path, os: require('node:os'), './store': { PROFILES_DIR: base },
+    './task-control': require('../lib/task-control'),
     './fingerprint': { buildUAData, alignFingerprint, readBrowserVersion: async () => '154.0.8123.4' },
-    './inject': { buildInjection: () => '' }, './environment': { profilePath }, './platforms': {}, './authlike': {},
+    './inject': { buildInjection: () => '' }, './environment': { profilePath }, './platforms': require('../lib/platforms'), './authlike': {},
     './human-pacing': require('../lib/human-pacing'),
     'playwright-core': { chromium: { async launchPersistentContext(dir, options) {
-      launches++; assert.equal(dir, profilePath(base, 'acc_test'));
+      launches++; launchOptions.push(options); assert.equal(dir, profilePath(base, 'acc_test'));
       assert.match(options.userAgent, /Chrome\/154\./);
       if (failProxy) { assert.equal(options.proxy.server, 'http://proxy.invalid:123'); throw Error('proxy unavailable'); }
       await new Promise(resolve => setImmediate(resolve)); return context;
@@ -101,6 +103,17 @@ async function launchTests() {
   failProxy = true; await assert.rejects(browser.open({ ...account, proxy: { server: 'http://proxy.invalid:123' } }), /proxy unavailable/);
   assert.equal(launches, 2, 'proxy failures must not retry via direct connection');
   assert.equal(browser.isRunning(account.id), false); assert.equal(browser.isOpening(account.id), false);
+  failProxy = false;
+  await browser.open({ ...account, platform: 'qctt' });
+  assert.ok(launchOptions.at(-1).args.includes('--no-proxy-server'), 'qctt direct accounts bypass the inherited Windows system proxy');
+  await browser.close(account.id);
+  await browser.open({ ...account, platform: 'qctt', proxy: { server: 'http://proxy.invalid:123' } });
+  assert.ok(!launchOptions.at(-1).args.includes('--no-proxy-server'), 'qctt honors an explicitly configured account proxy');
+  assert.equal(launchOptions.at(-1).proxy.server, 'http://proxy.invalid:123');
+  await browser.close(account.id);
+  await browser.open({ ...account, platform: 'autohome' });
+  assert.ok(!launchOptions.at(-1).args.includes('--no-proxy-server'), 'other platforms keep their existing network routing');
+  await browser.close(account.id);
   console.log('PASS: concurrent opens reuse one environment; path/launch guards, runtime version and proxy failure without direct fallback.');
 }
 

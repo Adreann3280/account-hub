@@ -7,8 +7,12 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const zlib = require('node:zlib');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
+const ffmpeg = require('ffmpeg-static');
+const pixelRGB = file => [...execFileSync(ffmpeg, ['-nostdin', '-hide_banner', '-loglevel', 'error',
+  '-i', file, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+{ maxBuffer: 1024 * 1024, windowsHide: true })];
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
@@ -33,15 +37,15 @@ function png(r, g, b) {
 // regression. Do not require that self-executing script or a transitive package.
 function zip(entries) {
   const local = [], central = []; let offset = 0;
-  for (const [name, content] of entries) {
+  for (const [name, content, stored] of entries) {
     const filename = Buffer.from(name), data = Buffer.isBuffer(content) ? content : Buffer.from(content);
-    const compressed = zlib.deflateRawSync(data), crc = crc32(data);
+    const compressed = stored ? data : zlib.deflateRawSync(data), crc = crc32(data);
     const header = Buffer.alloc(30); header.writeUInt32LE(0x04034b50); header.writeUInt16LE(20, 4);
-    header.writeUInt16LE(0x800, 6); header.writeUInt16LE(8, 8); header.writeUInt32LE(crc, 14);
+    header.writeUInt16LE(0x800, 6); header.writeUInt16LE(stored ? 0 : 8, 8); header.writeUInt32LE(crc, 14);
     header.writeUInt32LE(compressed.length, 18); header.writeUInt32LE(data.length, 22); header.writeUInt16LE(filename.length, 26);
     local.push(header, filename, compressed);
     const record = Buffer.alloc(46); record.writeUInt32LE(0x02014b50); record.writeUInt16LE(20, 4); record.writeUInt16LE(20, 6);
-    record.writeUInt16LE(0x800, 8); record.writeUInt16LE(8, 10); record.writeUInt32LE(crc, 16);
+    record.writeUInt16LE(0x800, 8); record.writeUInt16LE(stored ? 0 : 8, 10); record.writeUInt32LE(crc, 16);
     record.writeUInt32LE(compressed.length, 20); record.writeUInt32LE(data.length, 24);
     record.writeUInt16LE(filename.length, 28); record.writeUInt32LE(offset, 42); central.push(record, filename);
     offset += header.length + filename.length + compressed.length;
@@ -68,15 +72,27 @@ const originalBlocks = [{ type: 'text', text: first + '\n\n', html: '<p><strong>
 const textOf = blocks => blocks.filter(block => block.type === 'text').map(block => block.text).join('');
 const normalizeText = value => String(value).replace(/\r\n?/g, '\n');
 const images = [{ name: 'imported-first-red.png', bytes: png(255, 0, 0) }, { name: 'imported-second-blue.png', bytes: png(0, 0, 255) }];
-function docx() {
+function docx(extra = []) {
   return zip([
     ['[Content_Types].xml', XML + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'],
     ['_rels/.rels', XML + '<Relationships xmlns="' + PACKAGE + '"><Relationship Id="doc" Type="' + R + '/officeDocument" Target="word/document.xml"/></Relationships>'],
     ['word/document.xml', XML + '<w:document xmlns:w="' + W + '" xmlns:r="' + R + '" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>' + run(title) + '</w:p>' + paragraph(first) + drawing('red', 1) + paragraph(middle) + drawing('blue', 2) + paragraph(last) + '</w:body></w:document>'],
     ['word/styles.xml', XML + '<w:styles xmlns:w="' + W + '"><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style></w:styles>'],
     ['word/_rels/document.xml.rels', XML + '<Relationships xmlns="' + PACKAGE + '"><Relationship Id="styles" Type="' + R + '/styles" Target="styles.xml"/><Relationship Id="red" Type="' + R + '/image" Target="media/red.png"/><Relationship Id="blue" Type="' + R + '/image" Target="media/blue.png"/></Relationships>'],
-    ['word/media/red.png', images[0].bytes], ['word/media/blue.png', images[1].bytes],
+    ['word/media/red.png', images[0].bytes], ['word/media/blue.png', images[1].bytes], ...extra,
   ]);
+}
+
+// Stored, bounded non-XML parts produce an actual 100MB DOCX without ZIP bombs.
+function sizedDocx(targetBytes) {
+  const extra = Array.from({ length: 11 }, (_, i) => ['custom/fixture-' + i + '.bin', Buffer.alloc(0), true]);
+  let remaining = targetBytes - docx(extra).length;
+  for (const entry of extra) {
+    const bytes = Math.min(10 * 1024 * 1024, remaining);
+    entry[1] = Buffer.alloc(bytes); remaining -= bytes;
+  }
+  assert.equal(remaining, 0);
+  const result = docx(extra); assert.equal(result.length, targetBytes); return result;
 }
 
 async function settle(predicate, message) {
@@ -103,9 +119,7 @@ async function stop(child) {
   fs.writeFileSync(dbFile, JSON.stringify({ version: 1,
     accounts: [{ id: accountId, platform: 'toutiao', nickname: 'Synthetic Word article fixture',
       fingerprint: require('../lib/fingerprint').buildFingerprint('fixture-word-article') }],
-    contents: [], metrics: [], logs: [], inbox: [], jobs: [], ipLabels: {}, accountMerges: [] }));
-  fs.writeFileSync(path.join(dir, 'wechat-sync.json'), JSON.stringify({ enabled: false, autoTrigger: false,
-    intervalMinutes: 0, workDir: dir, accountRoot: '', sourceId: '' }));
+    contents: [], metrics: [], logs: [], jobs: [], ipLabels: {}, accountMerges: [] }));
   const port = await new Promise(resolve => {
     const listener = net.createServer().listen(0, '127.0.0.1', () => {
       const value = listener.address().port; listener.close(() => resolve(value));
@@ -171,29 +185,25 @@ async function stop(child) {
     assert.deepEqual(list(), []); assert.equal((await request('/api/jobs')).body.jobs.length, 0);
     console.log('PASS: real Word HTTP worker imports ordered text/two embedded images with exact bytes; malformed DOCX and legacy DOC fail without uploads or jobs');
 
-    const inboxForm = makeForm(originalBlocks); inboxForm.append('uploadId', 'fixture-import-upload');
-    const received = await post('/api/inbox', inboxForm);
-    assert.equal(received.response.status, 200, JSON.stringify(received.body));
-    const id = received.body.item.id;
-    assert.deepEqual(received.body.item.articleBlocks, originalBlocks);
-    assert.deepEqual(received.body.item.images.map(image => image.name), names);
-    const fetched = await request('/api/inbox/' + id);
-    assert.deepEqual(fetched.body.item.articleBlocks, originalBlocks);
-    assert.equal(normalizeText(fetched.body.item.desc), textOf(originalBlocks), 'multipart CRLF normalization preserves the text projection');
-    const editedBlocks = structuredClone(originalBlocks); editedBlocks[2].text += '编辑时仍保留第二张图片的位置。';
-    const edited = await json('/api/inbox/' + id, { desc: textOf(editedBlocks), articleBlocks: editedBlocks }, 'PATCH');
-    assert.equal(edited.response.status, 200, JSON.stringify(edited.body));
-    assert.deepEqual(edited.body.item.articleBlocks, editedBlocks);
-    assert.equal(edited.body.item.desc, textOf(editedBlocks));
-    const mismatch = await json('/api/inbox/' + id, { desc: 'changed without updating the layout' }, 'PATCH');
-    assert.equal(mismatch.response.status, 400); assert.equal(mismatch.body.code, 'ARTICLE_LAYOUT_INVALID');
-    const retained = (await request('/api/inbox/' + id)).body.item;
-    assert.deepEqual(retained.articleBlocks, editedBlocks); assert.equal(retained.desc, textOf(editedBlocks));
-    assert.deepEqual(retained.images.map(image => image.name), names);
-    retained.images.forEach((image, index) => { assert.deepEqual(fs.readFileSync(image.path), images[index].bytes); });
-    const durableUploads = list(); assert.equal(durableUploads.length, 2);
-    console.log('PASS: inbox multipart/GET/PATCH preserve ordered layout and images; stale body edits are rejected atomically');
+    {
+      const large = new FormData();
+      large.append('document', new Blob([sizedDocx(100 * 1024 * 1024)]), 'boundary-100mb.docx');
+      const accepted = await post('/api/article/import-word', large);
+      assert.equal(accepted.response.status, 200, JSON.stringify(accepted.body));
+      assert.equal(accepted.body.html, imported.body.html);
+      const tooLarge = new FormData();
+      tooLarge.append('document', new Blob([Buffer.alloc(100 * 1024 * 1024 + 1)]), 'over-100mb.docx');
+      const rejected = await post('/api/article/import-word', tooLarge);
+      assert.equal(rejected.response.status, 413);
+      assert.match(rejected.body.error, /100MB/);
+      assert.deepEqual(list(), []);
+      assert.equal((await request('/api/jobs')).body.jobs.length, 0);
+      console.log('PASS: exact 100MB DOCX imports through real HTTP worker; 100MB + 1 byte returns 413 with no files/jobs');
+    }
 
+    const editedBlocks = structuredClone(originalBlocks); editedBlocks[2].text += '编辑时仍保留第二张图片的位置。';
+
+    const durableUploads = list();
     const preview = await post('/api/distribute/preview', makeForm(editedBlocks));
     assert.equal(preview.response.status, 200, JSON.stringify(preview.body));
     assert.deepEqual(preview.body.articleBlocks, editedBlocks);
@@ -224,20 +234,19 @@ async function stop(child) {
     assert.deepEqual(job.content.articleBlocks, editedBlocks); assert.equal(normalizeText(job.content.desc), textOf(editedBlocks));
     assert.deepEqual(job.content.images.map(image => image.name), names);
     assert.equal(job.items[0].status, 'pending'); assert.deepEqual(job.items[0].steps, []);
+    const expectedColors = [[255, 0, 0], [0, 0, 255]];
     job.content.images.forEach((image, index) => {
       assert.equal(path.dirname(image.path).toLowerCase(), uploads.toLowerCase());
-      assert.deepEqual(fs.readFileSync(image.path), images[index].bytes);
+      assert.ok(image.imageNormalize, '正文图入库前应记录统一化信息');
+      assert.deepEqual(pixelRGB(image.path), expectedColors[index], '统一化后像素与顺序都保持不变');
     });
     await settle(() => JSON.parse(fs.readFileSync(dbFile, 'utf8')).jobs.some(row => row.id === job.id), 'scheduled article must be durable');
     const saved = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
     assert.deepEqual(saved.jobs.find(row => row.id === job.id).content.articleBlocks, editedBlocks);
-    assert.deepEqual(saved.inbox.find(row => row.id === id).articleBlocks, editedBlocks);
     assert.deepEqual(saved.jobs.find(row => row.id === job.id).content.images.map(image => image.name), names);
     assert.ok(saved.jobs.every(row => row.status === 'scheduled' && Date.parse(row.scheduledAt) > Date.parse('2099-01-01')));
     assert.equal(saved.jobs.length, 1);
     assert.deepEqual(fs.readdirSync(path.join(dir, 'profiles')), [], 'no account profile/browser may be opened');
-    const sync = (await request('/api/wechat-sync')).body.sync;
-    assert.equal(sync.running, false); assert.equal(sync.enabled, false);
     console.log('PASS: 2099-only scheduled article durably keeps layout, image order and bytes; no publishing steps, browser profiles or live account access');
   } finally {
     await stop(child);

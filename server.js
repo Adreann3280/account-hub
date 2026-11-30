@@ -6,10 +6,16 @@ const store = require('./lib/store');
 const browser = require('./lib/browser');
 const { collectAccount, searchAccount, ADAPTERS } = require('./lib/collect');
 const { policy: collectPolicy } = require('./lib/collect-policy');
-const enqueueCollect = require('./lib/collect-queue').createCollectQueue((acc, opts) =>
-  opts.screenshotContent
+const { createCollectEngine } = require('./lib/collect-engine');
+const mediaCrawler = require('./lib/media-crawler');
+const collectEngine = createCollectEngine({ dataDir: store.DATA_DIR });
+const enqueueCollect = require('./lib/collect-queue').createCollectQueue((acc, opts) => {
+  const engine = (opts && opts.engine) || collectEngine.get();
+  if (engine === 'mediacrawler') return mediaCrawler.collectAccount(acc, opts);
+  return opts.screenshotContent
     ? require('./lib/content-screenshots').captureContentScreenshot(opts.screenshotContent, { signal: opts.signal })
-    : collectAccount(acc, opts));
+    : collectAccount(acc, opts);
+});
 const { PLATFORMS, getPlatform, supportsContentType, CONTENT_TYPE_LABELS } = require('./lib/platforms');
 const { buildFingerprint, summarize } = require('./lib/fingerprint');
 const demo = require('./lib/demo');
@@ -19,7 +25,11 @@ const { parseArticleBlocks } = require('./lib/article-layout');
 const coverResolve = require('./public/cover-resolve');
 const { enterPlatformHome } = require('./lib/publish-entry');
 const platformSync = require('./lib/platform-sync');
+// 平台同步关联关系：账号管理界面手工维护，分发时据此跳过同步目标账号
+const associations = require('./lib/associations');
 const accountWatch = require('./lib/account-watch');
+// 24 小时登录到期：到点直接判失效，不等巡检复核（视频号服务端 session 上限）
+const loginTtl = require('./lib/login-ttl');
 const accountHome = require('./lib/account-home');
 const homeLinkProbe = require('./lib/home-link-probe');
 // 专有平台（星车场这类走 HTTP 接口的内部后台）：默认不进一键分发，需在 /proprietary.html 显式勾选
@@ -35,6 +45,9 @@ app.use('/api', (req, res, next) => {
   if (persistence?.lastError) res.setHeader('X-AccountHub-Storage-Error', encodeURIComponent(persistence.lastError.message));
   next();
 });
+// PS 导出允许前端把合成好的图（dataURL）回传落盘，比全局 2MB 大得多；必须在全局
+// 解析器之前挂，否则请求体先被 2MB 拦掉（body-parser 见到已解析的 body 会跳过）。
+app.use('/api/ps/export', express.json({ limit: '48mb' }));
 app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
@@ -70,6 +83,8 @@ app.get('/api/meta', (req, res) => {
       label: ADAPTERS[id].label,
       probes: ADAPTERS[id].probes.length,
     })),
+    // 采集引擎二选一：原生适配器 / MediaCrawler。前端把状态渲染到内容页工具栏。
+    collectEngine: Object.assign({}, collectEngine.state(), { mediaCrawler: mediaCrawler.status() }),
     // 版本号读 package.json，避免两处各写一份对不上
     version: (() => {
       try {
@@ -80,6 +95,44 @@ app.get('/api/meta', (req, res) => {
     })(),
   });
 });
+
+/* ---------------- 采集引擎（原生 / MediaCrawler 二选一） ---------------- */
+
+function collectEngineState() {
+  return Object.assign({}, collectEngine.state(), { mediaCrawler: mediaCrawler.status() });
+}
+
+app.get('/api/collect-engine', (req, res) => {
+  res.json(Object.assign({ ok: true }, collectEngineState()));
+});
+
+app.post('/api/collect-engine', wrap(async (req, res) => {
+  const body = req.body || {};
+  const next = collectEngine.set(body.engine, body.by || 'content-page');
+  res.json(Object.assign({ ok: true, engine: next.engine }, collectEngineState()));
+}));
+
+/* ---------------- 浏览器扩展（侧载） ---------------- */
+
+// 侧载状态：配置层的「该不该挂」+ 运行时的「真的挂上了吗」。
+// 扩展只能随窗口启动（--load-extension），所以这里没登录态可改，纯只读。
+app.get('/api/extensions', wrap(async (req, res) => {
+  const extensionsLib = require('./lib/extensions');
+  const sessions = [];
+  for (const [accountId, session] of browser.sessions) {
+    if (!session || !(session.extensions || []).length) continue;
+    const acc = store.getAccount(accountId);
+    sessions.push({
+      accountId,
+      platform: acc ? acc.platform : '',
+      platformName: acc ? (getPlatform(acc.platform)?.name || acc.platform) : '',
+      extensions: session.extensions,
+      loaded: !!(session.extensionState && session.extensionState.ok),
+      state: session.extensionState || null,
+    });
+  }
+  res.json({ ok: true, items: [extensionsLib.yiban()], sessions });
+}));
 
 /* ---------------- 服务自身（状态 / 重启） ---------------- */
 
@@ -213,23 +266,34 @@ app.post('/api/accounts/:id/bitbrowser/check', wrap(async (req, res) => {
   res.json({ ...result, account: decorate(store.getAccount(acc.id)) });
 }));
 
-app.get('/api/platform-sync', (req, res) => res.json({ ok: true, accounts: platformSync.status(), progress: platformSync.progress() }));
-app.post('/api/platform-sync/refresh', wrap(async (req, res) => {
-  const b = req.body || {}, contentType = ['video', 'imageText', 'article'].includes(b.contentType) ? b.contentType : 'video';
-  const ids = Array.isArray(b.accountIds) ? b.accountIds.map(String) : store.listAccounts().map(account => account.id);
-  if (ids.length > 1000) return res.status(400).json({ ok: false, error: '每次最多查询1000个账号' });
-  await platformSync.refresh(ids, contentType);
-  res.json({ ok: true, accounts: platformSync.status() });
-}));
-// 账号管理界面的「刷新同步关系」：异步点火，前端轮询 GET /api/platform-sync 拿进度
-app.post('/api/platform-sync/refresh-all', wrap(async (req, res) => {
+/* ---------------- 平台同步关联关系（账号管理界面手工维护） ----------------
+ * 平台侧的「发布后同步到另一个账号」开关由用户在这里登记：源账号 → 目标账号。
+ * 分发时目标账号不直接发送，等源账号同步后核验结果。系统不再自动探测平台开关。 */
+app.get('/api/associations', (req, res) => {
+  const accounts = store.listAccounts()
+    .filter((account) => !account.deleted && !account.archived)
+    .map((account) => ({
+      id: account.id,
+      platform: account.platform,
+      platformName: (getPlatform(account.platform) || {}).name || account.platform,
+      nickname: accountDisplayName(account),
+    }));
+  res.json({ ok: true, relations: associations.list(), accounts });
+});
+app.post('/api/associations', (req, res) => {
   const b = req.body || {};
-  const accountIds = Array.isArray(b.accountIds) && b.accountIds.length ? b.accountIds.map(String) : null;
-  const contentTypes = Array.isArray(b.contentTypes) ? b.contentTypes.map(String) : null;
-  const result = platformSync.refreshAll({ accountIds, contentTypes });
-  if (!result.started) return res.status(409).json({ ok: false, error: result.reason, progress: result.progress });
-  res.json({ ok: true, started: true, progress: result.progress });
-}));
+  try {
+    const relations = associations.upsert({ id: b.id, sourceAccountId: b.sourceAccountId, targetAccountId: b.targetAccountId,
+      contentTypes: b.contentTypes, enabled: b.enabled, note: b.note });
+    res.json({ ok: true, relations });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+app.delete('/api/associations/:id', (req, res) => {
+  if (!associations.remove(req.params.id)) return res.status(404).json({ ok: false, error: '关联不存在' });
+  res.json({ ok: true, relations: associations.list() });
+});
 app.post('/api/distribute/sync-plan', (req, res) => {
   const b = req.body || {};
   const ids = Array.isArray(b.accountIds) ? b.accountIds.map(String) : [];
@@ -274,10 +338,16 @@ app.get('/api/accounts', (req, res) => {
   let rows = store.listAccounts().map(decorate);
   if (kw) {
     rows = rows.filter((a) =>
-      [a.nickname, a.group, a.note, a.platformName].join(' ').toLowerCase().includes(kw)
+      [a.nickname, a.nameGroup, a.group, a.note, a.platformName].join(' ').toLowerCase().includes(kw)
     );
   }
   res.json({ ok: true, accounts: rows, mergeEvents: store.listAccountMergeEvents(20) });
+});
+
+app.post('/api/account-groups/merge', (req, res) => {
+  const group = store.mergeAccountNameGroups(req.body || {});
+  res.json({ ok: true, group: { key: group.key, name: group.name, count: group.count },
+    accounts: store.listAccounts().map(decorate) });
 });
 
 app.get('/api/accounts/:id', (req, res) => {
@@ -630,7 +700,7 @@ app.post('/api/accounts/home-links/probe', wrap(async (req, res) => {
 app.delete('/api/accounts/:id', wrap(async (req, res) => {
   const acc = store.getAccount(req.params.id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  await browser.close(acc.id);
+  await browser.close(acc.id, { force: true });
   store.deleteAccount(acc.id);
   if (req.query.purgeProfile === '1') {
     try {
@@ -667,6 +737,7 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
   const platform = getPlatform(acc.platform);
   const explicitUrl = req.body && req.body.url;
+  const creatorEntry = acc.platform === 'qctt' && !explicitUrl && req.body?.entry !== 'login';
   const wechatEntry = acc.platform === 'wechat' ? require('./lib/wechat-entry') : null;
   // Resolve from this account's current pages before navigation discards them.
   const existingEntry = wechatEntry
@@ -677,9 +748,13 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
   // A pasted backend link supplies the route, never another account's token.
   const target = wechatEntry
     ? (explicitUrl && wechatEntry.classifyUrl(explicitUrl) === 'login' ? wechatEntry.LOGIN_URL : existingEntry.url)
-    : explicitUrl || platform.loginUrl;
+    : creatorEntry ? require('./lib/qctt-entry').HOME_URL : explicitUrl || platform.loginUrl;
   const r = await browser.open(acc, { url: target, headless: false });
   let navigation = null;
+  if (creatorEntry) {
+    if (!r.page) throw new Error('汽车头条浏览器页面尚未就绪，请重新打开');
+    navigation = await require('./lib/qctt-entry').enterCreator(r.page);
+  }
   if (wechatEntry && r.page) {
     // A fresh login page can redirect to an authenticated home. Build its
     // content URL in memory using only this account's browser context.
@@ -709,6 +784,20 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
   store.updateAccount(acc.id, { lastOpenedAt: new Date().toISOString() });
   const displayTarget = wechatEntry ? wechatEntry.redactUrl(target) : target;
   store.addLog(acc.id, 'open', `启动浏览器 → ${displayTarget}`, 'info');
+  // 侧载的浏览器扩展（公众号 → 壹伴）：扩展只能随窗口启动，所以这里报告真实结果，
+  // 不能只报"请求过"——没等到 service worker 就等于没挂上，得让用户看见。
+  const sessionExtensions = (() => {
+    const info = browser.sessionInfo(acc.id);
+    if (!info || !(info.extensions || []).length) return null;
+    const state = info.extensionState || null;
+    return { requested: info.extensions, loaded: !!(state && state.ok), state };
+  })();
+  if (sessionExtensions) {
+    const names = sessionExtensions.requested.map((item) => `${item.name}${item.version ? ' ' + item.version : ''}`).join('、');
+    store.addLog(acc.id, 'open', sessionExtensions.loaded
+      ? `已侧载扩展 ${names}（已生效）`
+      : `已请求侧载扩展 ${names}，但没检测到扩展 service worker`, sessionExtensions.loaded ? 'info' : 'warn');
+  }
   const login = await browser.checkLogin(acc);
   // 没登录就把二维码摆到眼前（传 {qrcode:false} 可以关掉这个行为）
   let qrTab = '';
@@ -735,9 +824,10 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
     }
   }
   const patch = {};
+  const atIso = new Date().toISOString();
   if (['logged_in', 'logged_out', 'unknown'].includes(login.state)) {
     patch.loginState = login.state;
-    patch.lastLoginCheckAt = new Date().toISOString();
+    patch.lastLoginCheckAt = atIso;
     patch.loginReason = login.reason || '';
   }
   if (homeNav && homeNav.landedLogin) {
@@ -745,7 +835,19 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
     patch.loginReason = '打开创作者后台被跳回登录页，登录态已失效，请重新扫码登录';
   }
   if (login.profile) patch.platformProfile = login.profile;
+  // 二维码已经摆在用户眼前：记下时间当辅助证据，真扫上了会在下面被清掉
+  if (qrTab) patch.loginQrAt = atIso;
+  /**
+   * 打开窗口时确认在线 = 一次登录刷新（用户很可能刚扫码回来）。
+   * 计时基准按用户口径取「扫码登录成功那一刻」，例行复核通过不算刷新，
+   * 否则每 30 分钟一轮巡检就把计时归零，永远到不了 24 小时。
+   */
+  const refreshed = login.state === 'logged_in' && !(homeNav && homeNav.landedLogin)
+    && loginTtl.shouldRefresh(acc, login);
+  if (refreshed) Object.assign(patch, loginTtl.refreshFields(atIso, 'qr-scan'), { loginQrAt: null });
   if (Object.keys(patch).length) store.updateAccount(acc.id, patch);
+  // 日志落在状态之后，避免排查时日志早于状态
+  if (refreshed) loginTtl.logRefresh(acc, 'qr-scan', store);
   const merge = await accountMerge.mergeDuplicates(acc.id);
   // 登录成功的话，稍等页面渲染完再自动补一次"昵称 + 头像"识别（不阻塞本次响应）
   if (login.state === 'logged_in' && !merge.merged) {
@@ -756,8 +858,9 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
     }, 2500);
   }
   res.json(Object.assign({ ok: true, reused: r.reused,
-    url: navigation ? navigation.url : target,
+    url: navigation?.url || target,
     ...(navigation ? { navigation } : {}), login, qrTab, home: homeNav }, accountMerge.responseFields(merge), {
+    ...(sessionExtensions ? { extensions: sessionExtensions } : {}),
     account: merge.account ? decorate(merge.account) : null,
   }));
 }));
@@ -765,7 +868,7 @@ app.post('/api/accounts/:id/open', wrap(async (req, res) => {
 app.post('/api/accounts/:id/close', wrap(async (req, res) => {
   const acc = store.getAccount(req.params.id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  const closed = await browser.close(acc.id);
+  const closed = await browser.close(acc.id, { force: true });
   store.addLog(acc.id, 'close', closed ? '关闭浏览器（环境状态已保存）' : '浏览器未在运行', 'info');
   res.json({ ok: true, closed });
 }));
@@ -794,7 +897,12 @@ app.get('/api/accounts/:id/login', wrap(async (req, res) => {
       patch.loginReason = login.reason || '';
     }
     if (login.profile) patch.platformProfile = login.profile;
+    /* 身份同步每 6s 轮询这里：从掉线变在线的那一刻就是「扫码登录成功」，
+     * 立刻把 24 小时计时重新开始（这是最准的扫码打点位置）。 */
+    const refreshed = loginTtl.shouldRefresh(acc, login);
+    if (refreshed) Object.assign(patch, loginTtl.refreshFields(new Date().toISOString(), 'qr-scan'), { loginQrAt: null });
     if (Object.keys(patch).length) store.updateAccount(acc.id, patch);
+    if (refreshed) loginTtl.logRefresh(acc, 'qr-scan', store);
     const merge = await accountMerge.mergeDuplicates(acc.id);
     res.json(Object.assign({ ok: true, login }, accountMerge.responseFields(merge), {
       account: merge.account ? decorate(merge.account) : null,
@@ -802,6 +910,16 @@ app.get('/api/accounts/:id/login', wrap(async (req, res) => {
   } finally {
     if (tempOpened) await browser.close(acc.id).catch(() => {});
   }
+}));
+
+// 手工确认「已经重新登录」：只把 24 小时计时重新开始，不替用户断言登录态
+// （登录态仍由扫码轮询 / 巡检复核写入，避免一句手工确认就把发布闸门打开）
+app.post('/api/accounts/:id/login-refresh', wrap(async (req, res) => {
+  const acc = store.getAccount(req.params.id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const updated = loginTtl.markRefresh(acc.id, { source: 'manual' });
+  if (!updated) return res.status(404).json({ ok: false, error: '账号不存在' });
+  res.json({ ok: true, account: decorate(updated) });
 }));
 
 // 识别登录身份：昵称 / 平台 ID / 头像（头像会下载到本地再返回）
@@ -843,7 +961,9 @@ app.post('/api/accounts/:id/fetch-search', wrap(async (req, res) => {
   const b = req.body || {};
   const q = String(b.q || b.keyword || '').trim();
   if (!q) return res.status(400).json({ ok: false, error: '请输入搜索关键词' });
-  const result = await searchAccount(acc, { q, maxPages: b.maxPages, limit: b.limit });
+  const result = collectEngine.get() === 'mediacrawler'
+    ? await mediaCrawler.searchAccount(acc, { q, maxPages: b.maxPages, limit: b.limit })
+    : await searchAccount(acc, { q, maxPages: b.maxPages, limit: b.limit });
   res.json(Object.assign({ ok: result.ok }, result));
 }));
 
@@ -948,6 +1068,7 @@ app.get('/api/ip-groups', (req, res) => {
 
 require('./lib/content-screenshot-routes').installContentScreenshotRoutes(app, { store, enqueueCollect });
 require('./lib/xccqc-live-routes').installXccqcLiveRoutes(app, wrap);
+require('./lib/content-panel-routes').installContentPanelRoutes(app, { store, wrap });
 
 // 单条内容详情（爆款列表点击展开用）
 app.get('/api/contents/:id', (req, res) => {
@@ -965,6 +1086,52 @@ app.get('/api/contents/:id', (req, res) => {
     account: acc ? decorate(acc) : null,
   });
 });
+
+/** 与前端「作品 / 分享链接」列同一口径：url / shareUrl 里至少有一个可用的 http(s) 链接。 */
+function contentHasUsableLink(c) {
+  for (const value of [c && c.url, c && c.shareUrl]) {
+    try {
+      if (['http:', 'https:'].includes(new URL(String(value)).protocol)) return true;
+    } catch (e) { /* 空值、脏值都按无链接处理 */ }
+  }
+  return false;
+}
+
+// 删除单条无链接记录：只删本地内容库记录，不动平台作品，也不碰任务历史。
+// 有作品链接或分享链接的记录一律拒绝——删除入口只用于清理「操作台上显示但没有链接」的行。
+app.delete('/api/contents/:id', wrap((req, res) => {
+  const d = store.load();
+  const c = (d.contents || []).find((x) => x.id === req.params.id);
+  if (!c) return res.status(404).json({ ok: false, error: '内容不存在或已被删除' });
+  if (contentHasUsableLink(c)) {
+    return res.status(409).json({ ok: false, code: 'HAS_LINK', error: '这条记录已有作品链接或分享链接，不能按无链接记录删除' });
+  }
+  const removed = store.deleteContents([c.id]);
+  console.log('[content] 已删除无链接记录', c.id, c.platform || '', c.title || '');
+  res.json({ ok: true, id: c.id, removed: removed.length });
+}));
+
+app.post('/api/contents/delete', wrap((req, res) => {
+  const body = req.body || {};
+  const ids = Array.isArray(body.ids)
+    ? [...new Set(body.ids.map((value) => String(value || '').trim()).filter(Boolean))]
+    : [];
+  if (!ids.length) return res.status(400).json({ ok: false, error: '请提供要删除的内容 id' });
+  if (ids.length > 5000) return res.status(400).json({ ok: false, error: '一次最多删除 5000 条记录' });
+  const d = store.load();
+  const byId = new Map((d.contents || []).map((c) => [c.id, c]));
+  const removable = [];
+  const skipped = [];
+  for (const id of ids) {
+    const c = byId.get(id);
+    if (!c) skipped.push({ id, reason: '记录不存在或已被删除' });
+    else if (contentHasUsableLink(c)) skipped.push({ id, reason: '已有作品链接或分享链接' });
+    else removable.push(id);
+  }
+  const removed = removable.length ? store.deleteContents(removable) : [];
+  console.log('[content] 批量删除无链接记录', removed.length, '条', skipped.length ? `跳过 ${skipped.length} 条` : '');
+  res.json({ ok: true, removed: removed.length, skipped });
+}));
 
 app.get('/api/contents', (req, res) => {
   const rows = store.listContents({
@@ -1074,17 +1241,24 @@ app.get('/api/logs', (req, res) => {
 const multer = require('multer');
 const { runJob, PARSE_MODE } = require('./lib/publish');
 const { confirmItem } = require('./lib/job-finalize');
+/* 任务语义 / 检查点 / 校验报告 / 平台能力 / 账号租约：分发接口与核验接口共用同一份词表，
+ * 绝不在路由里各自硬编码 'success' 这类字符串。 */
+const jobStatus = require('./lib/job-status');
+const jobCheckpoint = require('./lib/job-checkpoint');
+const jobReconcile = require('./lib/job-reconcile');
+const jobValidation = require('./lib/job-validation');
+const platformCapability = require('./lib/platform-capability');
+const accountLease = require('./lib/account-lease');
 /* 分步断点：阶段定义与白名单来自同一个纯逻辑模块，前后端共用一份（预览接口把它吐出给前端渲染下拉） */
 const publishStages = require('./lib/publish-stages');
 // 作废任务清理（POST /api/jobs/purge + scripts/purge-void-jobs.js 共用同一份逻辑）
 const jobPurge = require('./lib/job-purge');
-// 收件箱「清理冗余素材」（POST /api/inbox/purge）：同样是 plan/apply 分离 + dry-run 优先
-const inboxPurge = require('./lib/inbox-purge');
+const jobCancel = require('./lib/job-cancel');
 
 const UPLOAD_DIR = path.join(store.DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const phoneHub = require('./lib/phone-hub').createPhoneHub({ store, uploadDir: UPLOAD_DIR });
-require('./lib/phone-routes').registerPhoneRoutes(app, phoneHub, wrap);
+require('./lib/phone-routes').registerPhoneRoutes(app, phoneHub, wrap, uploadFields);
 const uploadLifecycle = require('./lib/upload-lifecycle').createUploadLifecycle({
   uploadDir: UPLOAD_DIR,
   isReferenced: filename => uploadCleanup.references().has(path.resolve(filename).toLowerCase()),
@@ -1131,7 +1305,7 @@ app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '1h', setHeaders: uploa
 // 账号头像（识别登录身份时下载到本地，避免平台 CDN 防盗链导致裂图）
 const AVATAR_DIR = path.join(store.DATA_DIR, 'avatars');
 fs.mkdirSync(AVATAR_DIR, { recursive: true });
-app.use('/avatars', express.static(AVATAR_DIR, { maxAge: '1h' }));
+app.use('/avatars', express.static(AVATAR_DIR, { maxAge: '1h', setHeaders: uploadSafety.staticInlineHeaders }));
 
 // multipart 的文件名按 latin1 解码，中文会变乱码；能还原就还原
 function fixOriginalName(name) {
@@ -1145,6 +1319,9 @@ function fixOriginalName(name) {
   return name;
 }
 
+const ARTICLE_COVER_SLOTS = ['main', 'portrait'];
+const ARTICLE_COVER_PLATFORMS = PLATFORMS.filter(p => p.publish && p.publish.article).map(p => p.id);
+const articleCoverField = (platform, slot) => 'articleCover_' + platform + '_' + slot;
 const multipartFields = upload.fields([
   { name: 'video', maxCount: 1 },
   { name: 'cover', maxCount: 1 },
@@ -1152,6 +1329,7 @@ const multipartFields = upload.fields([
   { name: 'coverPortrait', maxCount: 1 },
   { name: 'coverLandscape', maxCount: 1 },
   { name: 'images', maxCount: 20 }, // 图文分发：一次最多 20 张
+  ...ARTICLE_COVER_PLATFORMS.flatMap(platform => ARTICLE_COVER_SLOTS.map(slot => ({ name: articleCoverField(platform, slot), maxCount: 1 }))),
 ]);
 
 const COVER_FIELDS = { portrait: 'coverPortrait', landscape: 'coverLandscape' };
@@ -1165,7 +1343,23 @@ function uploadFields(req, res, next) {
       uploadLifecycle.cleanupPreview(req); uploadLifecycle.complete(req);
       return res.status(error.status || 400).json({ ok: false, error: error.message });
     }
-    uploadSafety.validateUploads(req).then(() => require('./lib/image-upload').normalizeImageUploads(req)).then(() => {
+    uploadSafety.validateUploads(req).then(result => {
+      // 按真实字节改名后，生命周期里登记的仍是旧路径：先移交所有权，再做缩图/入库
+      const corrected = (result && result.corrected) || [];
+      for (const item of corrected) {
+        if (!uploadLifecycle.adoptRename(req, item.fromPath, item.toPath)) {
+          console.warn('[upload] 格式归一化后未能移交临时文件所有权：' + path.basename(item.toPath));
+        }
+      }
+      if (corrected.length) {
+        console.log('[upload] 已按真实内容归一化格式：' +
+          corrected.map(item => `${item.field}:${item.from || '无扩展名'}→${item.to}`).join('，'));
+      }
+      // 正文配图统一化后是全新的文件，所有权需要从原文件移交给调用方登记的 lifecycle
+      return require('./lib/image-upload').normalizeImageUploads(req, undefined, {
+        adoptRename: (request, from, to) => uploadLifecycle.adoptRename(request, from, to),
+      });
+    }).then(() => {
       uploadLifecycle.complete(req); next();
     }).catch(error => {
       uploadLifecycle.cleanupPreview(req); uploadLifecycle.complete(req);
@@ -1181,6 +1375,7 @@ function fileInfo(file) {
     sizeMB: Math.round((file.size / 1048576) * 10) / 10,
     path: file.path,
     ...(file.imageResize ? { imageResize: file.imageResize } : {}),
+    ...(file.imageNormalize ? { imageNormalize: file.imageNormalize } : {}),
   };
 }
 
@@ -1189,7 +1384,28 @@ function pickFile(req, field) {
   return Array.isArray(rows) && rows.length ? rows[0] : null;
 }
 
-const wordUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1, fields: 0 },
+/* 批次台（发布批次小窗）：批次 CRUD、视频/封面落盘、海报、链接校验。
+ * 复用上面的 uploadFields，素材字节校验/格式归一化与分发链完全同一套。 */
+const batchRoutes = require('./lib/batch-routes').installBatchRoutes(app, {
+  store,
+  uploadFields,
+  pickFile,
+  fileInfo,
+  wrap,
+  collectEngine,
+  mediaCrawler,
+});
+
+/* 微信本机素材（原图 / 原视频）：只读扫描 xwechat_files，DAT 本地解密，
+ * 可以导出到 data/wechat-inbox，也可以直接建成发布批次。
+ * 传 batches 进去是为了「导入批次台」复用同一个 store（saveAsset 会搬文件，别开第二份）。 */
+const wechatMedia = require('./lib/wechat-media-routes').installWechatMediaRoutes(app, {
+  wrap,
+  dataDir: store.DATA_DIR,
+  batches: batchRoutes.batches,
+});
+
+const wordUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024, files: 1, fields: 0 },
   fileFilter(req, file, cb) {
     cb(/\.docx?$/i.test(fixOriginalName(file.originalname)) ? null : Object.assign(new Error('请选择Word文档（.docx）'), { status: 415 }), true);
   },
@@ -1197,7 +1413,7 @@ const wordUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize:
 app.post('/api/article/import-word', (req, res, next) => {
   wordUpload(req, res, error => {
     if (error) return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : error.status || 400).json({ ok: false,
-      error: error.code === 'LIMIT_FILE_SIZE' ? 'Word文档不能超过25MB，请拆分后导入' : error.message });
+      error: error.code === 'LIMIT_FILE_SIZE' ? 'Word文档不能超过100MB，请拆分后导入' : error.message });
     next();
   });
 }, wrap(async (req, res) => {
@@ -1234,6 +1450,36 @@ function mediaInfo(file, role, client) {
     format: d.format,
     probed: d.source,
   });
+}
+
+// Article covers have independent crops for each platform and display slot.
+// Read only actual multipart/cache files; never accept a client-supplied path.
+function articleCoversForRequest(req, accountIds) {
+  const selected = new Set(accountIds.map(id => store.getAccount(id)?.platform).filter(Boolean));
+  const covers = {};
+  for (const platform of ARTICLE_COVER_PLATFORMS) {
+    if (!selected.has(platform)) continue;
+    for (const slot of ARTICLE_COVER_SLOTS) {
+      const file = pickFile(req, articleCoverField(platform, slot));
+      if (!file) continue;
+      const info = mediaInfo(file, 'cover', null);
+      if (info) {
+        // Policy limits use exact bytes, rather than the rounded UI summary.
+        const format = String(info.format || '').toLowerCase();
+        (covers[platform] ||= {})[slot] = { ...info, sizeMB: file.size / 1048576,
+          mimeType: /^(jpg|jpeg)$/.test(format) ? 'image/jpeg' : format ? 'image/' + format : '' };
+      }
+    }
+  }
+  return covers;
+}
+
+function articleCoverErrors(covers) {
+  const policy = require('./public/article-cover');
+  return Object.entries(covers).flatMap(([platform, slots]) => policy.assess(platform, slots).slots
+    .filter(slot => slot.present && ['oversize', 'undersize', 'unreadable', 'unsupported'].includes(slot.state))
+    .map(slot => ({ platform, slot: slot.id, state: slot.state,
+      message: (getPlatform(platform)?.name || platform) + '的' + slot.label + '不符合已确认的封面尺寸、格式或体积要求，请在操作台重新选择或裁剪' })));
 }
 
 /**
@@ -1329,7 +1575,7 @@ function parseCoverRoute(raw) {
 
 /** 校验失败时清掉本次上传的临时文件，避免素材目录堆垃圾 */
 function discardUploads(req) {
-  for (const field of ['video', 'cover', 'coverPortrait', 'coverLandscape', 'images']) {
+  for (const field of Object.keys(req.files || {})) {
     const rows = (req.files && req.files[field]) || [];
     for (const f of rows) {
       if (!f || !f.path) continue;
@@ -1388,15 +1634,18 @@ function parseTopicsInput(raw) {
 }
 
 /**
- * 创作声明：只接受白名单里的值，其余一律当「未设置」。
- * 绝不在这里给默认值 —— 工具替用户声明「无需声明 / 原创」属于虚假声明，
- * 详见 lib/declaration.js 顶部与 lib/yiche-form.js#configOf。
+ * 创作声明接受白名单值。按用户指定，空值默认「无需声明」。
  */
 function normalizeDeclaration(raw) {
   const v = String(raw == null ? '' : raw).trim();
-  if (!v) return '';
+  if (!v) return '无需声明';
   const { OPTIONS } = require('./lib/declaration');
   return OPTIONS.indexOf(v) >= 0 ? v : '';
+}
+
+function normalizeCopyright(raw) {
+  const value = String(raw == null ? '' : raw).trim();
+  return value === '非原创' ? value : '原创';
 }
 
 /** 预览用的内容适配：优先走 lib/adapt.js，模块缺失或抛错时退回原始文案 */
@@ -1499,343 +1748,6 @@ app.post('/api/accounts/detect', wrap(async (req, res) => {
 // `npm run sniff -- <accountId> [url]`（scripts/sniff.js，直接调 lib/browser）。
 
 // 分发预演：只算"每个平台会变成什么样"，不启动浏览器
-/* ================= 待发布收件箱 =================
-   素材由人在小程序里手动选择文件后提交，落进收件箱；页面确认后再走 /api/distribute/run。
-   这里只负责收取、编辑、丢弃；发布动作复用现有分发链路，不重复实现。 */
-
-function inboxFileInfo(file) {
-  if (!file) return null;
-  return {
-    name: fixOriginalName(file.originalname) || file.filename,
-    sizeMB: Math.round((file.size / 1048576) * 10) / 10,
-    path: file.path,
-    url: '/uploads/' + path.basename(file.path),
-    ...(file.imageResize ? { imageResize: file.imageResize } : {}),
-  };
-}
-
-// A retry may upload the same thumbnail again. Keep referenced files and remove only this request's unused copies.
-function discardUnusedInboxUploads(req, item) {
-  const retained = new Set();
-  for (const file of [item.video, item.cover, ...(item.images || [])].filter(Boolean)) {
-    for (const filename of [file.path, file.imageResize?.originalPath].filter(Boolean)) retained.add(path.resolve(filename));
-  }
-  for (const file of Object.values(req.files || {}).flat()) {
-    for (const filename of [file.path, file.imageResize?.originalPath].filter(Boolean)) {
-      const resolved = path.resolve(filename);
-      if (path.dirname(resolved) !== path.resolve(UPLOAD_DIR) || retained.has(resolved)) continue;
-      try { fs.unlinkSync(resolved); } catch (e) {}
-    }
-  }
-}
-
-/** 「视频未落盘 / 图片本地没有」这类提示只用于进度展示，不该混进正文 */
-const { stripMediaNotes } = require('./lib/inbox-media');
-
-function parseMediaHint(raw) {
-  if (!raw) return {};
-  try {
-    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return obj && typeof obj === 'object' ? obj : {};
-  } catch (e) {
-    return {};
-  }
-}
-
-app.get('/api/inbox', (req, res) => {
-  const rows = store.listInbox({
-    status: req.query.status,
-    sourceChat: req.query.sourceChat,
-    limit: Math.min(Number(req.query.limit) || 200, 500),
-  });
-  res.json({
-    ok: true,
-    total: rows.length,
-    pending: rows.filter((x) => x.status === 'pending').length,
-    items: rows,
-  });
-});
-
-/* ---------- 收件箱接收状态：仅手动上传 ----------
-   微信聊天记录的自动采集（启动/定时/转发触发/按日期回补）已整体移除，
-   这里只剩「最近一次手动上传」的接收记录，不再有任何扫描或采集入口。 */
-const wechatSync = () => require('./lib/wechat-sync');
-
-app.get('/api/wechat-sync', (req, res) => {
-  try {
-    res.json({ ok: true, sync: wechatSync().status() });
-  } catch (e) {
-    console.error('[api] 读取素材接收状态失败：' + (e && e.message));
-    res.status(500).json({ ok: false, error: e.message });
-  }
-});
-
-// 自动采集相关入口统一显式拒绝，避免旧页面/旧脚本以为还能触发采集
-function wechatAutoSyncRemoved(res) {
-  return res.status(410).json({
-    ok: false,
-    code: 'WECHAT_AUTO_SYNC_REMOVED',
-    error: '微信聊天记录自动采集已移除：请在小程序里手动选择目标文件后提交上传',
-  });
-}
-
-app.post('/api/wechat-sync/run', (req, res) => wechatAutoSyncRemoved(res));
-app.get('/api/wechat-sync/chats', (req, res) => wechatAutoSyncRemoved(res));
-app.patch('/api/wechat-sync', (req, res) => wechatAutoSyncRemoved(res));
-
-app.get('/api/inbox/:id', (req, res) => {
-  const item = store.getInboxItem(req.params.id);
-  if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  res.json({ ok: true, item });
-});
-
-// 收件箱唯一入口：小程序里手动选择文件后提交（multipart）。
-// 手动上传没有微信消息 ID，这里生成一个唯一值；带上 uploadId 时沿用它，方便客户端重试去重。
-// 建档之后的处理（去重合并、编辑、选账号、分发）与改造前完全一致。
-app.post('/api/inbox', uploadFields, wrap(async (req, res) => {
-  const b = req.body || {};
-  // sourceMsgId 只由微信采集端提供；小程序手动上传带的是 uploadId（可选，用于重试去重）
-  const explicitMsgId = String(b.sourceMsgId || '').trim();
-  const uploadId = String(b.uploadId || '').trim();
-  const manualUpload = !explicitMsgId;
-  const sourceMsgId = explicitMsgId || uploadId
-    || 'manual-' + Date.now() + '-' + require('crypto').randomBytes(4).toString('hex');
-
-  const sourceChatHash = String(b.sourceChatHash || '');
-  const existing = store.findInboxItem(sourceChatHash, sourceMsgId);
-  if (existing) {
-    if (['wechat', 'manual'].includes(existing.source) && !['pending', 'editing'].includes(existing.status)) {
-      discardUnusedInboxUploads(req, existing);
-      return res.json({ ok: true, duplicate: true, item: existing });
-    }
-    // 旧条目落库时视频可能还没落盘；这次采到了就把它补进去，不用重新建条目
-    const upVideo = inboxFileInfo(pickFile(req, 'video'));
-    const upCover = inboxFileInfo(pickFile(req, 'cover'));
-    const upImages = (req.files && req.files.images ? req.files.images : []).map(inboxFileInfo);
-    const ups = {};
-    const hints = parseMediaHint(b.mediaHint);
-    const nextHints = Object.assign({}, existing.mediaHint, hints);
-    // Replace only an untouched old record-card placeholder after its contents become readable.
-    const wasForwardPlaceholder = existing.mediaHint?.forward?.pending ||
-      (!existing.mediaHint?.forward && existing.contentType === 'article' && existing.desc === existing.title);
-    if (hints.forward && !hints.forward.pending && wasForwardPlaceholder && existing.status === 'pending' &&
-        !existing.video && !(existing.images || []).length) {
-      ups.title = String(b.title || '').slice(0, 200);
-      ups.desc = stripMediaNotes(String(b.desc || '')).slice(0, 20000);
-      ups.topics = parseTopicsInput(b.topics);
-      ups.contentType = ['article', 'imageText'].includes(b.contentType) ? b.contentType : 'video';
-      ups.messageText = String(b.messageText || '').slice(0, 20000);
-      ups.note = String(b.notes || '').slice(0, 2000);
-    }
-    if (upVideo && !existing.video) {
-      ups.video = upVideo;
-      ups.contentType = 'video';
-    }
-    if (existing.source === 'wechat') {
-      const { imageId, betterImage, mergeImages } = require('./lib/inbox-images');
-      const merged = mergeImages(existing.images, upImages, existing.mediaHint, hints);
-      if (hints.forward && Array.isArray(hints.imageOrder)) {
-        const order = new Map(hints.imageOrder.map((id, index) => [id, index]));
-        merged.sort((a, b) => (order.get(imageId(a)) ?? Infinity) - (order.get(imageId(b)) ?? Infinity));
-      }
-      if (hints.imageUpgrade && existing.mediaHint?.imageChecked) {
-        const oldPending = existing.mediaHint.imageUpgrade?.messageIds || [];
-        const remaining = (hints.imageUpgrade.messageIds || []).filter(id => !(existing.images || []).some(image =>
-          imageId(image) === id && !oldPending.includes(id) && merged.includes(image)));
-        if (remaining.length) nextHints.imageUpgrade = { messageIds: remaining };
-        else delete nextHints.imageUpgrade;
-      }
-      if (merged.length !== (existing.images || []).length || merged.some((image, i) => image !== existing.images[i])) ups.images = merged;
-      const followsDefaultCover = hints.forward && hints.coverMessageId &&
-        imageId(existing.cover) === existing.mediaHint?.coverMessageId && hints.coverMessageId !== existing.mediaHint.coverMessageId;
-      if (upCover && (!existing.cover || followsDefaultCover || (imageId(upCover) && imageId(upCover) === imageId(existing.cover) &&
-          betterImage(existing.cover, upCover, existing.mediaHint, hints)))) ups.cover = upCover;
-      // A previously selected cover follows the upgraded image only when its message UID matches.
-      if (!ups.cover && existing.cover && imageId(existing.cover)) {
-        const replacement = merged.find(image => imageId(image) === imageId(existing.cover));
-        if (replacement && betterImage(existing.cover, replacement, existing.mediaHint, hints)) ups.cover = replacement;
-      }
-      if (hints.imageChecked && !hints.imageUpgrade) delete nextHints.imageUpgrade;
-      if (hints.forward && !hints.coverPending) delete nextHints.coverPending;
-      if (JSON.stringify(nextHints) !== JSON.stringify(existing.mediaHint || {})) ups.mediaHint = nextHints;
-    } else {
-      if (upCover && !existing.cover) ups.cover = upCover;
-      if (upImages.length && !(existing.images || []).length) ups.images = upImages;
-    }
-    if (Object.keys(ups).length) {
-      if (ups.desc === undefined) ups.desc = stripMediaNotes(existing.desc);
-      if (ups.note === undefined) ups.note = [stripMediaNotes(existing.note), ...require('./lib/inbox-media').mediaNotes(b.notes)].filter(Boolean).join('\n');
-      ups.mediaHint = nextHints;
-      if (ups.video || existing.video) delete ups.mediaHint.video;
-      const upgraded = store.updateInboxItem(existing.id, ups);
-      discardUnusedInboxUploads(req, upgraded);
-      store.addLog('', 'inbox.receive', '已更新素材：' + (upgraded.title || upgraded.id), 'info');
-      return res.json({ ok: true, duplicate: true, upgraded: true, item: upgraded });
-    }
-    discardUnusedInboxUploads(req, existing);
-    return res.json({ ok: true, duplicate: true, item: existing });
-  }
-
-  const rawType = String(b.contentType || 'video').trim();
-  const contentType = rawType === 'imageText' || rawType === 'article' ? rawType : 'video';
-  const images = (req.files && req.files.images ? req.files.images : []).map(inboxFileInfo);
-
-  const desc = stripMediaNotes(String(b.desc || '')).slice(0, 20000);
-  const articleBlocks = requestArticleBlocks(req, images, desc);
-  const item = store.createInboxItem({
-    source: String(b.source || (manualUpload ? 'manual' : 'wechat')),
-    sourceChat: String(b.sourceChat || (manualUpload ? '手动上传' : '')),
-    sourceChatHash,
-    sourceMsgId,
-    receivedAt: String(b.receivedAt || '') || new Date().toISOString(),
-    contentType,
-    title: String(b.title || '').slice(0, 200),
-    // 采集端已经不再把提示写进正文；这里再兜一次，兼容旧版脚本推上来的数据
-    desc,
-    articleBlocks,
-    topics: parseTopicsInput(b.topics),
-    video: inboxFileInfo(pickFile(req, 'video')),
-    cover: inboxFileInfo(pickFile(req, 'cover')),
-    images,
-    messageText: String(b.messageText || '').slice(0, 20000),
-    links: String(b.links || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 20),
-    accountIds: parseAccountIds(b.accountIds),
-    note: String(b.notes || b.note || '').slice(0, 2000),
-    mediaHint: parseMediaHint(b.mediaHint),
-  });
-
-  wechatSync().noteUpload([item], { source: item.source });
-  store.addLog('', 'inbox.receive', '收到待发布内容：' + (item.title || item.sourceChat || item.id), 'info');
-  res.json({ ok: true, item });
-}));
-
-// 人工编辑；只允许改白名单字段（store 层已做过滤）
-app.patch('/api/inbox/:id', wrap(async (req, res) => {
-  const patch = req.body || {};
-  const current = store.getInboxItem(req.params.id);
-  if (!current) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  if (patch.articleBlocks !== undefined || current.articleBlocks) {
-    patch.articleBlocks = requestArticleBlocks(req, patch.images || current.images || [], patch.desc ?? current.desc,
-      patch.articleBlocks === undefined ? current.articleBlocks : patch.articleBlocks);
-  }
-  if (patch.topics !== undefined) patch.topics = parseTopicsInput(patch.topics);
-  if (patch.accountIds !== undefined) patch.accountIds = parseAccountIds(patch.accountIds);
-  const item = store.updateInboxItem(req.params.id, patch);
-  if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  res.json({ ok: true, item });
-}));
-
-// 补素材：条目建好之后又补了视频/图片，走这里补进去（同时清掉「未落盘」提示）
-app.post('/api/inbox/:id/media', uploadFields, wrap(async (req, res) => {
-  const item = store.getInboxItem(req.params.id);
-  if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  if (item.status === 'submitted' || item.status === 'discarded') {
-    return res.status(409).json({ ok: false, error: '条目已提交或已丢弃，不再补素材' });
-  }
-
-  const video = inboxFileInfo(pickFile(req, 'video'));
-  const cover = inboxFileInfo(pickFile(req, 'cover'));
-  const images = (req.files && req.files.images ? req.files.images : []).map(inboxFileInfo);
-
-  const hint = Object.assign({}, item.mediaHint || {});
-  const patch = {};
-  if (video) {
-    patch.video = video;
-    if (item.contentType !== 'video') patch.contentType = 'video';
-    delete hint.video;
-  }
-  if (cover) patch.cover = cover;
-  if (images.length) patch.images = (item.images || []).concat(images);
-  if (video || images.length) {
-    patch.mediaHint = hint;
-    patch.desc = stripMediaNotes(item.desc);
-    patch.note = stripMediaNotes(item.note);
-  }
-
-  const updated = store.updateInboxItem(req.params.id, patch);
-  if (video || images.length) {
-    store.addLog('', 'inbox.media', '已补齐素材：' + (updated.title || updated.id), 'info');
-  }
-  res.json({ ok: true, item: updated, filled: { video: !!video, images: images.length } });
-}));
-
-// 丢弃走 PATCH /api/inbox/:id { status:'discarded' }（前端 public/inbox.js 就是这条），
-// 单独的 POST /api/inbox/:id/discard 无人调用，已删除。
-app.delete('/api/inbox/:id', wrap(async (req, res) => {
-  const item = store.getInboxItem(req.params.id);
-  if (!item) return res.status(404).json({ ok: false, error: '收件箱条目不存在' });
-  // Files may also belong to task history or another draft. The retention worker
-  // checks all current references before eventually removing unused material.
-  store.deleteInboxItem(req.params.id);
-  res.json({ ok: true });
-}));
-
-/**
- * 清理冗余素材：先 dry-run 报数量，确认之后才真删。
- * 四个口径：used（已提交/已丢弃）、stale（过期待确认）、duplicate（重复素材）、orphan（无引用文件）。
- * - scopes 缺省 = 四个全开；显式 [] = 一个都不开（返回全零）
- * - dryRun 默认 true，必须显式 { dryRun:false } 才真删 —— 防误触
- * - 有任务在跑/排队时 409：清理会摘掉引擎正在回写的收件箱记录
- * - protectIds：已同步到分发页、还没提交的素材 id，所有口径一律跳过
- */
-app.post('/api/inbox/purge', wrap(async (req, res) => {
-  const body = req.body || {};
-  const scopes = body.scopes === undefined
-    ? inboxPurge.SCOPES.slice()
-    : (Array.isArray(body.scopes) ? body.scopes.map(String) : [String(body.scopes)]).filter(Boolean);
-  const unknown = scopes.filter((scope) => !inboxPurge.SCOPES.includes(scope));
-  if (unknown.length) {
-    return res.status(400).json({
-      ok: false, code: 'BAD_SCOPE',
-      error: '未知的清理范围：' + unknown.join('、') + '（只支持 ' + inboxPurge.SCOPES.join(' / ') + '）',
-    });
-  }
-  // staleDays 夹逼到 1..365：0 天会把今天的待处理条目也当过期，太长的天数等于不清理
-  const rawDays = body.staleDays == null || body.staleDays === '' ? NaN : Number(body.staleDays);
-  const staleDays = Number.isFinite(rawDays)
-    ? Math.min(365, Math.max(1, Math.round(rawDays)))
-    : inboxPurge.DEFAULT_STALE_DAYS;
-  // 与 /api/jobs/purge 同口径：只把真正在跑/排队的算 busy，scheduled 不算
-  const busy = (store.load().jobs || [])
-    .filter((job) => jobPurge.ACTIVE_STATUS.includes(job.status) && job.status !== 'scheduled');
-  if (busy.length) {
-    return res.status(409).json({
-      ok: false, code: 'BUSY',
-      error: '还有 ' + busy.length + ' 个任务在执行或排队，等它们结束后再清理（清理会摘掉正在回写的收件箱记录）',
-    });
-  }
-  const dryRun = body.dryRun !== false;
-  const protectIds = Array.isArray(body.protectIds) ? body.protectIds.map(String) : [];
-  const plan = inboxPurge.planInboxPurge(store.load(), { scopes, uploadDir: UPLOAD_DIR, staleDays, protectIds });
-  const summary = {
-    ok: true,
-    dryRun,
-    scopes: plan.scopes,
-    staleDays: plan.staleDays,
-    items: plan.items.length,
-    itemIds: plan.itemIds,
-    byReason: plan.byReason,
-    files: plan.files.length,
-    bytes: plan.bytes,
-    freedHuman: plan.freedHuman,
-    orphanFiles: plan.orphanFiles,
-    sample: plan.items.slice(0, 10).map((item) => item.title || item.id),
-  };
-  if (dryRun) return res.json(summary);
-  const result = inboxPurge.applyInboxPurge(store, plan);
-  console.log('[inbox-purge] scopes=' + plan.scopes.join(',') + ' 删除条目 ' + result.removedItems + ' 条 / 素材文件 ' +
-    result.removedFiles + ' 个 / 释放 ' + inboxPurge.humanSize(result.freedBytes));
-  res.json({
-    ...summary,
-    items: result.removedItems,
-    files: result.removedFiles,
-    bytes: result.freedBytes,
-    freedHuman: inboxPurge.humanSize(result.freedBytes),
-    // 执行阶段跳过的（越界/命名不符/不是实体文件）一起回给调用方
-    errors: result.errors.slice(0, 20),
-  });
-}));
-
 const previewMediaCache = require('./lib/preview-media').createPreviewMediaCache();
 
 app.post('/api/distribute/media', uploadFields, wrap(async (req, res) => {
@@ -1863,6 +1775,12 @@ function previewUploads(req, res, next) {
   req.files = files; next();
 }
 
+// 阶段定义（唯一数据源是 lib/publish-stages.js）：任务详情里的阶段痕迹、「停在哪一步」
+// 都读这里显示中文名，前端不再复制一份顺序表 —— 复制就会漂移。
+app.get('/api/distribute/stages', (req, res) => {
+  res.json({ ok: true, stages: publishStages.STAGE_DEFS });
+});
+
 app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
   const b = req.body || {};
   const accountIds = parseAccountIds(b.accountIds);
@@ -1886,11 +1804,13 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
     title: String(b.title || ''),
     desc: String(b.desc || ''),
     topics: parseTopicsInput(b.topics),
-    // 创作声明 / 版权：不填就是空，发布链会发现「未填完整」并转人工，不替用户猜
+    // 用户指定的默认值为「无需声明 / 原创」。
     declaration: normalizeDeclaration(b.declaration),
+    copyright: normalizeCopyright(b.copyright),
     cover: fileInfo(coverFile) || media.cover || null,
     covers: media.hasCovers ? media.covers : null,
     coverRoute: media.route,
+    articleCovers: contentType === 'article' ? articleCoversForRequest(req, accountIds) : {},
     images,
     articleBlocks,
   };
@@ -1926,7 +1846,8 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
       continue;
     }
     // 这个平台实际会用哪张封面：预览卡片上要看到和真正执行时一致的东西
-    const picked = media.hasCovers ? coverResolve.resolve(media.covers, platform.id, media.route) : null;
+    const articleCover = contentType === 'article' && content.articleCovers[platform.id]?.main;
+    const picked = articleCover ? { cover: articleCover, slot: '', fallback: false } : media.hasCovers ? coverResolve.resolve(media.covers, platform.id, media.route, media.video) : null;
     // 内容形态能力：不支持的平台不给"换个文案就能发"的错觉，直接标成不支持
     const contentSupported = supportsContentType(platform, contentType);
     const adapted = adaptForPreview(
@@ -1967,7 +1888,8 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
       topics: adapted.topics,
       cover: picked && picked.cover ? picked.cover : adapted.cover,
       coverSlot: picked ? picked.slot : '',
-      coverSlotName: picked && picked.slot ? coverResolve.SLOT_META[picked.slot].name : '',
+      coverSlotName: articleCover ? '文章主封面' : picked && picked.slot ? coverResolve.SLOT_META[picked.slot].name : '',
+      articleCovers: contentType === 'article' ? content.articleCovers[platform.id] || {} : undefined,
       coverFallback: picked ? picked.fallback : false,
       images: adapted.images || null,
       limits: adapted.limits || null, // 前端据此显示「x / 上限」字数
@@ -2003,6 +1925,7 @@ app.post('/api/distribute/preview', previewUploads, wrap(async (req, res) => {
     items,
     articleBlocks,
     syncPlan,
+    articleCovers: content.articleCovers,
   });
 }));
 
@@ -2016,12 +1939,31 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   const contentType = rawType === 'imageText' || rawType === 'article' ? rawType : 'video';
   const contentLabel = CONTENT_TYPE_LABELS[contentType] || '视频';
 
+  /* 目标（goal）与运行方式（executionMode）在建任务前就定下来 —— 后面的账号能力闸要用。
+   * goal 兼容旧的 mode（confirm → upload，auto → submit），旧前端不传 goal 时行为不变。
+   * 后台任务使用虚拟显示器上的有头窗口，兼容旧客户端传入的 headless。 */
+  const executionMode = require('./lib/browser-display').executionMode(String(b.executionMode || '').trim());
+  if (!['virtual-display', 'headed'].includes(executionMode)) {
+    return res.status(400).json({ ok: false, error: '不支持的运行方式：' + executionMode + '（支持 virtual-display / headed）' });
+  }
+  const requestedGoalRaw = String(b.goal || b.mode || 'fill').trim();
+  const goal = jobStatus.normalizeGoal(requestedGoalRaw);
+  if (!goal) {
+    return res.status(400).json({ ok: false, error: '不支持的目标：' + requestedGoalRaw + '（可选 preview / upload / submit）' });
+  }
+  // 引擎仍按 mode 分支（publish.js 暂不改），goal 是新语义，mode 是引擎入参，两者由词表映射
+  const mode = jobStatus.modeForGoal(goal);
+
   // 内容形态能力：不支持的平台在建任务前就剔除（例：视频号不能发图文）。
   // 全部不支持时直接拒绝，避免建出一个注定失败的任务；账号已删除的保持原样（仍会记进任务）。
   // 专有平台（星车场）再多一道闸：全局开关或平台勾选任一关着，同样在建任务前剔除 ——
   // 前端已经隐藏了它们，这里是防"手改请求/旧页面缓存"绕过前端的服务端兜底。
   const skippedAccounts = [];
   const proprietarySkipped = [];
+  /* 能力提示（不拦任务）：走 API 通道的专有平台（星车场）本来就不经过浏览器上传，
+   * 它照样能发，只是不能算「无头浏览器上传」。这种情况只提示，不能拒绝 ——
+   * 真正该拦的是"结构上没有发布适配"（capability.supported === false），那个在上面已剔除。 */
+  const capabilityWarnings = [];
   const accountIds = requestedAccountIds.filter((accId) => {
     const acc = store.getAccount(accId);
     const platform = acc ? getPlatform(acc.platform) : null;
@@ -2035,15 +1977,40 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
       });
       return false;
     }
-    if (!platform || supportsContentType(platform, contentType)) return true;
-    skippedAccounts.push({
-      accountId: accId,
-      accountName: accountDisplayName(acc),
-      platform: platform.id,
-      platformName: platform.name,
-      reason: `不支持${contentLabel}`,
-    });
-    return false;
+    if (!platform) return true; // 账号已删除 / 未知平台：保持原样，仍会记进任务
+    if (!supportsContentType(platform, contentType)) {
+      skippedAccounts.push({
+        accountId: accId,
+        accountName: accountDisplayName(acc),
+        platform: platform.id,
+        platformName: platform.name,
+        reason: `不支持${contentLabel}`,
+      });
+      return false;
+    }
+    const cap = platformCapability.of(acc.platform, contentType);
+    if (!cap.supported) {
+      skippedAccounts.push({
+        accountId: accId,
+        accountName: accountDisplayName(acc),
+        platform: platform.id,
+        platformName: platform.name,
+        reason: cap.reason || `没有${contentLabel}发布适配`,
+      });
+      return false;
+    }
+    if (cap.capabilities.headlessUpload === 'unsupported' && executionMode === 'virtual-display') {
+      capabilityWarnings.push({
+        accountId: accId,
+        accountName: accountDisplayName(acc),
+        platform: platform.id,
+        platformName: platform.name,
+        capability: 'headlessUpload',
+        state: cap.capabilities.headlessUpload,
+        message: `${platform.name}${cap.reason ? '：' + cap.reason : '不走浏览器上传'}，本次按该平台的接口通道执行`,
+      });
+    }
+    return true;
   });
   if (!accountIds.length) {
     discardUploads(req);
@@ -2071,17 +2038,9 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
     store.addLog('', 'distribute', `已自动跳过 ${skippedAccounts.length} 个不支持${contentLabel}的账号`, 'info');
   }
 
-  if (platformSync.checking(accountIds)) return res.status(409).json({ ok: false, error: '正在查询所选账号同步关系，请等待查询完成后发送' });
+  // 同步计划只做本地计算（关联表 → 谁直发、谁等同步），不会因为同步配置阻断建任务
   const syncPlan = platformSync.plan(accountIds, contentType);
-  platformSync.assertPlan(syncPlan);
 
-  // mode 白名单：只接受三种；同时容忍前端可能传的别名（confirm → fill，auto → submit）
-  const MODE_ALIAS = { preview: 'preview', fill: 'fill', submit: 'submit', confirm: 'fill', auto: 'submit', '待确认': 'fill', '自动提交': 'submit' };
-  const rawMode = String(b.mode || 'fill').trim();
-  const mode = MODE_ALIAS[rawMode];
-  if (!mode) {
-    return res.status(400).json({ ok: false, error: '不支持的执行模式：' + rawMode + '（可选 preview / fill / submit）' });
-  }
   /* 分步断点：白名单校验，非法值**静默忽略**而不是报错 —— 前端旧缓存/手改请求都不该
    * 因为一个脏参数把建任务拦在 400 上。不传（或非法）= 不启用断点，
    * publish / publish-image 的行为与改动前完全一致（文章链未接入阶段，breakAt 对它无影响）。 */
@@ -2101,6 +2060,11 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   if (contentType === 'article') {
     if (!String(b.title || '').trim()) return res.status(400).json({ ok: false, error: '文章标题不能为空' });
     if (!String(b.desc || '').trim()) return res.status(400).json({ ok: false, error: '文章正文不能为空' });
+    const errors = articleCoverErrors(articleCoversForRequest(req, accountIds));
+    if (errors.length) {
+      discardUploads(req);
+      return res.status(422).json({ ok: false, code: 'ARTICLE_COVER_INVALID', error: errors[0].message, errors });
+    }
   }
 
   // 无时区输入按北京时间解释；无效定时必须拦下，不能意外立即发布。
@@ -2144,14 +2108,16 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
     title: String(b.title || ''),
     desc: String(b.desc || ''),
     topics: parseTopicsInput(b.topics),
-    // 创作声明 / 版权：未设置就留空，由发布链判定「未填完整」转人工（不替用户猜）
+    // 用户指定的默认值为「无需声明 / 原创」。
     declaration: normalizeDeclaration(b.declaration),
+    copyright: normalizeCopyright(b.copyright),
     contentType,
     video: videoMeta || fileInfo(videoFile),
     // cover 保留"主封面"给旧代码 / 详情页兜底；covers 才是按平台分发的那两份
     cover: coverMeta || fileInfo(pickFile(req, 'cover')),
     covers,
     coverRoute,
+    articleCovers: contentType === 'article' ? articleCoversForRequest(req, accountIds) : {},
     images,
     overrides,
     articleBlocks,
@@ -2160,11 +2126,13 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   };
 
   const now = new Date().toISOString();
+  // 内容指纹：同一条内容在重试/回查时靠它判断"还是不是同一份"，内容改过就不该复用旧结论
+  const contentRevision = jobCheckpoint.revisionOf(content);
   const items = accountIds.map((accId) => {
     const acc = store.getAccount(accId);
     const platform = acc ? getPlatform(acc.platform) : null;
     // 每个账号执行时用哪张封面，在建任务时就定下来，任务详情里可直接核对
-    const picked = covers && platform ? coverResolve.resolve(covers, platform.id, coverRoute) : null;
+    const picked = covers && platform ? coverResolve.resolve(covers, platform.id, coverRoute, content.video) : null;
     return {
       accountId: accId,
       accountName: acc ? accountDisplayName(acc) : '账号已删除',
@@ -2172,6 +2140,15 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
       platformName: platform ? platform.name : '未知平台',
       coverSlot: picked ? picked.slot : '',
       status: 'pending',
+      /* 新语义字段，与旧 status 并存：
+       * executionStatus 说"这次执行跑到哪了"，platformStatus 说"平台上到底有什么"。
+       * 旧字段继续写，前端历史逻辑还在读它。 */
+      executionStatus: 'queued',
+      goal,
+      platformStatus: 'none',
+      actualMode: '',
+      contentRevision,
+      validation: null,
       message: scheduledAt ? '等待定时触发' : '等待执行',
       steps: [],
       screenshot: null,
@@ -2182,6 +2159,11 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
   const job = store.createJob({
     title: content.title || (content.video && content.video.name) || (images[0] && images[0].name) || '未命名内容',
     mode,
+    // schemaVersion 是"按新语义读这个任务"的开关：旧任务没有它，必须继续按旧 fill/submit 行为跑完
+    schemaVersion: jobStatus.SCHEMA_VERSION,
+    goal,
+    executionMode,
+    contentRevision,
     status: scheduledAt ? 'scheduled' : 'pending',
     scheduledAt,
     contentType,
@@ -2209,7 +2191,7 @@ app.post('/api/distribute/run', uploadFields, wrap(async (req, res) => {
     });
   }
 
-  res.json({ ok: true, jobId: job.id, scheduledAt, contentType, mode, breakAt, skippedAccounts, syncPlan });
+  res.json({ ok: true, jobId: job.id, scheduledAt, contentType, mode, goal, executionMode, breakAt, skippedAccounts, capabilityWarnings, syncPlan });
 }));
 
 // 视频号：取某条作品的分享短链。
@@ -2274,6 +2256,12 @@ app.get('/api/jobs', (req, res) => {
   res.json({ ok: true, jobs, summary });
 });
 
+const browserTakeover = require('./lib/browser-takeover').createService({ browser, store, getPlatform });
+app.post('/api/jobs/:id/items/:accountId/takeover', wrap(async (req, res) => {
+  const result = await browserTakeover.takeover(req.params.id, req.params.accountId);
+  res.json(result);
+}));
+
 app.get('/api/jobs/:id', (req, res) => {
   const job = store.getJob(req.params.id);
   if (!job) return res.status(404).json({ ok: false, error: '任务不存在' });
@@ -2297,14 +2285,41 @@ app.post('/api/jobs/:id/retry', wrap(async (req, res) => {
     return res.status(409).json({ ok: false, error: '任务仍在执行或等待执行，请结束后再重试' });
   }
   /* paused 也算可重试：它就是"停在断点上等人"，点「继续」本质上就是把条目重跑一遍。
-   * 重跑时不带 breakAt —— 「继续」的意思是一直跑完，而不是在同一个断点上再停一次。 */
+   * 重跑时不带 breakAt —— 「继续」的意思是一直跑完，而不是在同一个断点上再停一次。
+   * cancelled 同理：刷新终止是"这批先停下"，用户随时可以把它重新跑起来。 */
   const targets = (job.items || []).filter((it) =>
-    !it.syncFromAccountId && ['failed', 'skipped', 'paused'].includes(it.status) && (!only || it.accountId === only));
+    !it.syncFromAccountId && ['failed', 'skipped', 'paused', 'need_confirm', 'cancelled'].includes(it.status) && (!only || it.accountId === only));
   if (!targets.length) return res.status(400).json({ ok: false, error: '没有可重试的账号' });
+  if (targets.some(it => require('./lib/task-control').isHeld(it.accountId))) {
+    return res.status(409).json({ ok: false, error: '账号正由你接管，请先关闭接管窗口再重试自动执行' });
+  }
+
+  /* 每个 target 先问检查点（唯一决策点）：「重试」这个动作到底该做什么。
+   *   forbid  —— 平台已拒绝，重发大概率仍被拒 → 剔除，交人工改内容
+   *   recheck —— 点过发布但结果不明 → 只读回查；重跑就是第二次投稿
+   *   resume / retry —— 确认没产生平台写入，按旧逻辑重置重跑
+   * 这是防重复发布的关键：改造前所有 target 一律重置重跑。 */
+  const forbidden = [];
+  const rechecked = [];
+  const rerun = [];
+  for (const it of targets) {
+    const d = jobCheckpoint.decideResume(job, it);
+    if (d.action === 'forbid' || d.action === 'done') {
+      forbidden.push({ accountId: it.accountId, accountName: it.accountName, reason: d.reason });
+      continue;
+    }
+    if (d.action === 'recheck') {
+      rechecked.push({ accountId: it.accountId, accountName: it.accountName, reason: d.reason });
+      continue;
+    }
+    rerun.push({ item: it, decision: d });
+  }
+
   // 专有平台：开关已关就别偷偷续发。重试是对"这一条"的显式动作，
   // 但"关掉开关"通常意味着临时不想再往内部后台推，直接续发会绕过用户的意图。
-  const proprietaryBlocked = targets
-    .map((it) => store.getAccount(it.accountId))
+  // 只对会被真正重跑的条目生效 —— 只读回查不会向平台写任何东西。
+  const proprietaryBlocked = rerun
+    .map(({ item }) => store.getAccount(item.accountId))
     .filter((acc) => acc && (getPlatform(acc.platform) || {}).proprietary && !proprietary.allows(acc.platform));
   if (proprietaryBlocked.length) {
     const names = [...new Set(proprietaryBlocked.map((acc) => (getPlatform(acc.platform) || {}).name || acc.platform))].join('、');
@@ -2315,36 +2330,143 @@ app.post('/api/jobs/:id/retry', wrap(async (req, res) => {
       disabled: proprietaryBlocked.map((acc) => ({ accountId: acc.id, accountName: accountDisplayName(acc), platform: acc.platform })),
     });
   }
-  if (targets.some(item => item.syncSubmitAttemptedAt)) {
+  if (rerun.some(({ item }) => item.syncSubmitAttemptedAt ||
+      (!jobStatus.isGoalJob(job) && job.mode === 'submit' && item.status === 'need_confirm'))) {
     return res.status(409).json({ ok: false, code: 'PLATFORM_SYNC_UNCERTAIN', error: '该账号已尝试提交，可能已触发平台同步；请先核对两端作品结果，不能自动重发' });
   }
 
-  for (const it of targets) {
+  if (rerun.length && (b.declaration !== undefined || b.copyright !== undefined)) {
+    const content = { ...job.content };
+    if (b.declaration !== undefined) content.declaration = normalizeDeclaration(b.declaration);
+    if (b.copyright !== undefined) content.copyright = normalizeCopyright(b.copyright);
+    store.updateJob(job.id, { content });
+  }
+
+  for (const { item: it } of rerun) {
     store.updateJobItem(job.id, it.accountId, {
       status: 'pending',
+      /* 重置必须把平台事实一起清干净：留着上一次的 submitted/published 会让
+       * decideResume 下次判成 done，条目看起来"已完成"却从未重新执行过。 */
+      executionStatus: 'queued',
+      platformStatus: 'none',
+      validation: null,
+      validationReport: null,
+      actualMode: '',
       message: '等待重试',
+      readyForPublish: false,
       steps: [],
       screenshot: null,
       // 断点标记随重跑清掉：否则条目会一直显示"停在点击发布"这一类过期信息
       pausedAt: null,
+      /* 检查点也要清：上一次"点了重试但在落意图之前就失败"（登录失效/租约被占/openStrict 拒绝）
+       * 会留下 submissionAttemptedAt，下次 decideResume 直接判成 recheck，
+       * 用户就再也无法通过"重试"真正重跑这条。清意图不等于允许重复发布 ——
+       * 能走到这里的前提是 decideResume 已经判过 retry（确认没有产生平台写入）。 */
+      checkpoint: null,
+      manualTakeover: null,
+      publishReceipt: null,
+      /* 视频上传标记也要清：刷新终止时可能正停在 videoUpload:'uploading'，
+       * 不重置会让这一条看起来"还在传"，作品的登记判断（distribution-content）也会一直拦着它。 */
+      videoUpload: null,
+      publishedExtId: '',
+      extId: '',
+      shareUrl: '',
+      autoConfirm: null,
+      shareLink: null,
     });
   }
-  store.updateJob(job.id, { status: 'pending', finishedAt: null, error: null, nativeSyncEnabled: true,
-    syncRequestedAccountIds: (job.items || []).map(item => item.accountId) });
 
-  // 图文任务要回到图文执行器
-  const jobType = job.contentType || (job.content && job.content.contentType) || 'video';
-  const retryRunner =
-    jobType === 'imageText'
-      ? require('./lib/publish-image').runImageJob
-      : jobType === 'article'
-        ? require('./lib/publish-article').runArticleJob
-        : runJob;
-  setImmediate(() => {
-    retryRunner(job.id).catch((e) => console.error('[distribute] 重试失败', job.id, e && e.message));
-  });
+  if (rerun.length) {
+    /* 重试 = 显式要求"把这条再跑一遍"，必须先把刷新留下的「该停了」标志撤掉，
+     * 否则执行器一开跑就问 isCancelled，直接又把自己停掉。 */
+    jobCancel.clear(job.id);
+    store.updateJob(job.id, { status: 'pending', finishedAt: null, error: null, nativeSyncEnabled: true,
+      cancelledAt: null, cancelReason: null,
+      syncRequestedAccountIds: (job.items || []).map(item => item.accountId) });
 
-  res.json({ ok: true, count: targets.length });
+    // 图文任务要回到图文执行器
+    const jobType = job.contentType || (job.content && job.content.contentType) || 'video';
+    const retryRunner =
+      jobType === 'imageText'
+        ? require('./lib/publish-image').runImageJob
+        : jobType === 'article'
+          ? require('./lib/publish-article').runArticleJob
+          : runJob;
+    setImmediate(() => {
+      retryRunner(job.id).catch((e) => console.error('[distribute] 重试失败', job.id, e && e.message));
+    });
+  }
+
+  /* 只回查的那部分：不重置、不重跑，直接问平台。串行执行，避免同时开几个浏览器窗口；
+   * 账号被别人占着就如实回报，不排队等 —— 这个接口是同步返回结果的。 */
+  const recheckResults = [];
+  for (const row of rechecked) {
+    let lease = null;
+    try {
+      lease = await accountLease.acquire(row.accountId, {
+        owner: 'retry-recheck:' + job.id + ':' + row.accountId, waitMs: 0, reason: '重试分流：只读回查',
+      });
+      const r = await jobReconcile.reconcile(job.id, row.accountId, { lease, force: true });
+      recheckResults.push({
+        accountId: row.accountId,
+        accountName: row.accountName,
+        ok: !!r.ok,
+        action: r.action,
+        platformStatus: r.platformStatus,
+        message: r.message || r.error || '',
+        nextRunAt: r.nextRunAt || null,
+        reason: row.reason,
+      });
+    } catch (e) {
+      recheckResults.push({
+        accountId: row.accountId,
+        accountName: row.accountName,
+        ok: false,
+        code: e && e.code ? e.code : 'RECHECK_FAILED',
+        error: (e && e.message) || String(e),
+        reason: row.reason,
+      });
+    } finally {
+      if (lease) accountLease.release(lease);
+    }
+  }
+
+  if (!rerun.length) {
+    // 全部都是 forbid / recheck：这不是失败，只是"没有需要重跑的东西"
+    return res.json({ ok: true, count: 0, rechecked: recheckResults, forbidden });
+  }
+
+  res.json({ ok: true, count: rerun.length, rechecked: recheckResults, forbidden });
+}));
+
+/* 终止正在跑的发布任务 —— 「一键分发」右上角那个刷新按钮打的就是这里。
+ *
+ * 语义只有一条：把手上这批停下来。控制台里已经填好的视频、文案一概不碰（那是前端的事），
+ * 平台上已经发出去的作品也不撤回 —— 取消是"别再往下走"，不是"撤销已经发生的事"。
+ *
+ * 只停 pending/queued/running：scheduled 是用户给未来排的队，刷新页面不该顺手把
+ * 明天的稿子取消掉（要停显式传 includeScheduled）。任务记录一律保留，随时可以重试。
+ */
+app.post('/api/jobs/cancel', wrap(async (req, res) => {
+  const b = req.body || {};
+  const reason = String(b.reason == null ? '' : b.reason).replace(/\s+/g, ' ').trim().slice(0, 120) || jobCancel.DEFAULT_REASON;
+  const includeScheduled = b.includeScheduled === true || b.includeScheduled === 'true';
+  if (b.jobId) {
+    const job = store.getJob(String(b.jobId));
+    if (!job) return res.status(404).json({ ok: false, error: '任务不存在或已被删除' });
+    const row = jobCancel.cancelJob(store, job, { reason, includeScheduled });
+    if (!row) {
+      return res.status(409).json({
+        ok: false, code: 'NOT_ACTIVE', status: job.status,
+        error: `这条任务的状态是「${job.status}」，没有在跑，不需要终止`,
+      });
+    }
+    console.log('[distribute] 已终止任务', job.id, '取消条目', row.cancelled, '保留条目', row.kept);
+    return res.json({ ok: true, count: 1, cancelled: [row] });
+  }
+  const result = jobCancel.cancelActive(store, { reason, includeScheduled });
+  if (result.count) console.log('[distribute] 刷新终止分发', result.count, '个任务', reason);
+  res.json({ ok: true, count: result.count, cancelled: result.cancelled, skipped: result.skipped, scheduled: result.scheduled });
 }));
 
 // 删除任务记录：只清历史，不碰账号、操作日志，也不动平台上已发布的作品。
@@ -2385,7 +2507,7 @@ app.delete('/api/jobs', wrap(async (req, res) => {
  * - scope=void（默认）：已结束、且一条 success 都没有的任务（纯失败/纯待确认）
  * - scope=finished：所有已结束任务（等价上面 DELETE /api/jobs?scope=finished，但会回收文件）
  * 默认 dryRun=true，必须显式传 { dryRun:false } 才真删 —— 防误触。
- * 只清 jobs 和 uploads，不动 contents / inbox / 账号 / 日志。
+ * 只清 jobs 和 uploads，不动 contents / 账号 / 日志。
  */
 app.post('/api/jobs/purge', wrap(async (req, res) => {
   const body = req.body || {};
@@ -2449,20 +2571,141 @@ app.post('/api/jobs/purge', wrap(async (req, res) => {
 app.post('/api/jobs/:id/items/:accountId/confirm', wrap(async (req, res) => {
   const b = req.body || {};
   const accountId = String(req.params.accountId);
-  const platformStatus = ['success', 'reviewing', 'unknown'].includes(b.platformStatus) ? b.platformStatus : '';
+  /* 人工确认可以顺带写下"我看到的平台状态"。词表同时接受新旧两套：
+   * 旧值留给历史前端与历史数据，新值（published/reviewing/submitted）是现在的口径。 */
+  const CONFIRM_PLATFORM_STATUS = ['published', 'reviewing', 'submitted', 'scheduled',
+    'success', 'unknown'];
+  const platformStatus = CONFIRM_PLATFORM_STATUS.includes(b.platformStatus) ? b.platformStatus : '';
 
   const r = confirmItem(req.params.id, accountId, {
     source: 'manual',
     message: b.message || '人工确认已完成（在保留的平台窗口里手动处理）',
     platformStatus,
+    /* 「结果未明」的条目必须由人显式表态才允许收口：前端那个二次确认弹窗就是在表态。
+     * 不传这个字段的调用方（脚本、旧版前端）会被 409 拦下，只能先去平台后台核对。 */
+    allowUnknown: b.acknowledgeUnknown === true,
     stepName: '人工确认',
     stepDetail: '在保留的平台窗口里手动完成上传/发布后点「确认已完成」',
   });
-  if (!r.ok) return res.status(r.code || 400).json({ ok: false, error: r.error });
+  if (!r.ok) {
+    return res.status(r.code || 400).json({ ok: false, code: r.errorCode || undefined, error: r.error });
+  }
 
   store.addLog(accountId, 'publish',
     '人工确认已完成 · ' + ((r.item && (r.item.platformName || r.item.platform)) || '未知平台'), 'success');
   res.json({ ok: true, item: r.item, jobStatus: r.jobStatus });
+}));
+
+/* ---------------- 条目核验：只读回查 + 校验报告 ---------------- */
+
+// 正在复核中的条目（jobId::accountId）。同一条目并发 recheck 会各开一个浏览器窗口
+// 去打同一个账号，除了抢 profile 没有任何好处。
+const recheckInflight = new Set();
+
+/**
+ * 读一条条目的校验记录。
+ * 报告来自条目上的 validationReport（引擎/核验器写入），这里只负责取出 + 脱敏 ——
+ * 旧数据里可能混进 Cookie / token 这类东西，出口必须再过一遍 redact()。
+ */
+app.get('/api/jobs/:id/items/:accountId/validation', wrap(async (req, res) => {
+  const job = store.getJob(req.params.id);
+  if (!job) return res.status(404).json({ ok: false, error: '任务不存在' });
+  const accountId = String(req.params.accountId);
+  const item = (job.items || []).find((it) => String(it.accountId) === accountId);
+  if (!item) return res.status(404).json({ ok: false, error: '该账号不在这个任务里' });
+
+  const contentType = job.contentType || (job.content && job.content.contentType) || 'video';
+  const acc = store.getAccount(accountId);
+  const platform = item.platform || (acc && acc.platform) || '';
+  const capability = item.capability || (platform ? platformCapability.of(platform, contentType) : null);
+  const report = item.validationReport ||
+    { status: 'empty', checks: [], note: '该条目还没有校验记录' };
+
+  res.json({
+    ok: true,
+    validation: jobValidation.redact(item.validation || null),
+    report: jobValidation.redact(report),
+    capability: jobValidation.redact(capability),
+  });
+}));
+
+/**
+ * 只读复核：回查平台事实。**绝不上传、绝不提交**。
+ *
+ * 分三种情况先拦在决策点上（lib/job-checkpoint.decideResume）：
+ *   forbid —— 平台已拒绝这类内容，复核没有意义，交人工改内容
+ *   done   —— 平台状态已经是终态，直接回报，不再开浏览器
+ *   其余    —— 走核验器只读回查
+ * 账号租约用 waitMs:0：拿不到就立刻 409，不让请求挂在那里等别人跑完。
+ */
+app.post('/api/jobs/:id/items/:accountId/recheck', wrap(async (req, res) => {
+  const job = store.getJob(req.params.id);
+  if (!job) return res.status(404).json({ ok: false, error: '任务不存在' });
+  const accountId = String(req.params.accountId);
+  const item = (job.items || []).find((it) => String(it.accountId) === accountId);
+  if (!item) return res.status(404).json({ ok: false, error: '该账号不在这个任务里' });
+
+  const decision = jobCheckpoint.decideResume(job, item);
+  if (decision.action === 'forbid') {
+    return res.status(409).json({
+      ok: false, code: 'RECHECK_FORBIDDEN', error: decision.reason, reason: decision.reason, decision,
+    });
+  }
+  const curPlatform = jobStatus.normalizePlatformStatus(item.platformStatus);
+  const needsResultCheck = ['submitted', 'reviewing', 'scheduled'].includes(curPlatform) ||
+    (curPlatform === 'published' && (item.validationReport?.requiredMissing || [])
+      .some(check => ['submit', 'reconcile'].includes(check.key)));
+  if (decision.action === 'done' && !needsResultCheck) {
+    return res.json({
+      ok: true,
+      action: 'done',
+      rechecked: false,
+      platformStatus: curPlatform,
+      nextRunAt: null,
+      message: '平台状态已是「' + (jobStatus.PLATFORM_STATUS_LABEL[curPlatform] || curPlatform) + '」，无需复核',
+      decision,
+    });
+  }
+
+  const key = String(job.id) + '::' + accountId;
+  if (recheckInflight.has(key)) {
+    return res.status(409).json({ ok: false, code: 'RECHECK_IN_FLIGHT', error: '该条目正在复核中，请稍候' });
+  }
+
+  let lease;
+  try {
+    lease = await accountLease.acquire(accountId, {
+      owner: 'recheck:' + key, waitMs: 0, reason: '只读回查平台结果',
+    });
+  } catch (e) {
+    return res.status(409).json({
+      ok: false,
+      code: 'ACCOUNT_BUSY',
+      error: '账号环境正被占用，稍后再复核' + (e && e.holder && e.holder.owner ? '（' + e.holder.owner + '）' : ''),
+      holder: (e && e.holder) || null,
+    });
+  }
+
+  recheckInflight.add(key);
+  try {
+    const r = await jobReconcile.reconcile(job.id, accountId, { lease, force: true });
+    if (!r.ok) return res.status(r.code || 400).json({ ok: false, error: r.error });
+    store.addLog(accountId, 'recheck', '只读回查：' + r.message, r.platformStatus === 'rejected' ? 'warn' : 'info');
+    res.json({
+      ok: true,
+      action: r.action,
+      rechecked: true,
+      platformStatus: r.platformStatus,
+      message: r.message,
+      nextRunAt: r.nextRunAt,
+      checks: jobValidation.redact(r.checks),
+      content: jobValidation.redact(r.content || null),
+      decision,
+    });
+  } finally {
+    recheckInflight.delete(key);
+    accountLease.release(lease);
+  }
 }));
 
 // 定时队列状态（前端显示"队列中 N 个"）
@@ -2481,8 +2724,9 @@ app.get('/api/scheduler/status', (req, res) => {
 /* ---------------- 登录态巡检 ---------------- */
 
 // 巡检状态：哪些账号在线、上次什么时候查的、掉线的有哪些
+// 登录到期状态挂在同一个响应里（loginTtl），前端复用同一次轮询，不再多开一条通道
 app.get('/api/account-watch', (req, res) => {
-  res.json(accountWatch.status());
+  res.json(Object.assign(accountWatch.status(), { loginTtl: loginTtl.status() }));
 });
 
 // 立即巡检（异步启动，前端轮询 /api/account-watch 拿结果）
@@ -2502,6 +2746,12 @@ app.post('/api/account-watch/config', wrap(async (req, res) => {
   res.json({ ok: true, config, status: accountWatch.status() });
 }));
 
+// 登录到期配置：TTL / 扫描间隔 / 平台范围 / 开关（改完立刻重启定时器）
+app.post('/api/login-ttl/config', wrap(async (req, res) => {
+  const config = loginTtl.writeConfig(req.body || {});
+  res.json({ ok: true, config, status: loginTtl.status() });
+}));
+
 /* ---------------- 跨链风控冷却 ---------------- */
 // 采集 / 发布 / 巡检 / 回查 共用同一份冷却状态（lib/platform-risk.js）。
 // 前端要能看到「哪个平台现在不能碰」，否则用户只会看到一堆莫名的 need_confirm。
@@ -2514,6 +2764,256 @@ app.post('/api/risk/:platform/clear', wrap(async (req, res) => {
   const platform = String(req.params.platform || '');
   const removed = require('./lib/platform-risk').clear(platform);
   res.json({ ok: true, platform, cleared: removed, paused: require('./lib/platform-risk').list() });
+}));
+
+/* ---------------- AI 辅助调试接口（只追加：不要改动上方任何路由） ----------------
+   外部 AI agent（WorkBuddy / Codex / DeepSeek Harness）看页面、按 ref 操作、写回规则；
+   用户手动接管浏览器时录制操作。全程只读 data/db.json、只写 data/ai-assist/**。
+   安全边界见 docs/ai-assist.md 与 lib/ai-assist.js 头部注释。 */
+require('./lib/ai-assist').registerRoutes(app, wrap);
+require('./lib/ai-monitor').createMonitor({
+  dataDir: store.DATA_DIR, store,
+}).registerRoutes(app, wrap);
+
+/* ---------------- Photoshop 图层编辑（本地 PS 桥接） ----------------
+   契约见 docs/photoshop-bridge.md，实现见 lib/photoshop.js / lib/ps-jsx.js。
+   三条设计约束：
+   1) 服务端不做图像合成：每个图层各自导出 PNG（PS 隔离导出 / 模拟后端直接给源图），
+      前端用 <img> 叠加渲染，拖动只改 CSS，松手才回写 Photoshop —— 拖动零延迟；
+   2) Photoshop 一个实例同时只能跑一段 JSX，lib/photoshop.js 内部把所有调用串行化了；
+   3) 本机 Photoshop 过不了正版校验时不许绕过，改用模拟后端（AH_PS=mock 或下面的
+      POST /api/ps/mock）演示完整流程。 */
+const photoshop = require('./lib/photoshop');
+const PS_INPUT_DIR = path.join(photoshop.dirs.DATA_DIR, 'inputs');
+fs.mkdirSync(PS_INPUT_DIR, { recursive: true });
+const psUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, PS_INPUT_DIR),
+    filename: (req, file, cb) => cb(null, Date.now() + '-' + require('crypto').randomBytes(4).toString('hex') + (path.extname(fixOriginalName(file.originalname) || '') || '')),
+  }),
+  fileFilter: uploadSafety.fileFilter,
+  limits: { fileSize: 200 * 1024 * 1024, files: 1 },
+});
+
+// 桥接层的错误码 → HTTP 状态，前端按 code 走不同引导（连不上 PS / 图层找不到 / 图片格式不对）
+const PS_STATUS_BY_CODE = {
+  PS_UNAVAILABLE: 503,
+  PS_TIMEOUT: 504,
+  PS_NO_DOCUMENT: 409,
+  PS_LAYER_NOT_FOUND: 404,
+  PS_LAYER_AMBIGUOUS: 409,
+  PS_LAYER_READONLY: 409,
+  PS_TEXT_CONFLICT: 409,
+  PS_LAYER_REQUIRED: 400,
+  PS_IMAGE_MISSING: 400,
+  PS_IMAGE_UNSUPPORTED: 400,
+  PS_BAD_REQUEST: 400,
+  PS_DISABLED: 400,
+  PS_MOCK_UNSUPPORTED: 400,
+  PS_MOCK_NO_SAVE: 409,
+  PS_EXPORT_FAILED: 500,
+  PS_HOST_FAILED: 500,
+  PS_JSX_ERROR: 502,
+};
+
+function psStatusOf(error) {
+  if (error && !error.status) error.status = PS_STATUS_BY_CODE[error.code] || 500;
+  return error;
+}
+
+/** 统一出口：桥接层抛的错都带上 HTTP 状态再交给 wrap() 收口 */
+const psRoute = (fn) => async (req, res) => {
+  try {
+    const body = await fn(req, res);
+    if (body !== undefined && !res.headersSent) res.json(body);
+  } catch (error) {
+    throw psStatusOf(error);
+  }
+};
+
+function psSendFile(res, file, contentType) {
+  const name = path.basename(file);
+  res.setHeader('Content-Type', contentType || (path.extname(file).toLowerCase() === '.jpg' ? 'image/jpeg' : 'image/png'));
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
+  res.sendFile(file);
+}
+
+app.get('/api/ps/status', psRoute(async () => {
+  const state = await photoshop.status();
+  return { ok: true, ...state, mode: photoshop.modeInfo() };
+}));
+
+app.post('/api/ps/connect', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.connect({ launch: body.launch !== false });
+  return { ok: !!result.ok, ...result, mode: photoshop.modeInfo() };
+}));
+
+// 运行期切换模拟后端：本机 PS 起不来时，用户点一下就能继续用编辑器
+app.post('/api/ps/mock', psRoute(async (req) => {
+  const body = req.body || {};
+  const enabled = body.enabled === null || body.enabled === undefined ? null : !!body.enabled;
+  const mode = photoshop.setMock(enabled);
+  // reset=true 时把模拟模式的示例文档清回默认那一份（真后端下是空操作）
+  const reset = body.reset ? await photoshop.resetMock() : null;
+  const state = await photoshop.status();
+  return reset ? { ok: true, mode, status: state, reset } : { ok: true, mode, status: state };
+}));
+
+app.post('/api/ps/open', psRoute(async (req) => {
+  const body = req.body || {};
+  const templateId = String(body.templateId || '');
+  // 打开/新建之后 PS 的活动文档索引可能不是 0（已经开了别的文档），必须用返回的 index 回查，
+  // 否则 inspect 会拿到另一份文档，前端看到的图层和实际操作的不是同一个。
+  let docIndex = body.document;
+  let opened = null;
+  if (templateId === 'builtin-demo') {
+    opened = await photoshop.createSample({ width: body.width, height: body.height, title: body.title || 'AccountHub 示例模板' });
+  } else if (templateId) {
+    const template = photoshop.templates().items.find((item) => item.id === templateId);
+    if (!template) throw psStatusOf(new photoshop.PsError(`模板不存在：${templateId}`, 'PS_IMAGE_MISSING'));
+    opened = await photoshop.openDocument({ path: template.path });
+  } else if (body.path) {
+    opened = await photoshop.openDocument({ path: body.path });
+  } else {
+    throw psStatusOf(new photoshop.PsError('请给出要打开的 PSD 路径或 templateId', 'PS_BAD_REQUEST'));
+  }
+  if (opened && opened.document && Number.isFinite(Number(opened.document.index))) docIndex = opened.document.index;
+  const view = await photoshop.inspectDocument({ document: docIndex, images: body.images });
+  return { ok: true, opened, ...view };
+}));
+
+app.get('/api/ps/inspect', psRoute(async (req) => {
+  const view = await photoshop.inspectDocument({
+    document: req.query.document,
+    images: req.query.images,
+  });
+  return { ok: true, ...view };
+}));
+
+app.post('/api/ps/replace-layer', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.replaceLayer({
+    document: body.document,
+    layer: body.layer,
+    imagePath: body.imagePath || body.path,
+    fit: body.fit,
+    align: body.align,
+    name: body.name,
+    opacity: body.opacity,
+    blend: body.blend,
+  });
+  return { ok: true, ...result };
+}));
+
+app.post('/api/ps/replace-text', psRoute(async (req) => {
+  const { document, documentId, layer, text, expectedText } = req.body || {};
+  return photoshop.replaceText({ document, documentId, layer, text, expectedText });
+}));
+
+// 上传一张本地图片到 PS 输入目录，返回的 path 直接喂给 replace-layer
+app.post('/api/ps/upload', psUpload.single('file'), psRoute(async (req) => {
+  if (!req.file) throw psStatusOf(new photoshop.PsError('没有收到图片文件（字段名 file）', 'PS_IMAGE_MISSING'));
+  const file = req.file;
+  return {
+    ok: true,
+    path: file.path,
+    name: fixOriginalName(file.originalname) || path.basename(file.path),
+    size: file.size,
+    url: photoshop.fileUrl(file.path),
+  };
+}));
+
+app.post('/api/ps/move-layer', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.moveLayer({
+    document: body.document,
+    layer: body.layer,
+    x: body.x, y: body.y, dx: body.dx, dy: body.dy,
+  });
+  return { ok: true, ...result };
+}));
+
+app.post('/api/ps/transform-layer', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.transformLayer({
+    document: body.document,
+    layer: body.layer,
+    scale: body.scale,
+    rotation: body.rotation,
+    width: body.width,
+    height: body.height,
+    x: body.x, y: body.y,
+    opacity: body.opacity,
+    visible: body.visible,
+  });
+  return { ok: true, ...result };
+}));
+
+app.get('/api/ps/layer-image', psRoute(async (req, res) => {
+  const file = photoshop.layerImageFile(req.query.k);
+  if (!file) {
+    res.status(404).json({ ok: false, code: 'PS_LAYER_IMAGE_MISSING', error: '图层图片缓存不存在或已失效，请刷新画布（inspect）后重试' });
+    return undefined;
+  }
+  psSendFile(res, file, 'image/png');
+  return undefined;
+}));
+
+app.get('/api/ps/file', psRoute(async (req, res) => {
+  const file = photoshop.dataFile(req.query.p);
+  if (!file) {
+    res.status(404).json({ ok: false, code: 'PS_FILE_MISSING', error: '文件不存在' });
+    return undefined;
+  }
+  psSendFile(res, file, path.extname(file).toLowerCase() === '.jpg' || path.extname(file).toLowerCase() === '.jpeg' ? 'image/jpeg' : 'image/png');
+  return undefined;
+}));
+
+app.get('/api/ps/export-file', psRoute(async (req, res) => {
+  const file = photoshop.exportFile(req.query.name);
+  if (!file) {
+    res.status(404).json({ ok: false, code: 'PS_EXPORT_MISSING', error: '导出文件不存在' });
+    return undefined;
+  }
+  psSendFile(res, file, path.extname(file).toLowerCase() === '.jpg' ? 'image/jpeg' : 'image/png');
+  return undefined;
+}));
+
+app.post('/api/ps/export', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.exportDocument({
+    document: body.document,
+    format: body.format,
+    width: body.width,
+    quality: body.quality,
+    path: body.path,
+    dataUrl: body.dataUrl,
+  });
+  return { ok: true, ...result };
+}));
+
+app.post('/api/ps/save', psRoute(async (req) => {
+  const body = req.body || {};
+  const result = await photoshop.saveDocument({ document: body.document, path: body.path });
+  return { ok: true, ...result };
+}));
+
+app.get('/api/ps/templates', psRoute(async () => photoshop.templates()));
+
+app.post('/api/ps/sample', psRoute(async (req) => {
+  const body = req.body || {};
+  const created = await photoshop.createSample({
+    width: body.width, height: body.height, title: body.title,
+    imagePath: body.imagePath, path: body.path, background: body.background,
+  });
+  // 新建的文档排在最后，索引不是 0 → 用 createSample 返回的 index 回查，别拿错文档。
+  const createdIndex = created && created.document && Number.isFinite(Number(created.document.index))
+    ? Number(created.document.index)
+    : body.document;
+  const view = await photoshop.inspectDocument({ document: createdIndex });
+  return { ok: true, created, ...view };
 }));
 
 /* ---------------- 未匹配的接口 & 异常兜底 ----------------
@@ -2619,20 +3119,90 @@ function onListening() {
   for (const job of store.load().jobs || []) if (['pending', 'queued', 'running', 'scheduled'].includes(job.status) && !job.nativeSyncEnabled) {
     store.updateJob(job.id, { nativeSyncEnabled: true, syncRequestedAccountIds: (job.items || []).map(item => item.accountId) });
   }
-  // 服务重启（手动重启、崩溃、关窗口）后，上一个进程里在跑的任务不会再有人推进：
-  // 不清理它就永久显示「进行中」，条目永远停在最后一条 message 上（包括已经改掉的过渡文案）。
-  // 定时任务（scheduled）交给调度器接管，paused 是等人点「继续」的断点，都不在这里动。
+  /* 服务重启（手动重启、崩溃、关窗口）后，上一个进程里在跑的任务不会再有人推进：
+   * 不清理它就永久显示「进行中」，条目永远停在最后一条 message 上。
+   * 定时任务（scheduled）交给调度器接管，paused 是等人点「继续」的断点，都不在这里动。
+   *
+   * 检查点驱动：逐条问 decideResume，而不是把 running/pending 一律改 failed。
+   * 最要紧的一条是"提交不明"（点过发布、没有结果记录）—— 标 failed 会诱导人再点一次发布，
+   * 那正是重复投稿的来源。这类条目只回查，任务也不直接判失败。 */
   try {
     const at = new Date().toISOString();
+    let totalSubmitUnknown = 0;
     for (const job of store.load().jobs || []) {
       if (!['pending', 'queued', 'running'].includes(job.status)) continue;
+      let submitUnknown = 0;
+      let interrupted = 0;
       // 一次性改完 items 再落盘：updateJobItem 每次都会写整个 db.json，几十个账号启动会被拖慢。
-      const items = (job.items || []).map(item => item.status === 'running'
-        ? { ...item, status: 'failed', message: '任务被服务重启中断，请重新发起', at }
-        : item.status === 'pending' ? { ...item, message: '任务已中断，本条未执行', at } : item);
-      store.updateJob(job.id, { items, status: 'failed', finishedAt: at, syncChecking: false,
-        error: job.error || '服务重启导致任务中断；已完成的账号结果保留，未处理的账号需要重新发起' });
-      console.warn('[init] 已收尾服务重启遗留的任务 ' + job.id);
+      const items = (job.items || []).map((item) => {
+        // 只看这个进程里可能还在跑的条目；已有终态的条目一个字都不动
+        const active = ['running', 'pending', 'queued'].includes(item.status) ||
+          ['running', 'queued'].includes(String(item.executionStatus || ''));
+        if (!active) return item;
+        const d = jobCheckpoint.decideResume(job, item);
+        if (d.action === 'done') {
+          /* 上次重启前其实已经完成 —— 但必须把终态写下来。
+           * 原样返回会让条目永远停在 running：重试目标只收 failed/skipped/paused/need_confirm，
+           * running 进不去，于是这条既不会自己结束、也没有任何人工收口通道，只能删任务。
+           * 结论按平台事实折算，不统一写 success（rejected 就是 failed）。 */
+          const plat = jobStatus.normalizePlatformStatus(item.platformStatus);
+          const ok = plat !== 'rejected';
+          return {
+            ...item,
+            status: ok ? 'success' : 'failed',
+            executionStatus: ok ? 'completed' : 'failed',
+            message: item.message || ('平台状态已是「' + (jobStatus.PLATFORM_STATUS_LABEL[plat] || plat) + '」，无需再执行'),
+            at,
+          };
+        }
+        const cp = jobCheckpoint.readCheckpoint(item);
+        if (d.action === 'recheck' && cp.submissionAttemptedAt) {
+          submitUnknown += 1;
+          return {
+            ...item,
+            status: 'need_confirm',
+            executionStatus: 'retry_wait',
+            platformStatus: 'submit_unknown',
+            message: '服务重启时提交结果未确认，将只回查不重发',
+            checkpoint: Object.assign({}, cp, { nextRunAt: new Date(Date.now() + 30000).toISOString() }),
+            at,
+          };
+        }
+        // 其余保持原有中断处理：跑过一半的标失败，还没开始的只更新文案（下次重试仍可执行）
+        interrupted += 1;
+        if (item.status === 'running') {
+          return { ...item, status: 'failed', executionStatus: 'failed', message: '任务被服务重启中断，请重新发起', at };
+        }
+        return { ...item, message: '任务已中断，本条未执行', at };
+      });
+
+      /* 任务级：还有条目停在 running → failed（旧行为）；
+       * 有提交不明 → paused，让它在列表里看得见、可被 recheck/后台核验接手，而不是判死；
+       * 条目其实都已收口（success/skipped）→ finished；否则 failed。 */
+      const stillRunning = items.some((it) => it.status === 'running');
+      const allConcluded = items.length > 0 && items.every((it) => it.status === 'success' || it.status === 'skipped');
+      let status = 'failed';
+      if (stillRunning) status = 'failed';
+      else if (submitUnknown > 0) status = 'paused';
+      else if (allConcluded) status = 'finished';
+
+      store.updateJob(job.id, {
+        items,
+        status,
+        finishedAt: status === 'paused' ? null : at,
+        syncChecking: false,
+        error: status === 'failed'
+          ? (job.error || '服务重启导致任务中断；已完成的账号结果保留，未处理的账号需要重新发起')
+          : status === 'paused'
+            ? '服务重启时有 ' + submitUnknown + ' 条提交结果未确认，只回查不重发'
+            : null,
+      });
+      totalSubmitUnknown += submitUnknown;
+      console.warn('[init] 已收尾服务重启遗留的任务 ' + job.id + ' → ' + status +
+        (submitUnknown ? '（' + submitUnknown + ' 条提交不明，已转为只回查）' : ''));
+    }
+    if (totalSubmitUnknown) {
+      console.warn('[init] 重启恢复：' + totalSubmitUnknown + ' 条提交结果未明的条目已标记为 submit_unknown，将只回查不重发');
     }
   } catch (e) { console.warn('[init] 收尾遗留任务失败：' + e.message); }
   const accountCount = store.listAccounts().length;
@@ -2675,6 +3245,28 @@ function onListening() {
     console.log('  登录巡检 未启用（' + e.message + '）');
   }
 
+  // 登录到期：视频号服务端 session 24 小时必失效，到点直接判失效，不等巡检复核
+  try {
+    // 必须在 start() 之前同步回填：巡检 / 平台同步都可能先跑一轮并写入 "现在"，
+    // 那样 24 小时基准每次重启都被归零，功能等于静默失效
+    try {
+      const bf = loginTtl.backfill();
+      if (bf.backfilled.length) {
+        console.log('  登录到期 已回填 ' + bf.backfilled.length + ' 个账号的刷新基准（按最近检测时间推算）');
+      }
+    } catch (e) {
+      console.log('  登录到期 回填失败（' + e.message + '）');
+    }
+    const started = loginTtl.start();
+    const t = loginTtl.status();
+    const names = t.platforms.map((id) => (getPlatform(id) || {}).name || id).join(' / ');
+    console.log('  登录到期 ' + (started
+      ? '已启用（满 ' + Math.round(t.ttlMs / 3600000) + ' 小时自动判失效，检查 ' + names + '）'
+      : t.enabled ? '已在运行' : '已关闭'));
+  } catch (e) {
+    console.log('  登录到期 未启用（' + e.message + '）');
+  }
+
   // 素材接收：微信聊天记录的自动采集已移除，启动阶段不再扫描任何微信数据
   console.log('  素材接收 仅手动上传（微信聊天记录不会自动采集）');
 
@@ -2702,6 +3294,7 @@ async function shutdown() {
   await phoneHub.closeAll();
   platformSync.stop();
   accountWatch.stop();
+  loginTtl.stop();
   uploadCleanup.stop();
   require('./lib/auto-share').stop();
   try {

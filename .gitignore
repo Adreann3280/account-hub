@@ -24,6 +24,11 @@ tmp-xccqc/
 # 临时浏览器探测产物（源码探测脚本保留在 scripts/）
 /tmp-*/
 
+# 第三方扩展产物（33MB 二进制，用 node scripts/fetch-yiban.js 重建）
+# 只保留 vendor/yiban/REPORT.md 这类说明文件
+vendor/yiban/unpacked/
+vendor/yiban/download/
+
 # 本机环境与凭据；示例配置可以提交
 .env
 .env.*
@@ -58,3 +63,6 @@ playwright-report/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 可选第三方采集引擎，在本机单独安装
+/vendor/MediaCrawler/

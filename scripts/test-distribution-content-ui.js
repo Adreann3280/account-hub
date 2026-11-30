@@ -108,7 +108,8 @@ const { PLATFORMS } = require('../lib/platforms');
 
     // The regular local poll discovers another uploaded record without a manual refresh.
     rows.push({ ...pending, id: 'polled-upload', title: '后台刚刚完成上传的视频', distributionJobId: 'fixture-next-job' });
-    await page.waitForFunction(() => !S.contentsLoading && S.contents.some(row => row.id === 'polled-upload'), null, { timeout: 10000 });
+    // app.js 的本地记录轮询间隔是 20s，等待窗口要覆盖一个完整周期
+    await page.waitForFunction(() => !S.contentsLoading && S.contents.some(row => row.id === 'polled-upload'), null, { timeout: 30000 });
     assert.equal(await page.locator('#contentTable tbody tr').count(), 5);
     assert.match(await rowFor('polled-upload').innerText(), /已上传待发布/);
     assert.equal(await page.locator('[data-content-select="uploaded-only"]').isChecked(), true);

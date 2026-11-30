@@ -11,12 +11,14 @@ const { prepareVideo, classifyProcessingText, readProcessingFrames, waitForProce
 const { classifyPublishText, dropFileOnPage, fillEditorField, handleDraftDialog } = require('../lib/publish');
 const { getPlatform } = require('../lib/platforms');
 const { classifyUpload, readUploadSnapshot } = require('../lib/video-upload');
+const { uploadCover } = require('../lib/cover-upload');
 const { engineFixture } = require('./test-distribute-continuation');
 
 function configTests() {
   const platform = getPlatform('autohome');
   assert.equal(platform.publish.url, 'https://creator.autohome.com.cn/web/publish/video');
   assert.equal(platform.publish.upload.mode, 'drop', 'the official SDK keeps its file input detached');
+  assert.equal(platform.publish.upload.statusOverridesProgress, true, 'SDK success overrides the stale numeric meter before separate processing verification');
   assert.ok(platform.publish.upload.target.includes('#browser_0'));
   assert.notEqual(platform.publish.url, platform.publish.imageText.url, 'video must have its own route');
   console.log('PASS config: current creator video route and SDK drag target are used by distribution');
@@ -253,6 +255,128 @@ async function pageTests() {
   }
 }
 
+async function coverTests() {
+  const { chromium } = require('playwright-core');
+  const { EXEC } = require('../lib/browser');
+  const browser = await chromium.launch({ executablePath: EXEC.path, headless: true });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-autohome-cover-'));
+  const platform = getPlatform('autohome');
+  const files = { '16:9': path.join(dir, 'landscape.png'), '3:4': path.join(dir, 'portrait.png') };
+  const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const editorOrigin = 'https://posterdesign.autohome.com.cn';
+
+  async function fixture({ empty = false, editorRatio, wrongCard = false, legacy = false } = {}) {
+    const page = await browser.newPage();
+    const card = (field, ratio, title, hasThumb) => `<div class="ant-form-item-row" data-ratio="${ratio}">
+      <label for="${field}" title="${title}">${title}</label>
+      ${hasThumb ? '<img alt="cropped"><button class="LeftInUploadImage_upload_button__fixture">替换</button>'
+        : '<button class="PureComps_plus__fixture">+</button>'}
+      </div>`;
+    const creator = `<!doctype html><meta charset="utf-8"><style>img {height:96px} iframe {width:440px;height:240px}</style>
+      ${legacy ? '' : card('imgVerticalUrl', '3:4', '封面3:4', true)}
+      ${card('coverImageUrl', '16:9', legacy ? '封面设置' : '封面16:9', !empty)}
+      <label>PC 焦点图<input id="focus" type="file" accept=".jpg,.png"></label>
+      <script>
+        window.uploads = []; window.commits = [];
+        function paint(row, name) {
+          let img = row.querySelector('img');
+          if (!img) { img = document.createElement('img'); img.alt = 'cropped'; row.append(img); }
+          const [w,h] = row.dataset.ratio.split(':').map(n => Number(n)*10);
+          img.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+ w +'" height="'+ h +'"><text y="10">' + name + '</text></svg>');
+        }
+        for (const row of document.querySelectorAll('.ant-form-item-row')) {
+          if (row.querySelector('img')) paint(row, 'original');
+          row.querySelector('button').onclick = () => {
+            const iframe = document.createElement('iframe'); iframe.name = 'mofangIframe';
+            iframe.src = '${editorOrigin}/home?ratio=' + (${JSON.stringify(editorRatio || '')} || row.dataset.ratio);
+            const receive = ({ source, data }) => {
+              if (source !== iframe.contentWindow) return;
+              if (data.kind === 'selected') window.uploads.push([row.dataset.ratio, data.name]);
+              if (data.kind !== 'finish') return;
+              window.removeEventListener('message', receive); iframe.remove();
+              window.commits.push(row.dataset.ratio);
+              const target = ${wrongCard} ? document.querySelector('[data-ratio="3:4"]') : row;
+              setTimeout(() => paint(target, data.name), 150);
+            };
+            window.addEventListener('message', receive); document.body.append(iframe);
+          };
+        }
+      </script>`;
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === 'creator.autohome.com.cn') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: creator });
+      if (url.origin !== editorOrigin) return route.abort();
+      const ratio = url.searchParams.get('ratio');
+      const editor = `<!doctype html><meta charset="utf-8"><div>封面预览(${ratio})</div><img alt="封面图">
+        <div class="el-upload"><button class="video-frame__upload">替换图片</button><input type="file" accept="image/*" hidden></div>
+        <button class="btn-done">完成制作</button><script>
+        const preview = document.querySelector('img');
+        let name;
+        document.querySelector('input').onchange = e => {
+          name = e.target.files[0].name;
+          parent.postMessage({kind:'selected', name}, '*');
+          const [w,h] = ${JSON.stringify(ratio)}.split(':').map(n => Number(n)*10);
+          setTimeout(() => { preview.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+ w +'" height="'+ h +'"/>'); }, 150);
+        };
+        document.querySelector('.btn-done').onclick = () => parent.postMessage({kind:'finish', name: preview.complete && preview.naturalWidth ? name : 'stale'}, '*');
+        </script>`;
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: editor });
+    });
+    await page.goto('https://creator.autohome.com.cn/web/publish/video');
+    return page;
+  }
+
+  const src = (page, ratio) => page.locator('[data-ratio="' + ratio + '"] img').getAttribute('src');
+  const upload = (page, slot, timeout = 5000) => uploadCover(page, platform,
+    files[slot === 'portrait' ? '3:4' : '16:9'], { slot, timeout });
+  try {
+    for (const file of Object.values(files)) fs.writeFileSync(file, pixel);
+    const dual = await fixture();
+    const portraitBefore = await src(dual, '3:4');
+    const horizontal = await upload(dual, 'landscape');
+    assert.equal(horizontal.verified, true, horizontal.detail);
+    const landscapeAfter = await src(dual, '16:9');
+    assert.match(landscapeAfter, /landscape\.png/);
+    assert.equal(await src(dual, '3:4'), portraitBefore);
+    const vertical = await upload(dual, 'portrait');
+    assert.equal(vertical.verified, true, vertical.detail);
+    assert.match(await src(dual, '3:4'), /portrait\.png/);
+    assert.equal(await src(dual, '16:9'), landscapeAfter);
+    assert.deepEqual(await dual.evaluate(() => window.uploads), [['16:9', 'landscape.png'], ['3:4', 'portrait.png']]);
+    assert.equal(await dual.locator('#focus').inputValue(), '');
+    await dual.close();
+
+    const empty = await fixture({ empty: true, legacy: true });
+    const legacy = await upload(empty, 'landscape');
+    assert.equal(legacy.verified, true, legacy.detail);
+    assert.match(await src(empty, '16:9'), /landscape\.png/);
+    await empty.close();
+
+    const mismatched = await fixture({ editorRatio: '3:4' });
+    const mismatch = await upload(mismatched, 'landscape', 3000);
+    assert.equal(mismatch.ok, false, mismatch.detail);
+    assert.equal(mismatch.needConfirm, true);
+    assert.match(mismatch.detail, /未显示 16:9 预览/);
+    assert.deepEqual(await mismatched.evaluate(() => window.uploads), []);
+    await mismatched.close();
+
+    const wrong = await fixture({ wrongCard: true });
+    const rejected = await upload(wrong, 'landscape', 2200);
+    assert.equal(rejected.ok, true, rejected.detail);
+    assert.equal(rejected.verified, false);
+    assert.equal(rejected.needConfirm, true);
+    assert.match(rejected.detail, /缩略图未更新/);
+    assert.match(await src(wrong, '3:4'), /landscape\.png/);
+    assert.match(await src(wrong, '16:9'), /original/);
+    await wrong.close();
+    console.log('PASS cover: independent cards, empty cover, wrong editor ratio blocked, changes to the other card rejected');
+  } finally {
+    await browser.close();
+    assert.ok(path.resolve(dir).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function mediaTests() {
   const ffmpeg = process.env.AH_FFMPEG_PATH || require('ffmpeg-static');
   const ffprobe = process.env.AH_FFPROBE_PATH || require('ffprobe-static').path;
@@ -311,5 +435,5 @@ async function mediaTests() {
   }
 }
 
-(async () => { configTests(); await draftTests(); await framesTests(); await stateTests(); await engineTests(); await pageTests(); await mediaTests(); })()
+(async () => { configTests(); await draftTests(); await framesTests(); await stateTests(); await engineTests(); await pageTests(); await coverTests(); await mediaTests(); })()
   .catch(e => { console.error(e); process.exitCode = 1; });

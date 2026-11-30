@@ -52,6 +52,14 @@
   .xc-toast { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); background: #161b22; color: #fff; padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; z-index: 99; }
   .xc-toast.show { opacity: 1; }
   .xc-toast.bad { background: var(--danger); }
+  /* 刚创建成功的那一行：上屏先黄底高亮，3 秒后由 JS 摘掉 class，靠 td 上的 transition 淡回白底。
+     transition 必须挂在"一直匹配"的选择器上，否则摘掉 class 的瞬间过渡规则也一起没了，等于硬切。 */
+  .xc-table tbody td { transition: background-color 1.2s ease; }
+  .xc-table tbody tr.xc-row-new td { background: #fff8e1; }
+  .xc-table tbody tr.xc-row-new td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+  /* 创建后自动按标题筛选的提示条：可关闭，让用户知道"现在看到的不是全部" */
+  .xc-tip { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--brand-soft); color: var(--brand-dark); border-radius: var(--radius); padding: 9px 14px; font-size: 13px; margin-bottom: 16px; }
+  .xc-tip button { border: 0; background: none; color: inherit; font-size: 16px; line-height: 1; cursor: pointer; padding: 0 2px; }
 </style>
 </head>
 <body class="xccqc-page">
@@ -59,7 +67,7 @@
   <div class="xc-head">
     <div>
       <h1 class="xc-title">星车场 · 直播管理</h1>
-      <div class="xc-sub">数据来自 admin.xccqc.net 后台接口（/v1/live/*），不走浏览器</div>
+      <div class="xc-sub">列表 / 详情 / 互动 / 上下播走后台接口；封面与新建直播在后台页面上完成（可勾选「启用IM」等页面专属开关）</div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <span class="xc-status" id="statusChip"><i></i><span id="statusText">正在检查登录…</span></span>
@@ -84,6 +92,11 @@
       <button class="xc-btn primary" id="btnSearch">查询</button>
       <button class="xc-btn" id="btnReset">重置</button>
     </div>
+  </div>
+
+  <div class="xc-tip" id="newTip" style="display:none">
+    <span id="newTipText">已按刚创建的标题筛选，点「重置」查看全部</span>
+    <button type="button" id="newTipClose" title="关闭提示">×</button>
   </div>
 
   <div class="xc-card" style="padding:0;overflow:hidden">
@@ -132,6 +145,16 @@
 (function () {
   'use strict';
   var state = { page: 1, total: 0, pageSize: 20, rows: [] };
+  // 刚刚创建成功的那条的 hid：渲染列表时用它把这一行高亮并滚动到可见位置。
+  // 列表按 start_time 升序（新建的都是未来时间，永远在最后一页），所以"刷新第 1 页"根本看不见它，
+  // 只能靠 hid 精确点名 + 按标题筛选把这一条捞到眼前。
+  var highlightHid = '';
+  // 页面新建直播要 1~3 分钟，期间用户可能关掉弹窗再点一次「创建」；服务端只挡"同标题同开播时间"，
+  // 换个标题照样能建第二条，所以这里自己挡一道同一表单的连点
+  var submitting = false;
+  // 每打开一次弹窗就 +1：请求跑几分钟，回调到达时弹窗可能已经是"另一个"了，
+  // 拿它判断该不该 closeModal（不然旧请求成功后会把用户新开的弹窗关掉）
+  var modalToken = 0;
 
   var STATE_TEXT = { 1: '直播中', 2: '预告', 3: '回放', 4: '断流', 6: '已结束' };
 
@@ -160,6 +183,14 @@
         if (!r.ok || j.ok === false) throw new Error(j.error || ('请求失败 ' + r.status));
         return j;
       });
+    });
+  }
+
+  // 服务端 500 / 网关错误可能返回 HTML 或空体，直接 r.json() 会把「Unexpected token <」抛给用户
+  function readJson(r) {
+    return r.text().then(function (t) {
+      try { return JSON.parse(t); }
+      catch (e) { throw new Error('服务返回了非 JSON 响应（HTTP ' + r.status + '）'); }
     });
   }
 
@@ -227,9 +258,10 @@
     if (!rows.length) {
       $('tbody').innerHTML = '<tr><td colspan="9" class="xc-empty">没有符合条件的数据</td></tr>';
     } else {
-      var now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      var now = toLocalNow();
       $('tbody').innerHTML = rows.map(function (r) {
         var st = Number(r.state);
+        var isNew = highlightHid && String(r.hid) === String(highlightHid);
         var nick = (r.user && r.user.nickname) || '';
         var views = (Number(r.view_num) || 0) + (Number(r.view_num_sys) || 0);
         var canStart = st === 2 || (st === 6 && String(r.end_time || '') > now);
@@ -238,7 +270,7 @@
         if (canStart) ops += '<button class="xc-btn mini" data-act="start" data-hid="' + esc(r.hid) + '">转直播中</button> ';
         if (st === 1 || st === 4) ops += '<button class="xc-btn mini" data-act="offline" data-hid="' + esc(r.hid) + '">下播</button> ';
         if (st === 3) ops += '<button class="xc-btn mini danger" data-act="delete" data-hid="' + esc(r.hid) + '">删除</button>';
-        return '<tr>' +
+        return '<tr' + (isNew ? ' class="xc-row-new"' : '') + ' data-hid="' + esc(r.hid) + '">' +
           '<td><span title="' + esc(r.hid) + '">' + esc(String(r.hid || '').slice(0, 8)) + '…</span></td>' +
           '<td><span class="tag s' + st + '">' + esc(STATE_TEXT[st] || ('状态' + st)) + '</span></td>' +
           '<td>' + esc(r.title) + '</td>' +
@@ -255,6 +287,24 @@
     $('pageInfo').textContent = '共 ' + state.total + ' 条 · 第 ' + state.page + ' / ' + totalPages + ' 页';
     $('btnPrev').disabled = state.page <= 1;
     $('btnNext').disabled = state.page >= totalPages;
+
+    // 刚创建的那条：滚到可见位置，3 秒后摘掉高亮（td 上的 CSS 过渡会把它淡回白底）
+    if (highlightHid) {
+      var newRow = $('tbody').querySelector('tr.xc-row-new');
+      if (newRow) {
+        try { newRow.scrollIntoView({ block: 'center' }); } catch (e) { /* 老浏览器不支持对象参数 */ }
+        setTimeout(function () {
+          var el = $('tbody').querySelector('tr.xc-row-new');
+          if (el) el.className = el.className.replace(/\s*xc-row-new\s*/, ' ').trim();
+        }, 3000);
+      } else if (state.rows.length) {
+        // 有 hid 但第一页同标题的记录里没有它：说明同名直播不止一条、这条排在后面的页。
+        // 不能假装已经高亮了，得让用户知道往哪找。
+        $('newTipText').textContent = '同标题的直播不止一条，刚创建的那条在后面的页里；点「重置」查看全部后再按开播时间找';
+      }
+      // 只高亮"创建后的这一次"渲染：之后翻页/查询不该再看到黄底
+      highlightHid = '';
+    }
   }
 
   /* ---------- 行操作 ---------- */
@@ -337,23 +387,346 @@
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
   function toApiTime(v) { return String(v || '').replace('T', ' ').slice(0, 16); }
+  // 本地时区的「现在」（'YYYY-MM-DD HH:mm'）。别再用 toISOString()——那是 UTC，
+  // 东八区下会比本地早 8 小时，把还没到的时间误判为已过期
+  function toLocalNow() {
+    var d = new Date();
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+      ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  /* PARSE-START（公告解析器，纯函数：字符串进、结果对象出，不碰 DOM） */
+  function parseAnnounce(text) {
+    var res = {
+      title: '', start: '', end: '', desc: '',
+      pushUrl: '', backupUrl: '',
+      panLink: '', panCode: '', materialName: '',
+      found: { title: false, time: false, desc: false, push: false, backup: false, pan: false },
+      titleCut: false, descCut: false,
+      // 时间识别的不确定提示（日期取自别处 / 有多个日期 / 只有时间没日期）：
+      // 这三种情况都不许静默，必须让用户在提交前看见
+      timeNote: ''
+    };
+    var raw = String(text == null ? '' : text);
+    if (!raw.replace(/\u00a0/g, ' ').trim()) return res;
+
+    var KW = ['直播主题', '直播简介', '直播素材', '直播时间', '拉流时间', '拉流地址', '主路地址', '备路地址', '直播流程'];
+    var lines = raw.split(/\r?\n/).map(function (s) { return s.replace(/\u00a0/g, ' ').trim(); });
+
+    function isHeader(line) {
+      for (var i = 0; i < KW.length; i++) if (line.indexOf(KW[i]) >= 0) return true;
+      // 「备注：…」这类说明行也是节的边界：不认它，上一节的多行采集会一路吞掉备注，
+      // 把备注里的时间/日期当成直播时间
+      if (/^备注/.test(line) || NON_FORMAL.test(line)) return true;
+      return false;
+    }
+    function isLink(line) { return /(?:https?:|rtmp:)/i.test(line); }
+
+    // 节值：取关键词出现位置最靠前的行（排除序号干扰）；值 = 该行冒号后的内容，
+    // 为空则取下一非空行（若那是另一个节标题/链接行则视为无值）。multi=描述类字段可跨行续接
+    function sectionValue(kw, multi) {
+      var best = -1, bestPos = Infinity;
+      for (var i = 0; i < lines.length; i++) {
+        var p = lines[i].indexOf(kw);
+        if (p < 0) continue;
+        if (p < bestPos) { bestPos = p; best = i; }
+        if (bestPos === 0) break;
+      }
+      if (best < 0) return null;
+      var parts = [];
+      var head = lines[best].slice(bestPos + kw.length).replace(/^[\s:：、,，.。]+/, '');
+      if (head) parts.push(head);
+      var j = best + 1;
+      if (!parts.length) {
+        for (; j < lines.length; j++) {
+          if (!lines[j]) continue;
+          if (isHeader(lines[j]) || isLink(lines[j])) return null;
+          parts.push(lines[j]);
+          j++;
+          break;
+        }
+        if (!parts.length) return null;
+      }
+      if (multi) {
+        for (; j < lines.length; j++) {
+          if (!lines[j]) break; // 空行结束
+          if (isHeader(lines[j]) || isLink(lines[j])) break;
+          parts.push(lines[j]);
+        }
+      }
+      return { text: parts.join('\n') };
+    }
+
+    /* ---------------- 直播时间 = 正式直播时间 ----------------
+     * 口径（2026-11-12 用户明确）：**只取正式直播那一场的时间**。
+     * 公告里常同时写「正式直播时间：11月13日 18:00-21:00」和「彩排/联排/预演直播时间：11月12日」，
+     * 旧实现按"关键词在行内出现位置最靠前"选行，彩排那行只要写在前就会被当成开播时间 —— 差一整天，
+     * 而且表单校验拦不住（时间本身合法），是最难发现的一类错。
+     * 优先级：含「正式」的行 > 普通「直播时间」行（剔除拉流与非正式场次）> 没有就不填。
+     */
+    var NON_FORMAL = /彩排|排练|联排|预演|预播|预直播|测试|非正式|备播|演练|走位|对台|复盘|联调|调试/;
+    function sectionTime() {
+      var cands = [];
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i];
+        var pos = ln.indexOf('直播时间');
+        var formalPos = ln.indexOf('正式直播');
+        if (pos < 0 && formalPos < 0) continue;
+        if (ln.indexOf('拉流') >= 0) continue;  // 「正式拉流时间」不是直播时间
+        if (/直播主题|直播简介|直播素材/.test(ln)) continue; // 别的节里提到"正式直播"不算
+        if (NON_FORMAL.test(ln)) continue;      // 彩排/联排/测试场次不是正式直播
+        cands.push({ i: i, cut: (pos >= 0 ? pos : formalPos) + 4, formal: formalPos >= 0 ? 1 : 0 });
+      }
+      if (!cands.length) return null;
+      cands.sort(function (a, b) { return (b.formal - a.formal) || (a.i - b.i); });
+      var pick = cands[0];
+      var parts = [];
+      var head = lines[pick.i].slice(pick.cut).replace(/^[\s:：、,，.。]+/, '');
+      if (head) parts.push(head);
+      var j = pick.i + 1;
+      if (!parts.length) {
+        for (; j < lines.length; j++) {
+          if (!lines[j]) continue;
+          if (isHeader(lines[j]) || isLink(lines[j]) || NON_FORMAL.test(lines[j])) break;
+          parts.push(lines[j]);
+          j++;
+          break;
+        }
+      }
+      // 多行续接（日期与时间常分两行）：遇到空行/下一个节/非正式场次行就停
+      for (; j < lines.length; j++) {
+        if (!lines[j]) break;
+        if (isHeader(lines[j]) || isLink(lines[j]) || NON_FORMAL.test(lines[j])) break;
+        parts.push(lines[j]);
+      }
+      return parts.length ? { text: parts.join('\n') } : null;
+    }
+
+    function limitText(value, limit) {
+      return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+    }
+    var t = sectionValue('直播主题');
+    if (t && t.text) {
+      res.title = t.text;
+      if (res.title.length > 25) { res.title = limitText(res.title, 25); res.titleCut = true; }
+      res.found.title = true;
+    }
+    var d = sectionValue('直播简介', true);
+    if (d && d.text) {
+      res.desc = limitText(d.text, 500);
+      res.descCut = d.text.length > 500;
+      res.found.desc = true;
+    }
+
+    /* ---------- 直播时间 ----------
+     * 三条铁律（都是 2026-11-12 修过的真实错例）：
+     *   1) **宁可不填，也不许填错**。以前日期兜底是「全文第一个日期」，
+     *      「直播时间：18:00-21:00」+ 上文「素材上传：11月10日」会被拼成 11月10日 18:00 ——
+     *      静默错时间比识别不出来危险得多（错时间的直播会真的开播）。
+     *      现在的兜底只认「全文唯一一个日期」，且跳过素材/上传/网盘等非直播行的日期。
+     *   2) **全角必须归一化**。中文输入法下「18：00-21：00」是常态，不归一化整段都识别不出来。
+     *   3) **跨日写法要能配对 end 的日期**。「23:00 - 11月14日 02:30」不能退回「开始+2小时」。
+     */
+    var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+    var fmt = function (dt) {
+      return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()) +
+        'T' + pad(dt.getHours()) + ':' + pad(dt.getMinutes());
+    };
+    // 只作用于时间解析，标题/简介仍用原文
+    var normTime = function (s) {
+      return String(s == null ? '' : s)
+        .replace(/[\uff10-\uff19]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xfee0); })
+        .replace(/\uff1a/g, ':')
+        .replace(/[\uff5e\u301c\u223c]/g, '~')
+        .replace(/[\u2010-\u2015]/g, '-');
+    };
+    // 日期：2026年11月13日 / 2026.11.13 / 2026-11-13 / 11月13日 / 11月13号 / 11/13 / 11.13
+    var findDate = function (s) {
+      var m = /(\d{4})\s*[年.\/-]\s*(\d{1,2})\s*[月.\/-]\s*(\d{1,2})\s*[日号]?/.exec(s);
+      if (m) return { y: +m[1], mo: +m[2], dd: +m[3] };
+      m = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/.exec(s);
+      if (m) return { y: null, mo: +m[1], dd: +m[2] };
+      // 11/13 与 11.13：后面紧跟量词的是数量而不是日期（"约1.5小时"）
+      m = /(?:^|[^\d:])(\d{1,2})\s*[\/.]\s*(\d{1,2})(?![\d:]|小时|分钟|分|秒|倍|万|人|天|年|个)/.exec(s);
+      if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) return { y: null, mo: +m[1], dd: +m[2] };
+      return null;
+    };
+    // 时间范围：18:00-21:00 / 18:00 至 21:00 / 23:00-次日01:00 / 23:00 - 11月14日 02:30
+    // 分组：1=时 2=分 [3=跨日月份 4=跨日日] 5=时 6=分
+    var reRange = /(\d{1,2}):(\d{2})\s*(?:-|~|至|到)\s*(?:次日\s*)?(?:(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*)?(\d{1,2}):(\d{2})/;
+    // 无年份时：算出来比今天早 60 天以上 → 按明年算（12 月发次年 1 月公告很常见）
+    var resolveYear = function (d) {
+      var now = new Date();
+      if (d.y != null) return d.y;
+      var cur = now.getFullYear();
+      return new Date(cur, d.mo - 1, d.dd).getTime() < now.getTime() - 60 * 24 * 3600 * 1000 ? cur + 1 : cur;
+    };
+
+    // 时间兜底绝不能直接扫原文：「拉流时间」节里也有「11月13日 18:00 -21:00」，
+    // 只有拉流时间、没有直播时间的公告会被误当成直播时间填进表单。
+    // 注意光剔除含「拉流」的行不够——节里的具体时间行（如「11月13日 18:00 -21:00」）
+    // 本身不含「拉流」二字，所以要按节剔除：从含「拉流」的行起跳过，直到下一个节标题。
+    // 彩排/联排/预演/测试这些非正式场次同理整节剔除：兜底池里不许有它们的时间。
+    var nLines = lines.map(normTime);
+    var keepLines = [];
+    var skipping = false;
+    var otherSection = /^(?:直播素材|备注|素材|上传|网盘|报名|签到|进场|搭建|截止)/;
+    for (var li = 0; li < nLines.length; li++) {
+      if (nLines[li].indexOf('拉流') >= 0 || NON_FORMAL.test(nLines[li]) || otherSection.test(nLines[li])) {
+        skipping = true;
+        continue;
+      }
+      if (skipping) {
+        if (isHeader(nLines[li])) skipping = false; // 到下一个节标题才恢复采集
+        else continue;
+      }
+      keepLines.push(nLines[li]);
+    }
+    var rawNoPull = keepLines.join('\n');
+
+    // 直播时间只认「正式直播时间」节 → 直播流程节 → 全文（已剔拉流/非正式场次）
+    var tv = sectionTime();
+    var tsrc = normTime(tv ? tv.text : '');
+    var dateInfo = findDate(tsrc);
+    var mRange = reRange.exec(tsrc);
+    if (!mRange && !dateInfo) {
+      var flow = sectionValue('直播流程');
+      if (flow) {
+        var flowNorm = normTime(flow.text);
+        mRange = reRange.exec(flowNorm);
+        dateInfo = findDate(flowNorm);
+        if (mRange || dateInfo) tsrc = flowNorm;
+      }
+    }
+    if (!mRange && !tsrc) mRange = reRange.exec(rawNoPull);
+    var dateFromGlobal = false;
+    if (!dateInfo) {
+      // 兜底只认「全文唯一一个日期」，且跳过素材/上传/网盘等与直播无关的行。
+      // 有多个候选日期就不猜 —— 猜错会真的开播在错误的时间。
+      var IGNORE = /素材|上传|网盘|分享|截止|报名|复盘|海报|预告片|彩排|搭建|下载/;
+      var seenDate = {};
+      var candidates = [];
+      for (var ri2 = 0; ri2 < keepLines.length; ri2++) {
+        if (IGNORE.test(keepLines[ri2])) continue;
+        var dOne = findDate(keepLines[ri2]);
+        if (!dOne) continue;
+        var key = (dOne.y || '') + '-' + dOne.mo + '-' + dOne.dd;
+        if (seenDate[key]) continue;
+        seenDate[key] = 1;
+        candidates.push(dOne);
+      }
+      if (candidates.length === 1) { dateInfo = candidates[0]; dateFromGlobal = true; }
+      else if (candidates.length > 1) res.timeNote = '公告里有 ' + candidates.length + ' 个日期，无法确定直播日期，请手动填开播时间';
+    }
+    var mSingle = mRange ? null : /(\d{1,2}):(\d{2})/.exec(tsrc || rawNoPull);
+    if (dateInfo && (mRange || mSingle)) {
+      var y = resolveYear(dateInfo);
+      var h1 = mRange ? +mRange[1] : +mSingle[1];
+      var mi1 = mRange ? +mRange[2] : +mSingle[2];
+      var sd = new Date(y, dateInfo.mo - 1, dateInfo.dd, h1, mi1);
+      var ed;
+      if (mRange) {
+        // 显式写了跨日的日期就用它（"23:00 - 11月14日 02:30"），否则沿用开始日期
+        ed = new Date(y, mRange[3] ? +mRange[3] - 1 : dateInfo.mo - 1,
+          mRange[4] ? +mRange[4] : dateInfo.dd, +mRange[5], +mRange[6]);
+      } else {
+        ed = new Date(sd.getTime() + 2 * 3600 * 1000);
+      }
+      if (ed.getTime() <= sd.getTime()) ed = new Date(ed.getTime() + 24 * 3600 * 1000); // 跨零点
+      res.start = fmt(sd);
+      res.end = fmt(ed);
+      res.found.time = true;
+      if (dateFromGlobal) res.timeNote = '直播时间只识别到时间、没识别到日期，日期取自公告其它位置（' +
+        dateInfo.mo + '月' + dateInfo.dd + '日），请核对';
+    } else if (mRange || mSingle) {
+      if (!res.timeNote) res.timeNote = '识别到时间但没找到日期，请手动填开播时间';
+    } else if (!tv && NON_FORMAL.test(raw)) {
+      // 公告里只有彩排/联排/预演场次的时间：按「只取正式直播」的口径就是不填，
+      // 但必须说清楚原因，否则用户以为是解析器坏了
+      res.timeNote = '公告里只有彩排 / 联排 / 预演等非正式场次的时间，没识别到正式直播时间，请手动填';
+    }
+
+    // 拉流地址：优先标签行（主路/备路），其次「正式/备用」+地址行，兜底全文第一个 rtmp
+    function labelUrl(label, altLabel) {
+      var labels = [label];
+      if (altLabel) labels.push(altLabel);
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i];
+        if (label !== '备路地址' && /备路|备用|彩排|排练|联排|预演/.test(ln)) continue;
+        for (var k = 0; k < labels.length; k++) {
+          var p = ln.indexOf(labels[k]);
+          if (p < 0) continue;
+          var rest = ln.slice(p + labels[k].length).replace(/^[\s:：、,，]+/, '');
+          var m = /((?:rtmp|https?):\/\/[^\s，。；;]+)/i.exec(rest) ||
+            /((?:rtmp|https?):\/\/[^\s，。；;]+)/i.exec(ln);
+          if (m) return m[1];
+        }
+      }
+      return '';
+    }
+    res.pushUrl = labelUrl('主路地址') || labelUrl('拉流地址', '正式地址');
+    res.backupUrl = labelUrl('备路地址', '备用');
+    if (!res.pushUrl) {
+      // 兜底全文第一个 rtmp；先识别备路再兜底，避免只有备路地址的公告把备路反当主路
+      var mRtmpAll = raw.match(/(rtmp:\/\/[^\s，。；;]+)/gi) || [];
+      for (var ri = 0; ri < mRtmpAll.length; ri++) {
+        if (mRtmpAll[ri] !== res.backupUrl) { res.pushUrl = mRtmpAll[ri]; break; }
+      }
+    }
+    if (res.pushUrl) res.found.push = true;
+    if (res.backupUrl) res.found.backup = true;
+
+    var mPan = /(https?:\/\/pan\.baidu\.com\/[^\s，。；;]+)/i.exec(raw);
+    if (mPan) { res.panLink = mPan[1]; res.found.pan = true; }
+    var mCode = /提取码\s*[:：]?\s*([A-Za-z0-9]+)/.exec(raw);
+    if (mCode) res.panCode = mCode[1];
+    var mMat = /通过网盘分享的文件\s*[:：]\s*(.+)/.exec(raw);
+    if (mMat) res.materialName = mMat[1].trim();
+
+    return res;
+  }
+  /* PARSE-END */
 
   function openCreate() {
+    // 选好的封面文件：只在本地校验 + 预览，提交时随 FormData 交给后台页面去上传
+    var coverFile = null;
     var now = new Date();
     var start = toLocalInput(now);
     var end = toLocalInput(new Date(now.getTime() + 2 * 3600 * 1000));
-    api('/api/xccqc/live/defaults').then(function (j) {
+    // 主播固定为「星车场」(d3568c3a…)：用户要求所有新建直播都挂这个主播，前端不再提供选人。
+    // defaults 只用来取昵称做展示，失败也照样开弹窗 —— 以前它一失败，「新建直播」点了就没反应，
+    // 看起来就像"不能创建下一个直播"。
+    api('/api/xccqc/live/defaults').catch(function () { return {}; }).then(function (j) {
       var users = j.users || [];
-      var options = users.map(function (u) {
-        return '<option value="' + esc(u.hid) + '">' + esc(u.nickname) + '（' + esc(String(u.hid).slice(0, 8)) + '）</option>';
-      }).join('');
+      var fixedHid = String(j.fixedUserHid || 'd3568c3a9e5c45b7aa8d04e08395a028');
+      var matched = null;
+      for (var ui = 0; ui < users.length; ui++) {
+        if (String(users[ui].hid) === fixedHid) { matched = users[ui]; break; }
+      }
+      var fixedName = (matched && matched.nickname) ? String(matched.nickname).trim() : '星车场';
+      var options = '<option value="' + esc(fixedHid) + '" selected>' +
+        esc(fixedName) + '（固定 · ' + esc(fixedHid.slice(0, 8)) + '）</option>';
       openModal('新建直播',
         '<div class="xc-form-row">' +
-        '<label class="xc-field"><span>直播标题 <b class="req">*</b>（≤25 字）</span><input id="nTitle" maxlength="25" placeholder="请输入 25 个汉字以内的标题" /></label>' +
-        '<label class="xc-field"><span>主播 <b class="req">*</b></span><select id="nUser">' + options + '</select></label>' +
+        '<label class="xc-field" style="flex:1 1 100%">' +
+        '<span>直播公告</span>' +
+        '<textarea id="nAnnounce" rows="5" maxlength="12000" placeholder="粘贴群公告，或选择 TXT 文件" style="width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px"></textarea>' +
+        '<span id="nParseInfo" aria-live="polite" style="display:none;white-space:pre-line"></span>' +
+        '</label>' +
+        '</div>' +
+        '<div class="xc-form-row" style="margin-top:-4px">' +
+        '<button class="xc-btn primary" id="btnParse">识别并填充</button>' +
+        '<label class="xc-field"><span>上传公告（TXT）</span><input id="nAnnounceFile" type="file" accept=".txt,text/plain" /></label>' +
         '</div>' +
         '<div class="xc-form-row">' +
-        '<label class="xc-field"><span>封面图地址 <b class="req">*</b>（16:9，1080×608）</span><input id="nCover" placeholder="https://file.xccqc.net/..." /></label>' +
+        '<label class="xc-field"><span>直播标题 <b class="req">*</b>（≤25 字）</span><input id="nTitle" maxlength="25" placeholder="请输入 25 个汉字以内的标题" /></label>' +
+        '<label class="xc-field"><span>主播 <b class="req">*</b>（固定）</span><select id="nUser" disabled style="background:#f5f7fa">' + options + '</select></label>' +
+        '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field" style="flex:1 1 100%"><span>直播简介（≤500 字）</span><textarea id="nDesc" maxlength="500" rows="2" style="width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px"></textarea></label>' +
+        '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>封面图 <b class="req">*</b>（建议 16:9，超过 8 MB 自动压缩）</span><input id="nCoverFile" type="file" accept="image/jpeg,image/png,image/webp" style="padding:5px 0" /><span id="nCoverState" style="color:var(--muted)">未选择</span><span id="nCoverHint" style="color:var(--warn);display:none"></span></label>' +
         '<label class="xc-field"><span>观看人数 <b class="req">*</b></span><input id="nViews" type="number" min="0" value="0" /></label>' +
         '</div>' +
         '<div class="xc-form-row">' +
@@ -368,47 +741,372 @@
           return '<option value="' + i + '">' + (i === 0 ? '暂不选择' : i) + '</option>';
         }).join('') + '</select></label>' +
         '</div>' +
+        '<div class="xc-form-row">' +
+        '<label class="xc-field"><span>直播平台</span><select id="nPlatform"><option value="1">主站</option><option value="2">h5直播活动</option></select></label>' +
+        '<label class="xc-field"><span>启用IM</span><select id="nIm"><option value="1">启用</option><option value="2" selected>禁用</option></select></label>' +
+        '<span style="flex:1 1 260px;color:var(--muted);font-size:12px;align-self:center">「启用IM」和「直播平台」只在后台页面上有，接口直连设不了 —— 所以创建改由后台页面完成</span>' +
+        '</div>' +
         '<div class="xc-form-row" id="nPushRow" style="display:none">' +
         '<label class="xc-field"><span>拉流地址（第三方推流地址）</span><input id="nPush" placeholder="rtmp://..." /></label>' +
         '</div>' +
         '<div style="margin-top:10px"><button class="xc-btn primary" id="btnCreateSave">创建</button>' +
-        '<span style="margin-left:10px;color:var(--muted);font-size:12px">创建后状态为「预告」，可在列表里点「转直播中」开播</span></div>');
+        '<button class="xc-btn" id="btnOpenBackstage" style="display:none;margin-left:8px">打开后台页面手动处理</button>' +
+        /* 409（这场刚提交过）时出现：用户核对过列表确认没建成，才让他强建 */
+        '<button class="xc-btn" id="btnForceCreate" style="display:none;margin-left:8px">仍要再建一场</button>' +
+        /* 结果未确认被锁住时出现：解不解锁由用户核对完自己决定（不自动解锁，见下面的按钮逻辑） */
+        '<button class="xc-btn" id="btnUnlock" style="display:none;margin-left:8px">我已核对，解除锁定</button>' +
+        /* 锁定提示：必须把"怎么解锁"写在同一处，否则用户只能 F5 */
+        '<span id="nLockHint" style="display:none;color:var(--warn);font-size:12px;align-self:center;margin-left:10px">结果未确认。请刷新列表核对；已核对过可以点上面的「解除锁定」继续</span>' +
+        '<span style="margin-left:10px;color:var(--muted);font-size:12px">创建会打开有头的星车场后台页面自动填表提交（约 1~3 分钟），创建后状态为「预告」，可在列表里点「转直播中」开播</span></div>');
       $('nCate').onchange = function () { $('nPushRow').style.display = this.value === '2' ? 'flex' : 'none'; };
-      $('btnCreateSave').onclick = function () {
-        var body = {
-          title: $('nTitle').value.trim(),
-          user_hid: $('nUser').value,
-          cover: $('nCover').value.trim(),
-          view_num_sys: Number($('nViews').value) || 0,
-          start_time: toApiTime($('nStart').value),
-          end_time: toApiTime($('nEnd').value),
-          screen_type: Number($('nScreen').value),
-          cate: Number($('nCate').value),
-          is_need_record: Number($('nRecord').value),
-          recom_num: Number($('nRecom').value),
+      var announceInput = $('nAnnounce');
+      var parseButton = $('btnParse');
+      var parseInfo = $('nParseInfo');
+      $('nAnnounceFile').onchange = async function () {
+        var input = this;
+        var file = input.files[0];
+        if (!file) return;
+        try {
+          if (!/\.txt$/i.test(file.name) || file.size > 48 * 1024) throw new Error('请选择 48 KB 以内的 TXT 公告');
+          var bytes = await file.arrayBuffer();
+          if (!input.isConnected || input.files[0] !== file) return;
+          var text;
+          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+          catch (_) { text = new TextDecoder('gb18030', { fatal: true }).decode(bytes); }
+          if (!text.trim() || text.length > 12000 || text.includes('\0')) throw new Error('请选择 1 至 12000 字的文本公告');
+          announceInput.value = text;
+          await recognize();
+        } catch (error) {
+          if (input.isConnected) toast(error.message || '无法读取公告文件', true);
+        } finally {
+          if (input.files[0] === file) input.value = '';
+        }
+      };
+      var recognition;
+      parseButton.onclick = recognize;
+      async function recognize() {
+        var text = announceInput.value;
+        if (!text.trim()) return toast('请粘贴公告或选择 TXT 文件', true);
+        if (recognition) recognition.abort();
+        var controller = new AbortController();
+        recognition = controller;
+        parseButton.disabled = true;
+        parseInfo.textContent = '正在识别公告…';
+        parseInfo.style.display = '';
+        var result;
+        var fields = ['nTitle', 'nDesc', 'nStart', 'nEnd', 'nCate', 'nPush'];
+        var before = fields.map(function (id) { return $(id).value; });
+        var timer = setTimeout(function () { controller.abort(); }, 45000);
+        try {
+          var reply = await fetch('/api/xccqc/live/recognize-announcement', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: text }),
+            signal: controller.signal
+          });
+          if (!reply.ok) throw new Error('语义模型暂不可用');
+          result = await reply.json();
+        } catch (_) {
+          result = { text: text, fallback: true };
+        } finally {
+          clearTimeout(timer);
+          if (recognition === controller) {
+            parseButton.disabled = false;
+            recognition = null;
+          }
+        }
+        if (!parseButton.isConnected || recognition) return;
+        if (announceInput.value !== text) {
+          parseInfo.textContent = '公告已修改，请重新识别。';
+          return;
+        }
+        if (fields.some(function (id, i) { return $(id).value !== before[i]; })) {
+          parseInfo.textContent = '直播表单已修改，请重新识别以填入公告内容。';
+          return;
+        }
+        var r = parseAnnounce(result.text);
+        if (result.timeNote) r.found.time = false;
+        // 只覆盖识别到的字段，识别不到的保留用户已填内容
+        if (r.found.title) $('nTitle').value = r.title;
+        if (r.found.time) { $('nStart').value = r.start; $('nEnd').value = r.end; }
+        if (r.found.desc) $('nDesc').value = r.desc;
+        if (r.found.push) {
+          $('nCate').value = '2';
+          $('nPushRow').style.display = 'flex';
+          $('nPush').value = r.pushUrl;
+        }
+        var ok = [], miss = [];
+        if (r.found.title) ok.push('标题' + (r.titleCut ? '（已截断到 25 字）' : '')); else miss.push('标题');
+        if (r.found.time) ok.push('直播时间'); else miss.push('直播时间');
+        if (r.found.desc) ok.push('简介' + (r.descCut ? '（已截断到 500 字）' : '')); else miss.push('简介');
+        if (r.found.push) ok.push('拉流地址'); else miss.push('拉流地址');
+        var info = result.usedModel ? '本地语义识别\n' : '';
+        if (result.fallback) info += '语义模型暂不可用，已使用基础识别\n';
+        info += ok.length ? '已填充：' + ok.join('、') + '\n' : '';
+        if (miss.length) info += '未识别：' + miss.join('、') + '\n';
+        // 时间的不确定项必须摆在最显眼的位置：错时间的直播会真的开播
+        if (result.timeNote || r.timeNote) info += '⚠ ' + (result.timeNote || r.timeNote) + '\n';
+        if (r.materialName || r.panLink) info += '素材：' + (r.materialName || '—') + '  网盘：' + (r.panLink || '—') +
+          (r.panCode ? ' 提取码：' + r.panCode : '') + '\n';
+        if (r.backupUrl) info += '备路地址：' + r.backupUrl + '（未填入表单）\n';
+        parseInfo.textContent = info + (ok.length ? '请核对后再创建直播。' : '请手动填写直播信息。');
+      }
+      $('nCoverFile').onchange = function () {
+        var file = this.files && this.files[0];
+        if (!file) return;
+        var stateEl = $('nCoverState');
+        var hintEl = $('nCoverHint');
+        // 本地只做「格式 + 比例」预检和预览，不发任何请求：
+        // 封面现在由后台页面自己上传，这里再传一遍只会产生一张没人用的图
+        var tooLarge = file.size > 64 * 1024 * 1024;
+        if (tooLarge || (!/\.(jpe?g|png|webp)$/i.test(file.name) && !/^image\/(jpeg|png|webp)$/.test(file.type || ''))) {
+          coverFile = null;
+          this.value = '';
+          if (stateEl) stateEl.textContent = '未选择';
+          if (hintEl) hintEl.style.display = 'none';
+          return toast(tooLarge ? '封面原图不能超过 64 MB' : '封面图只支持 jpg / jpeg / png / webp', true);
+        }
+        coverFile = file;
+        var objUrl = URL.createObjectURL(file);
+        var img = new Image();
+        var done = function (w, h) {
+          URL.revokeObjectURL(objUrl);
+          if (coverFile !== file) return;
+          // 仅提示不阻断：比例偏离 16:9 超过 12% 就给黄字建议
+          if (w && h && Math.abs(w / h - 16 / 9) / (16 / 9) > 0.12) {
+            if (hintEl) { hintEl.textContent = '建议 16:9 横图，当前 ' + w + 'x' + h; hintEl.style.display = ''; }
+          } else if (hintEl) {
+            hintEl.style.display = 'none';
+          }
+          if (stateEl) {
+            stateEl.textContent = '已选择 ' + file.name + (w && h ? '（' + w + '×' + h + '）' : '') +
+              (file.size > 8 * 1024 * 1024 ? '，提交时将压缩至 8 MB 以内' : '');
+          }
         };
-        if (body.cate === 2) body.push_url = $('nPush').value.trim();
-        var miss = ['title', 'user_hid', 'cover', 'start_time', 'end_time'].filter(function (k) { return !body[k]; });
-        if (miss.length) return toast('还差：' + miss.join('、'), true);
-        if (body.start_time <= new Date().toISOString().slice(0, 16).replace('T', ' ')) return toast('开始时间不能早于当前时间', true);
-        if (body.end_time <= body.start_time) return toast('结束时间必须晚于开始时间', true);
-        this.disabled = true;
+        img.onload = function () { done(img.naturalWidth || 0, img.naturalHeight || 0); };
+        // 浏览器解不出尺寸时照样可以提交，内容格式交给后端 magic bytes 校验
+        img.onerror = function () { done(0, 0); };
+        img.src = objUrl;
+      };
+      $('btnOpenBackstage').onclick = function () {
         var self = this;
-        api('/api/xccqc/live', { method: 'POST', body: body })
-          .then(function () { toast('已创建'); closeModal(); loadList(1); })
+        var label = self.textContent;
+        self.disabled = true;
+        self.textContent = '正在打开…（最长约 40 秒）';
+        fetch('/api/xccqc/live/open-page', { method: 'POST' })
+          .then(function (r) { return readJson(r).then(function (j) { return { r: r, j: j }; }); })
+          .then(function (res) {
+            if (!res.r.ok || res.j.ok === false) throw new Error(res.j.error || ('请求失败 ' + res.r.status));
+            // 窗口停在登录页时不能报"已打开直播列表"，用户会以为流程走完了
+            if (res.j.loggedIn === false) {
+              toast('已打开后台，但还停在登录页：请在弹出的窗口里手动登录，再点「添加」新建直播');
+            } else {
+              toast('已打开后台直播列表，请在弹出的窗口里手动处理');
+            }
+          })
           .catch(function (e) { toast(e.message, true); })
-          .then(function () { self.disabled = false; });
+          .then(function () { self.disabled = false; self.textContent = label; });
+      };
+      $('btnCreateSave').onclick = function () {
+        if (submitting) return toast('上一次创建还在进行中，请等它返回', true);
+        submitCreate(false);
+      };
+
+      /**
+       * 真正提交。forceMode=true = 用户已经核对过列表、明确要「同标题同时间再建一场」：
+       * 只多传一个 force 让服务端跳过幂等锁，前面 409 的文案会告诉他这是重复提交。
+       */
+      function submitCreate(forceMode) {
+        if (parseButton.disabled) return toast('公告正在识别，请稍候', true);
+        var title = $('nTitle').value.trim();
+        if (!title) return toast('请填写直播标题', true);
+        if (title.length > 25) return toast('直播标题不能超过 25 个字', true);
+        if (!coverFile) return toast('请先选择封面图', true);
+        var startTime = toApiTime($('nStart').value);
+        var endTime = toApiTime($('nEnd').value);
+        if (!startTime || !endTime) return toast('开播时间和结束时间都要填', true);
+        if (startTime <= toLocalNow()) return toast('开始时间不能早于当前时间', true);
+        if (endTime <= startTime) return toast('结束时间必须晚于开始时间', true);
+        var cate = Number($('nCate').value);
+        var pushUrl = $('nPush').value.trim();
+        if (cate === 2 && !pushUrl) return toast('开播类型选了「拉流」，请填拉流地址', true);
+
+        var self = $('btnCreateSave');
+        var backBtn = $('btnOpenBackstage');
+        var forceBtn = $('btnForceCreate');
+        // 已经进到"再提交一次"了，这个入口留着只会被连点
+        if (forceBtn) forceBtn.style.display = 'none';
+        var fd = new FormData();
+        fd.append('cover', coverFile);
+        fd.append('title', title);
+        // 主播不由前端决定：后台弹窗会强制压成固定主播（见 lib/xccqc-live-page.js 的 FIXED_USER_HID），
+        // 这里带的值只是留给后端日志/兼容，不参与取值
+        fd.append('user_hid', $('nUser').value || '');
+        fd.append('description', $('nDesc').value.trim());
+        fd.append('view_num_sys', String(Number($('nViews').value) || 0));
+        fd.append('start_time', startTime);
+        fd.append('end_time', endTime);
+        fd.append('screen_type', $('nScreen').value);
+        fd.append('cate', String(cate));
+        if (cate === 2) fd.append('push_url', pushUrl);
+        fd.append('is_need_record', $('nRecord').value);
+        fd.append('recom_num', $('nRecom').value);
+        fd.append('live_platform', $('nPlatform').value);
+        fd.append('im', $('nIm').value);
+        // 用户核对完列表、确认要强建：服务端会跳过 10 分钟的幂等锁，其它校验一步不少
+        if (forceMode) fd.append('force', '1');
+
+        self.disabled = true;
+        self.textContent = '正在打开后台页面提交…（约 1~3 分钟，请看浏览器窗口）';
+        submitting = true;
+        if (backBtn) backBtn.style.display = 'none';
+        // 记下"这次提交属于哪个弹窗"：几分钟后回调到达时，用户可能已经关了弹窗又开了新的
+        var myToken = modalToken;
+        // true = 这次的结果**不确定**（abort / 网络断）：服务端的浏览器流程可能照旧点了「提交」，
+        // 此时放开按钮等于引诱用户建第二条，所以保持锁定让他去刷新列表确认。
+        // 只有"结果不确定"才锁 —— 服务端明确答过的（含 409 幂等拒绝）说明流程已经结束了，必须解锁，
+        // 否则用户会被上一次创建死死卡住。
+        var keepLocked = false;
+        // 整个流程要登录 + 上传封面 + 填表 + 提交，给 8 分钟；短超时只会把正常提交掐断
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 8 * 60 * 1000) : null;
+        fetch('/api/xccqc/live/create-page', { method: 'POST', body: fd, signal: ctrl ? ctrl.signal : undefined })
+          .then(function (r) {
+            return readJson(r).then(function (j) {
+              var err;
+              if (r.status === 401 || j.relogin) {
+                err = new Error(j.error || '后台登录失效，请重新配置凭据');
+              } else if (!r.ok || j.ok === false) {
+                err = new Error(j.error || ('请求失败 ' + r.status));
+                err.code = j.code || '';
+                // 409（XCCQC_BUSY）= "这场直播刚创建过（同标题同开播时间）"，不是"通道被占住"。
+                // 服务端文案已经把该怎么做写清楚了，这里原样展示，不再自己编一套。
+              } else {
+                return j;
+              }
+              // 服务端明确答过了：流程已经结束，按钮可以放开
+              err.answered = true;
+              throw err;
+            });
+          })
+          .then(function (j) {
+            // 提交结果未确认（弹窗关了但没等到成功提示）：可能建成了，也可能没有。
+            // 既不能报成功（会骗人），也不能报失败（会引诱重复建）—— 弹窗不关，交给用户去列表核对。
+            // 服务端此时已放开幂等锁，所以核对完确实没有，他可以原地再点一次「创建」。
+            if (j.confirmed === false) {
+              toast(j.message || '提交结果未确认，请到列表核对', true);
+              return;
+            }
+            toast(j.message || '已在后台页面创建直播');
+            // 弹窗已被用户关掉并换成了新的（token 变了）就别动它，只刷新列表
+            if (myToken === modalToken) closeModal();
+            focusOnCreated(title, j.hid);
+          })
+          .catch(function (e) {
+            var interrupted = !(e && e.answered);   // abort 或网络失败：拿不到服务端的结论
+            var msg;
+            if (e && e.name === 'AbortError') {
+              msg = '请求已中断，但后台流程可能仍在执行，请刷新列表确认是否已创建';
+            } else if (interrupted) {
+              msg = '请求已中断（网络或超时），但后台流程可能仍在执行，请刷新列表确认是否已创建';
+            } else {
+              msg = (e && e.message) || '创建失败';
+            }
+            toast(msg, true);
+            // 给一个能自己接手确认/继续的入口
+            if (backBtn && backBtn.isConnected) {
+              backBtn.style.display = '';
+              backBtn.textContent = '打开后台页面手动处理';
+            }
+            if (e && e.code === 'XCCQC_BUSY' && forceBtn && forceBtn.isConnected) {
+              // 409 说明这一场 10 分钟内提交过。服务端文案已经让用户"核对后确实没有可以再试"，
+              // 但普通「创建」再点一次还是会 409（锁还在），所以给一个显式的强建入口。
+              forceBtn.style.display = '';
+            }
+            if (interrupted) {
+              keepLocked = true;
+              var unlockBtn = $('btnUnlock');
+              if (unlockBtn) unlockBtn.style.display = '';
+              var lockHint = $('nLockHint');
+              if (lockHint) lockHint.style.display = '';
+              if (self && self.isConnected) {
+                self.disabled = true;
+                self.textContent = '结果未确认，已锁定';
+              }
+            }
+          })
+          .then(function () {
+            if (timer) clearTimeout(timer);
+            // 结果不确定时**不**复位 submitting、**不**恢复按钮：
+            // 后台流程可能仍在跑，这时放开等于引诱用户建第二条。
+            // 但也不能永远锁死 —— 解锁交给弹窗里的「我已核对，解除锁定」，由人核对完再决定
+            // （自动超时解锁会让用户误以为后台流程已经结束/没在跑）。
+            if (keepLocked) return;
+            submitting = false;
+            if (self && self.isConnected) {
+              self.disabled = false;
+              self.textContent = '创建';
+            }
+          });
+      }
+
+      /* 409 之后用户坚持要再建一场：二次确认，然后带 force 再提交一次 */
+      $('btnForceCreate').onclick = function () {
+        if (submitting) return toast('上一次创建还在进行中，请等它返回', true);
+        if (!confirm('同一场直播（同标题同开播时间）刚提交过一次，再建就会是两条一模一样的直播。\n\n' +
+          '请先在列表里核对：确实没有这一场才点「确定」。')) return;
+        submitCreate(true);
+      };
+
+      /* 结果未确认被锁住后，用户自己核对完列表的解锁入口 */
+      $('btnUnlock').onclick = function () {
+        // 只有人核对过才放开：不做自动超时解锁 —— 那会让用户误以为后台流程已经结束/没在跑
+        submitting = false;
+        var saveBtn = $('btnCreateSave');
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = '创建';
+        }
+        this.style.display = 'none';
+        var lockHint = $('nLockHint');
+        if (lockHint) lockHint.style.display = 'none';
+        toast('已解除锁定，可以继续操作');
       };
     }).catch(function (e) { toast(e.message, true); });
   }
 
   /* ---------- 弹层 ---------- */
+  /**
+   * 创建成功后把用户直接带到"刚建的这一条"上。
+   * 为什么不能只 loadList(1)：/v1/live/list 按 start_time 升序，新建的直播是未来时间，
+   * 在 2000+ 条里永远排最后一页 —— 刷第 1 页等于什么都没变，用户会以为没建成再点一次。
+   * 所以这里清掉其它筛选、只按刚提交的标题查，再用后端回的 hid 精确高亮那一行。
+   */
+  function focusOnCreated(title, hid) {
+    $('fState').value = '0';
+    $('fHid').value = '';
+    $('fNick').value = '';
+    $('fTitle').value = title || '';
+    highlightHid = String(hid || '');
+    $('newTipText').textContent = hid
+      ? '已按刚创建的标题筛选，点「重置」查看全部'
+      : '已按刚创建的标题筛选（没取到房间号，未能高亮），点「重置」查看全部';
+    $('newTip').style.display = 'flex';
+    loadList(1);
+  }
+
   function openModal(title, html) {
+    modalToken += 1;
     $('modalTitle').textContent = title;
     $('modalBody').innerHTML = html;
     $('modal').classList.add('open');
   }
-  function closeModal() { $('modal').classList.remove('open'); }
+  function closeModal() {
+    $('modal').classList.remove('open');
+    // 必须清空：只去掉 open 会把上一份表单的 DOM 和它绑的闭包（coverFile、按钮引用等）留在页面里，
+    // 既占内存，也让"重新打开是全新表单"这件事无法保证
+    $('modalBody').innerHTML = '';
+  }
 
   $('modalClose').onclick = closeModal;
   $('modal').addEventListener('click', function (e) { if (e.target === $('modal')) closeModal(); });
@@ -417,8 +1115,12 @@
   $('btnSearch').onclick = function () { loadList(1); };
   $('btnReset').onclick = function () {
     $('fState').value = '0'; $('fHid').value = ''; $('fTitle').value = ''; $('fNick').value = '';
+    // 重置 = 回到全量视图，刚创建那条的高亮和提示条都该一起收掉
+    highlightHid = '';
+    $('newTip').style.display = 'none';
     loadList(1);
   };
+  $('newTipClose').onclick = function () { $('newTip').style.display = 'none'; };
   $('btnPrev').onclick = function () { if (state.page > 1) loadList(state.page - 1); };
   $('btnNext').onclick = function () {
     var totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));

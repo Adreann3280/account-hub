@@ -47,6 +47,15 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
   try {
     browser = await chromium.launch({ executablePath: require('../lib/browser').EXEC.path, headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1050 } });
+    await context.addInitScript(({ origin }) => {
+      if (location.origin !== origin || location.pathname !== '/') return;
+      localStorage.setItem('ah_dist_draft_v1', JSON.stringify({
+        type: 'article', title: '上次的标题', desc: '上次的正文', topics: '上次的话题',
+        articleBlocks: [{ type: 'text', text: '上次的正文', html: '<p><strong>上次的正文</strong></p>' }],
+        overrides: { toutiao: { title: '上次的平台标题', desc: '上次的平台正文' } },
+      }));
+      localStorage.setItem('fixture-other-preference', 'keep');
+    }, { origin });
     await context.route('**/*', route => route.request().url().startsWith(origin + '/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
     const uploadedMedia = new Map();
     const requestForm = request => new Response(request.postDataBuffer(), { headers: { 'content-type': request.headers()['content-type'] } }).formData();
@@ -64,6 +73,16 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(origin, { waitUntil: 'networkidle' });
     await page.click('[data-view="distribute"]');
+    assert.deepEqual(await page.evaluate(() => ({
+      title: document.querySelector('#distTitle').value,
+      desc: document.querySelector('#distDesc').value,
+      topics: document.querySelector('#distTopics').value,
+      article: document.querySelector('#distArticlePreview').textContent,
+      overrides: S.distOverrides,
+      draft: localStorage.getItem('ah_dist_draft_v1'),
+      preference: localStorage.getItem('fixture-other-preference'),
+    })), { title: '', desc: '', topics: '', article: '', overrides: {}, draft: null, preference: 'keep' });
+    console.log('PASS: legacy distribution text and per-platform overrides are cleared on entry.');
     await page.check('input[name="distType"][value="article"]');
     await page.fill('#distTitle', '合并图文编辑测试');
     assert.equal(await page.locator('#distDesc').isVisible(), false, 'article mode has a single visible body editor');
@@ -187,18 +206,9 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     result = await state();
     assert.match(htmlOf(result), /<(strong|b)\b[^>]*>Word 加粗/);
     assert.match(htmlOf(result), /<u\b[^>]*>Word 下划线/);
-    await page.evaluate(() => saveDraft());
-    const beforeReload = await state();
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.click('[data-view="distribute"]');
-    await page.waitForFunction(() => S.distType === 'article' && document.querySelector('#distArticlePreview').textContent.includes('Word 下划线'));
-    result = await state();
-    assert.equal(result.text, beforeReload.text);
-    assert.match(htmlOf(result), /<(strong|b)\b[^>]*>Word 加粗/);
-    assert.match(htmlOf(result), /<u\b[^>]*>Word 下划线/);
-    assert.equal(await page.locator('#distDesc').isVisible(), false);
     validateServer(result);
-    console.log('PASS: Word import and local draft reload retain bold and underline.');
+    assert.equal(await page.evaluate(() => localStorage.getItem('ah_dist_draft_v1')), null);
+    console.log('PASS: Word import retains bold and underline in the current article.');
 
     await page.check('[data-acc="editor-fixture"]');
     const popupEvent = page.waitForEvent('popup');
@@ -231,6 +241,39 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.equal(await page.evaluate(() => S.distType), 'imageText');
     assert.match(await page.inputValue('#distDesc'), /图文文案.*图文粘贴文字/s);
     assert.equal((await state()).blocks, null);
+    await page.fill('#distTopics', '本次话题');
+    assert.equal(await page.evaluate(() => localStorage.getItem('ah_dist_draft_v1')), null, 'editing title, body and topics creates no persistent draft');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.click('[data-view="distribute"]');
+    assert.deepEqual(await page.evaluate(() => ({
+      title: document.querySelector('#distTitle').value,
+      desc: document.querySelector('#distDesc').value,
+      topics: document.querySelector('#distTopics').value,
+      draft: localStorage.getItem('ah_dist_draft_v1'),
+      preference: localStorage.getItem('fixture-other-preference'),
+    })), { title: '', desc: '', topics: '', draft: null, preference: 'keep' });
+    await page.check('input[name="distType"][value="article"]');
+    assert.equal(await page.locator('#distArticlePreview').innerText(), '');
+    assert.deepEqual((await state()).blocks, []);
+    await page.fill('#distTitle', '本次文章标题');
+    await paste('<p><strong>本次文章正文</strong></p>');
+    await page.waitForFunction(() => buildDistForm(true).get('desc').includes('本次文章正文'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('ah_dist_draft_v1')), null);
+    const reopened = await context.newPage();
+    reopened.on('pageerror', error => errors.push(error.message));
+    await reopened.goto(origin, { waitUntil: 'networkidle' });
+    await reopened.click('[data-view="distribute"]');
+    assert.equal(await reopened.inputValue('#distTitle'), '');
+    assert.equal(await reopened.inputValue('#distDesc'), '');
+    assert.equal(await reopened.inputValue('#distTopics'), '');
+    await reopened.close();
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.click('[data-view="distribute"]');
+    await page.check('input[name="distType"][value="article"]');
+    assert.equal(await page.inputValue('#distTitle'), '');
+    assert.equal(await page.locator('#distArticlePreview').innerText(), '');
+    assert.deepEqual((await state()).blocks, []);
+    console.log('PASS: reload starts with empty title, body, topics and rich article; unrelated preferences survive.');
     assert.deepEqual(writes, ['/api/article/import-word'], 'test makes no account changes or publishing requests');
     assert.deepEqual(errors, []);
     console.log('PASS: narrow desktop editor and unchanged gallery editing; no account or publishing calls.');

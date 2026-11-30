@@ -39,6 +39,11 @@ for (const p of DOMESTIC_PLATFORMS) {
     assert.equal(p.profile.url, undefined, 'no invented profile endpoint');
     assert.equal(p.profile.allowDom, false, 'Penguin must never guess identity from generic DOM');
     assert.equal(p.profile.readFromPage, require('../lib/qq-profile').readIdentity);
+  } else if (p.id === 'qctt') {
+    assert.equal(p.profile.url, undefined, 'Qctt identity uses its own account header');
+    assert.equal(p.profile.pageUrl, 'https://www.qctt.cn/');
+    assert.equal(p.profile.allowDom, false, 'Qctt feed authors must not become account names');
+    assert.equal(p.profile.readFromPage, require('../lib/qctt-profile').readIdentity);
   } else {
     assert.equal(p.profile, undefined, 'no invented profile endpoint');
   }
@@ -50,8 +55,14 @@ assert.equal(detectPlatform('https://channels.weixin.qq.com/').platform, 'channe
 assert.equal(detectPlatform('https://mp.weixin.qq.com/s/fixture').platform, 'wechat');
 assert.equal(detectPlatform('https://www.163.com/').platform, null, 'news/mail domain must not imply creator identity');
 assert.equal(detectPlatform('https://qq.com/').platform, null, 'QQ generic domain must not imply Penguin');
+for (const input of ['西瓜视频', '西瓜视频：星车场', 'xigua', 'https://studio.ixigua.com/welcome', 'https://www.ixigua.com/123456789']) {
+  assert.equal(detectPlatform(input).platform, 'xigua', 'Xigua has its own account platform: ' + input);
+}
+for (const input of ['今日头条', '头条', 'toutiao', 'https://mp.toutiao.com/profile_v4/xigua/upload-video']) {
+  assert.equal(detectPlatform(input).platform, 'toutiao', 'Toutiao retains its creator entry: ' + input);
+}
 const groups = groupAccountsByName(DOMESTIC_PLATFORMS.map((p, i) => ({ id: 'domestic-' + i, platform: p.id, platformProfile: { name: '星车场' } })));
-assert.equal(groups.length, 1); assert.equal(groups[0].count, 4);
+assert.equal(groups.length, 1); assert.equal(groups[0].count, DOMESTIC_PLATFORMS.length);
 const server = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8').replace(/\r\n/g, '\n');
 const start = server.indexOf('function mergeOverrideText('), end = server.indexOf('\n// 平台识别', start);
 const preview = { getPlatform, require(id) { assert.equal(id, './lib/adapt'); return require('../lib/adapt'); } };

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>发布批次台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232c62f6'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' fill='white' text-anchor='middle'%3EAH%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="proprietary.css" />
+<link rel="stylesheet" href="batch-window.css" />
+</head>
+<body class="batch-standalone">
+<!-- 这里是 public/index.html 中 batch-window:start / end 之间那份标记的拷贝，
+     唯一差别是根节点 class（detached 而不是 hidden + 没有 hidden 状态）。
+     改结构要两边一起改：scripts/test-batch-detached.js 会逐字比对两份。 -->
+<!-- batch-window:start -->
+<div class="batch-window detached" id="batchWindow" role="dialog" aria-label="发布批次台">
+  <div class="batch-head" id="batchHead">
+    <div class="batch-brand">
+      <div class="batch-brand-mark">▣</div>
+      <div>
+        <div class="batch-brand-title">发布批次台</div>
+        <div class="batch-brand-sub" id="batchBrandSub">拖入视频，逐平台核对文案与封面</div>
+      </div>
+    </div>
+    <div class="batch-tabs" role="tablist">
+      <button class="batch-tab active" data-batch-tab="batches" role="tab">批次工作台</button>
+      <button class="batch-tab" data-batch-tab="check" role="tab">链接校验</button>
+    </div>
+    <div class="batch-head-tools">
+      <button class="batch-head-btn" id="batchDetach" type="button" title="在独立窗口打开（也可以把标题栏拖出浏览器窗口）">⧉</button>
+      <button class="batch-head-btn" id="batchReturn" type="button" title="收回到操作台（改成内嵌小窗）">↩</button>
+      <button class="batch-head-btn" id="batchMin" type="button" title="收起/展开">—</button>
+      <button class="batch-head-btn close" id="batchClose" type="button" title="关闭（再点顶部「批次台」打开）">×</button>
+    </div>
+  </div>
+
+  <div class="batch-body">
+    <aside class="batch-side">
+      <div class="batch-drop" id="batchDrop" title="点击选择视频；也可以把视频直接拖进窗口">
+        <strong>＋ 拖入视频原文件</strong>
+        <span>点这里选择 · 可多选</span>
+        <input type="file" id="batchVideoInput" accept="video/*,image/*" multiple>
+      </div>
+      <div class="batch-new">
+        <input id="batchNewTitle" placeholder="新批次名称（可留空）" maxlength="200">
+        <button id="batchNewBtn" type="button">新建</button>
+      </div>
+      <div class="batch-list-head">
+        <span>批次清单</span>
+        <button id="batchArchivedToggle" type="button" title="显示/隐藏已归档批次">显示归档</button>
+      </div>
+      <div class="batch-list" id="batchList"></div>
+    </aside>
+
+    <section class="batch-main" id="batchMain">
+      <div class="batch-empty" id="batchEmpty">
+        <div><strong>还没有批次</strong>把视频拖进窗口，或点左上角「拖入视频原文件」<br>同一批次的视频与封面共用，文案按平台各存一份</div>
+      </div>
+
+      <div class="batch-detail hidden" id="batchDetail">
+        <div class="batch-detail-top">
+          <div class="batch-media">
+            <div class="batch-video-wrap no-video" id="batchVideoWrap">
+              <video id="batchVideo" controls preload="metadata" playsinline></video>
+            </div>
+            <div class="batch-media-actions">
+              <button class="btn btn-ghost btn-sm" id="batchPickVideo" type="button" title="换掉这个批次的视频">换视频</button>
+              <button class="btn btn-ghost btn-sm" id="batchFramePoster" type="button" title="把视频当前播放位置的那一帧存成海报">当前帧做海报</button>
+              <button class="btn btn-ghost btn-sm" id="batchDelete" type="button" title="删除批次和它的素材文件">删除批次</button>
+            </div>
+            <div class="batch-asset-line" id="batchAssetLine"></div>
+            <div class="batch-cover-box">
+              <div class="batch-cover-thumb" id="batchCoverThumb">
+                <img id="batchCoverImg" alt="批次封面" class="hidden">
+                <span id="batchCoverEmpty">没有封面</span>
+              </div>
+              <div style="min-width:0;display:flex;flex-direction:column;gap:6px">
+                <span class="muted-sm" id="batchCoverMeta">封面会按平台比例自动裁切预览</span>
+                <div class="batch-cover-actions">
+                  <label class="batch-cover-drop" for="batchCoverInput">换封面</label>
+                  <input type="file" id="batchCoverInput" accept="image/*" style="display:none">
+                  <button class="btn btn-ghost btn-sm" id="batchCoverView" type="button">大图</button>
+                  <button class="btn btn-ghost btn-sm" id="batchCoverClear" type="button">清除</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="batch-fields">
+            <div class="batch-title-row">
+              <input id="batchTitle" maxlength="200" placeholder="批次名称">
+              <span class="muted-sm" id="batchSaveState"></span>
+            </div>
+            <div class="batch-field">
+              <label>基准标题 <span class="batch-charcount" id="batchBaseTitleCount"></span></label>
+              <input id="batchBaseTitle" placeholder="这一批视频的统一标题（只用来铺底，不会自动覆盖平台差异）">
+            </div>
+            <div class="batch-field">
+              <label>基准正文 <span class="batch-charcount" id="batchBaseDescCount"></span></label>
+              <textarea id="batchBaseDesc" placeholder="统一正文；各平台可以在此基础上改"></textarea>
+            </div>
+            <div class="batch-field">
+              <label>基准话题</label>
+              <input id="batchBaseTopics" placeholder="#话题1 #话题2">
+            </div>
+            <div class="batch-toolbar">
+              <button class="btn btn-soft btn-sm" id="batchApplyBase" type="button">把基准文案填入所选平台</button>
+              <span class="muted-sm">只覆盖勾选的平台；没勾选的行保持原样</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="batch-rows-head">
+          <h3>平台文案与待办</h3>
+          <button class="btn btn-ghost btn-sm" id="batchManagePlatforms" type="button" title="增加/减少这个批次要发的平台">管理平台</button>
+          <button class="btn btn-ghost btn-sm" id="batchSelectAll" type="button">全选</button>
+          <button class="btn btn-ghost btn-sm" id="batchSelectNone" type="button">清空</button>
+          <select id="batchRowFilter" class="batch-row-status" title="按状态筛选">
+            <option value="">全部状态</option>
+            <option value="todo">待办</option>
+            <option value="ready">已就绪</option>
+            <option value="uploaded">已上传</option>
+            <option value="skipped">跳过</option>
+          </select>
+          <span class="muted-sm" id="batchSelectedCount"></span>
+        </div>
+
+        <div class="batch-toolbar">
+          <button class="btn btn-primary btn-sm" id="batchCopySelected" type="button">复制选中文案</button>
+          <button class="btn btn-ghost btn-sm" id="batchMarkReady" type="button">标为就绪</button>
+          <button class="btn btn-ghost btn-sm" id="batchMarkUploaded" type="button">标为已上传</button>
+          <button class="btn btn-ghost btn-sm" id="batchCheckSelected" type="button">校验选中链接</button>
+          <button class="btn btn-ghost btn-sm" id="batchOpenPublish" type="button">打开发布页</button>
+        </div>
+
+        <div class="batch-platforms" id="batchPlatforms"></div>
+      </div>
+
+      <div class="batch-check-panel hidden" id="batchCheckPanel">
+        <p class="batch-check-intro">
+          把已经发出去的链接连平台名一起粘进来（一行一个），会自动识别平台、检查重复与平台错配，
+          再抓取公开页核对标题和封面。封面按每个平台的封面位比例分别比对，不是只比一张原图。
+        </p>
+        <textarea id="batchCheckText" class="batch-check-text" spellcheck="false" placeholder="抖音 https://www.douyin.com/video/7xxxxxxxxxx&#10;小红书 https://www.xiaohongshu.com/explore/xxxxxxxx&#10;B站 https://www.bilibili.com/video/BVxxxxxxxx"></textarea>
+        <div class="batch-check-toolbar">
+          <button class="btn btn-primary" id="batchCheckRun" type="button">开始校验</button>
+          <button class="btn btn-ghost" id="batchCheckClipboard" type="button">读剪贴板并校验</button>
+          <button class="btn btn-ghost" id="batchCheckFill" type="button">填入当前批次链接</button>
+          <label class="muted-sm" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+            <input type="checkbox" id="batchCheckOffline"> 只做本地检查（不联网）
+          </label>
+          <span class="muted-sm" id="batchCheckState"></span>
+        </div>
+        <div class="batch-check-summary" id="batchCheckSummary"></div>
+        <div class="batch-results" id="batchResults"></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="batch-platform-modal hidden" id="batchPlatformModal">
+    <div class="batch-platform-dialog">
+      <div class="batch-platform-dialog-head">
+        <strong>这个批次要发的平台</strong>
+        <button class="batch-head-btn close" id="batchPlatformClose" type="button" title="关闭">×</button>
+      </div>
+      <p class="batch-platform-hint">只给勾选的平台建文案行；取消勾选会删掉那一行的文案和链接。</p>
+      <div class="batch-platform-list" id="batchPlatformList"></div>
+      <div class="batch-platform-dialog-foot">
+        <button class="btn btn-ghost btn-sm" id="batchPlatformAll" type="button">全选</button>
+        <button class="btn btn-ghost btn-sm" id="batchPlatformNone" type="button">全不选</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost btn-sm" id="batchPlatformCancel" type="button">取消</button>
+        <button class="btn btn-primary btn-sm" id="batchPlatformApply" type="button">应用</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="batch-resize" id="batchResize" title="拖动缩放"></div>
+</div>
+<!-- batch-window:end -->
+
+<div class="toasts" id="toasts"></div>
+<script>
+/* 独立窗口页不引 app.js（那是操作台本体），只把 toast 需要的那几行搬过来 */
+window.toast = function toast(msg, type, durationMs) {
+  const box = document.getElementById('toasts');
+  if (!box) return null;
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type || '');
+  el.textContent = msg;
+  box.appendChild(el);
+  const life = durationMs || (type === 'err' ? 4600 : 2600);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity .3s';
+    setTimeout(() => el.remove(), 320);
+  }, life);
+  return el;
+};
+</script>
+<script src="batch-window.js"></script>
+</body>
+</html>

@@ -11,7 +11,7 @@ const response = { errno: 0, data: { user: { name: '测试创作者', id: 123456
   avatar: '//pic.rmb.bdstatic.com/bjh/user/fixture.jpeg' } } };
 
 async function fetchFixture(json, status = 200) {
-  const calls = { updates: [], downloads: [], pages: 0 };
+  const calls = { updates: [], downloads: [], pages: 0, merges: [] };
   const context = {
     newPage: async () => { calls.pages++; throw Error('Recommendation DOM must never be used'); },
     request: { get: async url => {
@@ -24,7 +24,13 @@ async function fetchFixture(json, status = 200) {
     fs: {}, path,
     './platforms': { getPlatform: () => platform },
     './browser': { isRunning: () => true, sessions: new Map([['fixture', { context }]]) },
-    './store': { updateAccount: (_, patch) => calls.updates.push(patch), addLog() {} },
+    './store': { updateAccount: (_, patch) => calls.updates.push(patch), addLog() {}, getAccount: () => null },
+    /* 身份写回后 lib/profile.js 会合并重复账号（账号库里同一个人只留一条）。
+     * 这个用例只验证昵称/头像/站内号的解析，永远只有一个账号，所以打桩成「没有重复」。 */
+    './account-merge': {
+      mergeDuplicates: async (accId) => { calls.merges.push(accId); return { account: null, merged: false, mergedAccountIds: [] }; },
+      responseFields: () => ({ duplicate: false, merged: false, mergedAccountIds: [] }),
+    },
   };
   const sandbox = { module: { exports: {} }, require: id => {
     assert.ok(id in dependencies, 'Unexpected dependency: ' + id);
@@ -43,6 +49,8 @@ async function fetchFixture(json, status = 200) {
   assert.equal(good.result.id, '123456');
   assert.equal(good.result.source, 'profile-api');
   assert.equal(good.calls.updates[0].nickname, '测试创作者');
+  /* 身份写回之后一定会走一次重复合并；失败/无身份的分支不该走到那一步 */
+  assert.deepEqual(good.calls.merges, ['fixture']);
   assert.deepEqual(good.calls.downloads, ['https://pic.rmb.bdstatic.com/bjh/user/fixture.jpeg']);
   assert.equal(platform.verify.parse(response).profile.name, '测试创作者');
   for (const json of [null, {}, { errno: 1, data: response.data }, { errno: 0, data: { name: '推荐作者', avatar: 'https://fixture.invalid/wrong.png' } },
@@ -53,6 +61,7 @@ async function fetchFixture(json, status = 200) {
     assert.equal(bad.result.ok, false);
     assert.equal(bad.calls.updates.length, 0);
     assert.equal(bad.calls.downloads.length, 0);
+    assert.equal(bad.calls.merges.length, 0);
   }
   const badHttp = await fetchFixture(response, 500);
   assert.equal(badHttp.result.ok, false);

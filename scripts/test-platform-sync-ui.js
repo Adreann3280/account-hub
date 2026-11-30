@@ -1,5 +1,9 @@
 'use strict';
-// Pure controller fixtures + actual static frontend. No live accounts/services.
+// 三段验收：
+//   1) vm 里跑 public/platform-sync.js 控制器（request 桩只认 /api/distribute/sync-plan）；
+//   2) 源码静态检查（旧探测接口/硬拦逻辑确实没了）；
+//   3) 真浏览器（playwright-core + Edge headless）跑账号管理页的手工关联面板。
+// 不连真服务、不碰真实 data 目录；浏览器起不来直接判失败，绝不静默跳过。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -7,262 +11,269 @@ const path = require('node:path');
 const vm = require('node:vm');
 const express = require('express');
 const { chromium } = require('playwright-core');
-const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-platform-sync-ui-'));
-process.env.AH_DATA_DIR = isolated;
 const { PLATFORMS } = require('../lib/platforms');
+
+const root = path.resolve(__dirname, '..');
+const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
 const accounts = [
   { id: 'source-dcd', platform: 'dongchedi', platformName: '懂车帝', nickname: '同名测试账号' },
-  { id: 'target-toutiao', platform: 'toutiao', platformName: '今日头条', nickname: '同名测试账号' },
-  { id: 'other-toutiao', platform: 'toutiao', platformName: '今日头条', nickname: '同名测试账号' },
-  { id: 'other-bjh', platform: 'baijiahao', platformName: '百家号', nickname: '另一个账号' },
-].map(account => ({ ...account, summary: {}, loginState: 'logged_in' }));
+  { id: 'target-tt', platform: 'toutiao', platformName: '今日头条', nickname: '同名测试账号' },
+  { id: 'other-tt', platform: 'toutiao', platformName: '今日头条', nickname: '同名测试账号' },
+];
 const source = accounts[0].id, target = accounts[1].id, other = accounts[2].id;
+
 function planFor(ids, type) {
-  const covered = ids.includes(source) && ids.includes(target) && type === 'video' ? [{ accountId: target, viaAccountId: source, relationId: 'dcd-to-toutiao', reason: '已验证此懂车帝账号的平台同步目标为该头条账号' }] : [];
-  return { requestedAccountIds: ids, directAccountIds: ids.filter(id => !covered.some(row => row.accountId === id)), covered,
-    unselectedSyncTargets: ids.includes(source) && !ids.includes(target) && type === 'video' ? [{ accountId: target, viaAccountId: source, reason: '已开启视频同步' }] : [],
-    unknown: ids.filter(id => id === other).map(accountId => ({ accountId, reason: '尚未验证' })) };
+  const covered = ids.includes(source) && ids.includes(target) && type === 'video'
+    ? [{ accountId: target, viaAccountId: source, relationId: 'rel_dcd_tt', reason: '关联表配置为由源账号平台同步，本次不直接发送；尚未确认同步成功' }]
+    : [];
+  return { requestedAccountIds: ids, directAccountIds: ids.filter((id) => !covered.some((row) => row.accountId === id)), covered,
+    unselectedSyncTargets: ids.includes(source) && !ids.includes(target) && type === 'video'
+      ? [{ accountId: target, viaAccountId: source, reason: '关联表里这个源账号还会同步到未勾选的账号' }] : [],
+    unknown: [], conflicts: [] };
 }
-async function controllerTests() {
-  const window = {};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../public/platform-sync.js'), 'utf8'), { window, AbortController });
-  let time = Date.now(), refreshes = 0;
-  const waiting = [];
-  const manager = window.PlatformSync.createManager({ getAccounts: () => accounts, now: () => time, request: async (url, options = {}) => {
-    if (url === '/api/platform-sync') return { accounts: [] };
-    const body = JSON.parse(options.body);
-    if (url === '/api/platform-sync/refresh') { refreshes++; return { accounts: body.accountIds.map(accountId => ({ accountId, status: 'verified', checkedAt: new Date(time).toISOString() })) }; }
-    return new Promise(resolve => waiting.push({ body, signal: options.signal, resolve }));
-  } });
+
+function loadFrontend() {
+  const context = { window: {}, AbortController, console, setImmediate };
+  vm.runInNewContext(read('public/platform-sync.js'), context);
+  return context.window.PlatformSync;
+}
+
+function controllerTests() {
+  const PlatformSync = loadFrontend();
+  assert.deepEqual(Object.keys(PlatformSync).sort(), ['accountLabel', 'createManager', 'createPanel', 'decorateAccounts', 'describe'],
+    '前端 manager 只暴露控制器/面板/文案，不再有记录缓存');
+  const urls = [], waiting = [];
+  const manager = PlatformSync.createManager({ getAccounts: () => accounts,
+    request: async (url, options = {}) => {
+      urls.push(url);
+      if (url !== '/api/distribute/sync-plan') throw new Error('前端不许请求 ' + url);
+      const body = JSON.parse(options.body);
+      return new Promise((resolve) => waiting.push({ body, signal: options.signal, resolve }));
+    } });
+  assert.equal(manager.records, undefined, '不再缓存平台探测结果');
+  assert.equal(manager.typedRecords, undefined);
+  assert.equal(manager.load, undefined);
+
   const controller = manager.createController();
-  let first = controller.update([source, target], 'video');
-  await new Promise(resolve => setImmediate(resolve));
-  const latest = controller.update([target], 'video');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(waiting[0].signal.aborted, true);
-  waiting[1].resolve({ plan: planFor([target], 'video') }); await latest;
-  waiting[0].resolve({ plan: planFor([source, target], 'video') }); await first;
-  assert.deepEqual(Array.from(controller.state.plan.directAccountIds), [target]);
-  assert.equal(controller.state.plan.covered.length, 0, 'a late source selection must not suppress a target-only plan');
-  assert.equal(refreshes, 0, '前端不再自动 POST 查询同步关系，只读服务端缓存');
-  await controller.update([target], 'video'); assert.equal(waiting.length, 2, 'unchanged plans are cached');
-  time += 10 * 60 * 1000 + 1;
-  // 计划缓存不再按十分钟过期：同一勾选只在首次算一次
-  await controller.update([target], 'video'); assert.equal(waiting.length, 2, '计划不再按十分钟自动重算');
-  assert.equal(refreshes, 0, '时间过去多久都不会自动查询平台');
-  const independent = manager.createController();
-  const independentWork = independent.update([source, target], 'video'); await new Promise(resolve => setImmediate(resolve));
-  waiting[2].resolve({ plan: planFor([source, target], 'video') }); await independentWork;
-  assert.equal(independent.state.plan.covered.length, 1); assert.equal(controller.state.plan.covered.length, 0);
-  const calls = [];
-  const legacyManager = window.PlatformSync.createManager({ getAccounts: () => accounts, request: async url => { calls.push(url); return { ok: true, items: [] }; } });
-  const legacy = legacyManager.createController(); await legacy.update([source], 'video');
-  assert.deepEqual(calls, ['/api/platform-sync'], 'older services must not receive unsupported POST requests');
-  assert.equal(legacy.state.plan.unknown.length, 1); assert.equal(legacy.state.loading, false);
-  let typedRefreshes = 0;
-  const typedManager = window.PlatformSync.createManager({ getAccounts: () => accounts, now: () => time, request: async (url, options = {}) => {
-    if (url === '/api/platform-sync') return { accounts: [source, target].map(accountId => ({ accountId, contentType: 'article', status: 'unknown', checkedAt: new Date(time).toISOString(),
-      byType: { video: { status: 'verified', checkedAt: new Date(time).toISOString() }, article: { status: 'unknown', checkedAt: new Date(time).toISOString(), reason: '文章同步尚未核实' } } })) };
-    const body = JSON.parse(options.body);
-    if (url === '/api/platform-sync/refresh') { typedRefreshes++; return { accounts: [] }; }
-    return { plan: planFor(body.accountIds, body.contentType) };
-  } });
-  const typed = typedManager.createController();
-  await typed.update([source, target], 'video'); assert.equal(typed.state.plan.unknown.length, 0);
-  await typed.update([source, target], 'article'); assert.ok(typed.state.plan.unknown.some(row => row.accountId === source));
-  await typed.update([source, target], 'video');
-  assert.equal(typed.state.plan.unknown.length, 0, 'returning to video must not use the latest unknown article status');
-  assert.equal(typed.state.plan.covered.length, 1); assert.equal(typedRefreshes, 0, 'GET byType populates both content types without any query');
-  console.log('PASS: stale/aborted plans ignored, permanent plan cache, independent popup plans and older-service unknown fallback.');
+  const first = controller.update([source, target], 'video');
+  return (async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(urls, ['/api/distribute/sync-plan'], '只向后端要本地计算出来的计划');
+    // 旧请求被新勾选取代时必须中止
+    const latest = controller.update([target], 'video');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(waiting[0].signal.aborted, true, '被取代的计划请求要 abort');
+    waiting[1].resolve({ plan: planFor([target], 'video') });
+    await latest;
+    waiting[0].resolve({ plan: planFor([source, target], 'video') });
+    await first;
+    assert.deepEqual(Array.from(controller.state.plan.directAccountIds), [target], '迟到的旧结果不能覆盖新计划');
+    assert.equal(controller.state.plan.covered.length, 0);
+
+    // 同一勾选只算一次
+    await controller.update([target], 'video');
+    assert.equal(waiting.length, 2, '同样的勾选不重复请求');
+    // 空白选择：不发请求，直接空计划
+    const empty = controller.update([], 'video');
+    await empty;
+    assert.equal(waiting.length, 2);
+    assert.deepEqual(Array.from(controller.state.plan.requestedAccountIds), []);
+    assert.equal(controller.state.loading, false);
+
+    // 计划与勾选不一致时退回 unknown（全部直发），并给错误提示
+    const mismatch = controller.update([source, target], 'video');
+    await new Promise((resolve) => setImmediate(resolve));
+    waiting[2].resolve({ plan: planFor([source], 'video') });
+    await mismatch;
+    assert.deepEqual(Array.from(controller.state.plan.directAccountIds), [source, target], '不一致的计划不能静默采用');
+    assert.match(controller.state.error, /不一致/);
+
+    // 服务端返回的计划被 accept 直接接管（建任务后的 syncPlan）
+    const accept = manager.createController();
+    const work = accept.update([source, target], 'video');
+    await new Promise((resolve) => setImmediate(resolve));
+    waiting[3].resolve({ plan: planFor([source, target], 'video') });
+    await work;
+    const before = JSON.stringify(accept.state.plan);
+    accept.accept(planFor([source], 'video'), [source, target], 'video');
+    assert.equal(JSON.stringify(accept.state.plan), before, '与当前勾选不一致的预览计划不能替换现有计划');
+    accept.accept(planFor([source, target], 'video'), [source, target], 'video');
+    assert.equal(accept.state.plan.covered.length, 1);
+
+    // 文案：手工关联语义
+    const lines = PlatformSync.describe(accept.state, accounts);
+    assert.match(lines[0], /已选 2 个 · 直接发送 1 个 · 按关联表跳过 1 个/);
+    assert.ok(lines.some((line) => /已配置由 .* 平台同步，本次不直接发送（尚未确认同步成功）/.test(line)), lines.join('\n'));
+    assert.ok(!lines.some((line) => /预计平台同步|核对/.test(line)), '旧「核对/预计同步」措辞必须消失');
+    const sideEffect = PlatformSync.describe({ loading: false, plan: planFor([source], 'video') }, accounts);
+    assert.ok(sideEffect.some((line) => line.startsWith('涉及未勾选账号')));
+    const conflictText = PlatformSync.describe({ loading: false, plan: { ...planFor([source], 'video'),
+      conflicts: [{ code: 'SYNC_CONFLICT', reason: '多个源账号都会同步到同一目标账号，可能重复投递；不会阻断本次发送' }] } }, accounts);
+    assert.ok(conflictText.some((line) => line.startsWith('关联配置提醒：')));
+    assert.deepEqual(Array.from(PlatformSync.describe(null, accounts)), ['同步计划尚未计算']);
+    assert.deepEqual(Array.from(PlatformSync.describe({ loading: true }, accounts)), ['正在计算同步计划…']);
+    assert.equal(PlatformSync.accountLabel(accounts, source), '同名测试账号 · 懂车帝');
+    assert.equal(PlatformSync.accountLabel(accounts, 'gone'), 'gone');
+  })();
 }
 
-const refreshCalls = [], planCalls = [], retryCalls = [];
-let releaseInitialPlan, planStarted;
-const initialPlan = new Promise(resolve => { planStarted = resolve; });
-const app = express(); app.use(express.json());
-// 服务端缓存：前端只能读这份，绝不能自己发起查询（POST /api/platform-sync/refresh 已不再被调用）。
-const cachedStatus = accountId => accountId === other ? 'unknown' : 'verified';
-const cachedRow = accountId => ({ accountId, platform: accounts.find(row => row.id === accountId).platform, status: cachedStatus(accountId),
-  checkedAt: new Date().toISOString(), relations: [], reason: cachedStatus(accountId) === 'verified' ? '' : '尚未查询关联同步',
-  byType: Object.fromEntries(['video', 'imageText', 'article'].map(type => [type, {
-    status: accountId === source && type === 'article' ? 'unsupported' : cachedStatus(accountId),
-    checkedAt: new Date().toISOString(), relations: [],
-    reason: accountId === source && type === 'article' ? '该内容形态不支持自动查询发布同步' : cachedStatus(accountId) === 'verified' ? '' : '尚未查询关联同步' }])) });
-const refreshAllCalls = [];
-let syncProgress = null, syncPolls = 0;
-app.get('/api/platform-sync', (req, res) => {
-  if (syncProgress?.active) {
-    // 前两次轮询还在跑，第三次收工：驱动前端轮询与完成提示
-    if (++syncPolls >= 3) syncProgress = { ...syncProgress, done: syncProgress.total, active: false, finishedAt: new Date().toISOString() };
-    else syncProgress = { ...syncProgress, done: syncPolls };
+function staticTests() {
+  const html = read('public/index.html');
+  assert.match(html, /id="assocPanel"/, '账号管理页要有手工关联表面板');
+  for (const id of ['assocSummary', 'assocSource', 'assocTarget', 'assocList', 'btnAssocAdd']) {
+    assert.match(html, new RegExp('id="' + id + '"'), '缺少 #' + id);
   }
-  res.json({ ok: true,
-    progress: syncProgress || { total: 0, done: 0, current: '', startedAt: null, finishedAt: null, error: '', active: false },
-    accounts: accounts.map(account => cachedRow(account.id)) });
-});
-app.post('/api/platform-sync/refresh', (req, res) => {
-  refreshCalls.push(req.body);
-  res.json({ ok: true, accounts: req.body.accountIds.map(accountId => ({ accountId, contentType: req.body.contentType, platform: accounts.find(row => row.id === accountId).platform, status: 'unknown', checkedAt: new Date().toISOString(), relations: [] })) });
-});
-// 账号管理界面的「刷新同步关系」：异步点火 + 轮询进度
-app.post('/api/platform-sync/refresh-all', (req, res) => {
-  refreshAllCalls.push(req.body);
-  const types = req.body.contentTypes || [];
-  syncProgress = { total: types.length * accounts.length, done: 0, current: source + ' · video',
-    startedAt: new Date().toISOString(), finishedAt: null, error: '', active: true };
-  syncPolls = 0;
-  res.json({ ok: true, started: true, progress: syncProgress });
-});
-app.post('/api/distribute/sync-plan', (req, res) => {
-  planCalls.push(req.body);
-  const reply = () => res.json({ ok: true, plan: planFor(req.body.accountIds, req.body.contentType) });
-  // 第一次计划请求挂起：等价于「首次核对还没完成」，此时必须禁发
-  if (planCalls.length === 1) { releaseInitialPlan = reply; planStarted(); }
-  else reply();
-});
-app.post('/api/jobs/:id/retry', (req, res) => { retryCalls.push(req.body); res.json({ ok: true }); });
-app.use('/api', (req, res) => {
-  if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
-  if (req.path === '/accounts') return res.json({ ok: true, accounts });
-  if (req.path === '/analytics') return res.json({ ok: true, totals: {}, series: [], platforms: [], top: [], days: 30 });
-  if (req.path === '/wechat-sync') return res.json({ ok: true, sync: { running: false, enabled: false } });
-  res.json({ ok: true, items: [], jobs: [], total: 0, scheduled: 0 });
-});
-app.use(express.static(path.join(__dirname, '..', 'public')));
+  assert.equal((html.match(/class="assoc-type"/g) || []).length, 3, '视频/图文/文章三个勾选框');
+  for (const gone of ['syncPanel', 'syncSummary', 'btnSyncRefresh', 'syncTypeVideo', 'syncTypeArticle', 'syncRunState']) {
+    assert.equal(html.includes(gone), false, '#' + gone + ' 必须已经从账号管理页删除');
+  }
 
-(async () => {
-  await controllerTests();
-  const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
+  const app = read('public/app.js');
+  for (const gone of ['/api/platform-sync', 'loadSyncStatus', 'renderSyncStatus', 'runSyncRefreshNow', 'SYNC_POLL_MS', 'SYNC_POLL_MAX']) {
+    assert.equal(app.includes(gone), false, 'app.js 里不能再有 ' + gone);
+  }
+  assert.ok(app.includes('/api/associations'), 'app.js 要读写关联表接口');
+  assert.ok(app.includes('loadAssociations'), 'app.js 进入账号管理时要加载关联表');
+  assert.ok(app.includes('renderAssociations'));
+  assert.equal(app.includes("distSyncController?.state.plan?.conflicts?.length"), false, 'conflicts 不再硬拦发送');
+  assert.ok(app.includes('等待同步计划计算完成'));
+
+  const frontend = read('public/platform-sync.js');
+  assert.equal(frontend.includes('/api/platform-sync'), false, '前端不再读写自动探测接口');
+  assert.ok(frontend.includes('/api/distribute/sync-plan'));
+  assert.ok(frontend.includes('系统不再自动探测平台同步开关'));
+
+  const popup = read('public/platform-window.js');
+  assert.equal(popup.includes('plan?.conflicts'), false, '独立窗口也不再用 conflicts 硬拦发送');
+  assert.ok(popup.includes('正在计算同步计划'));
+
+  const server = read('server.js');
+  assert.equal(server.includes('/api/platform-sync'), false, '服务端不再暴露自动探测接口');
+  assert.ok(server.includes("app.get('/api/associations'"));
+  assert.ok(server.includes("app.post('/api/associations'"));
+  assert.ok(server.includes("app.delete('/api/associations/:id'"));
+  assert.equal(server.includes('platformSync.checking'), false);
+  assert.equal(server.includes('platformSync.assertPlan'), false);
+
+  const service = read('lib/platform-sync.js');
+  assert.equal(service.includes('inspectPage'), false, 'guard 不再读取发布页');
+  assert.equal(service.includes('nativeSyncByType'), false, '不再读账号上的旧探测数据');
+  assert.equal(fs.existsSync(path.join(root, 'lib/platform-sync-probe.js')), false);
+  assert.equal(fs.existsSync(path.join(root, 'scripts/test-platform-sync-probe.js')), false);
+}
+
+/* ---------------- 3) 真浏览器：账号管理页的手工关联面板 ---------------- */
+
+function associationServer() {
+  // 服务端桩：关联表存在内存里，POST/DELETE 会真的改它，前端刷新就能看到新状态。
+  const state = {
+    relations: [{ id: 'rel_seed', sourceAccountId: source, targetAccountId: target, contentTypes: ['video'],
+      enabled: true, note: '种子关联', createdAt: '2026-11-07T00:00:00.000Z', updatedAt: '2026-11-07T00:00:00.000Z' }],
+    posts: [], deletes: [], planCalls: [],
+  };
+  const listAccounts = () => accounts.map((account) => ({ id: account.id, platform: account.platform,
+    platformName: account.platformName, nickname: account.nickname }));
+  const app = express();
+  app.use(express.json());
+  app.get('/api/associations', (req, res) => res.json({ ok: true, relations: state.relations, accounts: listAccounts() }));
+  app.post('/api/associations', (req, res) => {
+    const body = req.body || {};
+    state.posts.push(body);
+    if (body.id) state.relations = state.relations.map((row) => (row.id === body.id ? { ...row, enabled: body.enabled !== false } : row));
+    else state.relations = [...state.relations, { id: 'rel_added_' + state.posts.length, sourceAccountId: body.sourceAccountId,
+      targetAccountId: body.targetAccountId, contentTypes: body.contentTypes || [], enabled: body.enabled !== false, note: body.note || '' }];
+    res.json({ ok: true, relations: state.relations });
+  });
+  app.delete('/api/associations/:id', (req, res) => {
+    state.deletes.push(req.params.id);
+    state.relations = state.relations.filter((row) => row.id !== req.params.id);
+    res.json({ ok: true, relations: state.relations });
+  });
+  app.post('/api/distribute/sync-plan', (req, res) => {
+    state.planCalls.push(req.body || {});
+    res.json({ ok: true, plan: planFor((req.body || {}).accountIds || [], (req.body || {}).contentType) });
+  });
+  app.use('/api', (req, res) => {
+    if (req.path === '/meta') return res.json({ ok: true, platforms: PLATFORMS, engine: null });
+    if (req.path === '/accounts') return res.json({ ok: true, accounts });
+    if (req.path === '/analytics') return res.json({ ok: true, totals: {}, series: [], platforms: [], top: [], days: 30 });
+    if (req.path === '/wechat-sync') return res.json({ ok: true, sync: { running: false, enabled: false } });
+    res.json({ ok: true, items: [], jobs: [], total: 0, scheduled: 0, accounts: [], groups: [], logs: [], contents: [] });
+  });
+  app.use(express.static(path.join(root, 'public')));
+  return { app, state };
+}
+
+async function browserTests() {
+  const { app, state } = associationServer();
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
   const origin = 'http://127.0.0.1:' + server.address().port;
   let browser;
   try {
-    for (const asset of ['platform-sync.js', 'app.js', 'styles.css', 'platform-window.js', 'platform-preview.js']) {
-      const response = await fetch(origin + '/' + asset + '?v=sync-fixture');
-      assert.equal(response.status, 200, asset + ' must remain available through a cache-version URL');
-      assert.match(response.headers.get('cache-control'), /max-age=0/, 'frontend code revalidates rather than retaining an immutable cached copy');
-    }
+    // 浏览器起不来就抛：静默跳过等于假绿
     browser = await chromium.launch({ executablePath: require('../lib/browser').EXEC.path, headless: true });
     const context = await browser.newContext({ viewport: { width: 1500, height: 1050 } });
-    await context.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
-    await context.route('**/api/distribute/media', route => route.fulfill({ json: { ok: true, mediaId: 'sync-ui-media' } }));
-    await context.route('**/api/distribute/preview', async route => {
-      const json = (route.request().headers()['content-type'] || '').includes('application/json');
-      const body = json ? route.request().postDataJSON() : Object.fromEntries(await new Response(route.request().postDataBuffer(), { headers: { 'content-type': route.request().headers()['content-type'] } }).formData());
-      const ids = JSON.parse(body.accountIds || '[]');
-      await route.fulfill({ json: { ok: true, syncPlan: planFor(ids, body.contentType), contentType: body.contentType, images: [], mediaErrors: [], items: ids.map(id => {
-        const account = accounts.find(row => row.id === id);
-        return { accountId: id, accountName: account.nickname, platform: account.platform, platformName: account.platformName, title: body.title, desc: body.desc, topics: [], blocked: false, warnings: [], limits: {}, charCount: {} };
-      }) } });
-    });
-    let runPosts = 0;
-    await context.route('**/api/distribute/run', route => { runPosts++; return route.fulfill({ json: { ok: false, error: 'Fixture never executes publishing' } }); });
-    const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message));
-    await page.goto(origin, { waitUntil: 'networkidle' }); await page.click('[data-view="distribute"]');
-    await page.fill('#distTitle', '同步视频夹具'); await page.fill('#distDesc', '测试文案');
-    await page.setInputFiles('#distVideo', { name: 'fixture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video fixture, not a real upload') });
-    await page.check('[data-acc="' + source + '"]');
-    await initialPlan;
-    assert.equal(await page.locator('#btnDistRun').isDisabled(), true);
-    assert.ok((await page.evaluate(() => distGuardReasons(true))).some(reason => reason.includes('同步关系')));
-    await page.evaluate(() => runDistribute());
-    assert.equal(runPosts, 0, 'a direct run call also refuses to submit while the first plan is unfinished');
-    releaseInitialPlan();
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('涉及未勾选账号'));
-    assert.equal(await page.locator('[data-acc="' + target + '"]').isChecked(), false);
-    assert.match(await page.locator('#distSyncPlan').innerText(), /懂车帝.*今日头条/s);
-    assert.equal(refreshCalls.length, 0, '选择账号只向后端要计划，前端不发起任何平台查询');
-    await page.check('[data-acc="' + target + '"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 1 个'));
-    assert.equal(await page.locator('[data-acc="' + target + '"]').isChecked(), true, 'coverage must preserve the requested target checkbox');
-    assert.match(await page.locator('[data-acc="' + target + '"]').locator('xpath=ancestor::label[1]').innerText(), /由.*懂车帝.*不直接发送/s);
-    await page.check('[data-acc="' + other + '"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('直接发送 2 个'));
-    assert.match(await page.locator('[data-acc="' + other + '"]').locator('xpath=ancestor::label[1]').innerText(), /尚未验证/);
-    assert.equal(await page.locator('[data-acc="' + other + '"]').locator('xpath=ancestor::label[1]').innerText().then(text => text.includes('不直接发送')), false, 'a matching nickname is not a verified relation');
-    await page.fill('#distTitle', '同步视频夹具'); await page.fill('#distDesc', '测试文案');
-    await page.setInputFiles('#distVideo', { name: 'fixture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video fixture, not a real upload') });
-    await page.evaluate(() => previewDistribute(true));
-    const requested = await page.evaluate(() => JSON.parse(buildDistForm(true).get('accountIds')));
-    assert.deepEqual(requested, [source, target, other], 'the frontend preserves every requested account for the server final guard');
-    assert.match(await page.locator('.platform-sync-card').innerText(), /懂车帝.*不直接发送/s);
-    if (process.env.AH_TEST_OUTPUT_DIR) {
-      fs.mkdirSync(process.env.AH_TEST_OUTPUT_DIR, { recursive: true });
-      await page.locator('#distSyncPlan').screenshot({ path: path.join(process.env.AH_TEST_OUTPUT_DIR, 'platform-sync-plan.png') });
-    }
-    console.log('PASS: DCD→Toutiao coverage, unselected-target side effect, unchanged checkboxes and no same-name inference.');
+    await context.route('**/*', (route) => (route.request().url().startsWith(origin + '/') ? route.continue() : route.abort()));
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto(origin, { waitUntil: 'networkidle' });
+    await page.click('[data-view="accounts"]');
 
-    const popupEvent = page.waitForEvent('popup');
-    await page.locator('#distAccounts [data-preview-account="' + target + '"]').click();
-    const popup = await popupEvent; await popup.waitForLoadState();
-    await popup.waitForFunction(() => document.querySelector('#platformSyncPlan').textContent.includes('直接发送 1 个') && !document.querySelector('#sendPreview').disabled);
-    assert.match(await popup.locator('#platformSyncPlan').innerText(), /预计平台同步 0 个/);
-    assert.ok(planCalls.some(call => call.accountIds.length === 1 && call.accountIds[0] === target), 'the target-only popup fetches its own plan');
-    assert.match(await page.locator('#distSyncPlan').innerText(), /预计平台同步 1 个/);
-    await popup.close();
-    // 分发页不再有任何查询按钮：唯一入口是跳到账号管理界面手动刷新
-    assert.equal(await page.locator('#distSyncPlan [data-sync-selected], #distSyncPlan [data-sync-all], #distSyncPlan [data-sync-platforms]').count(), 0, '分发页不允许发起任何平台查询');
-    assert.equal(await page.locator('#distSyncPlan [data-sync-goto]').count(), 1);
-    await page.click('#distSyncPlan [data-sync-goto]');
-    await page.waitForFunction(() => !document.querySelector('#view-accounts').classList.contains('hidden'));
-    assert.equal(await page.locator('#syncPanel').count(), 1, '账号管理界面有手动刷新同步关系的面板');
-    assert.equal(refreshCalls.length, 0, '跳到账号管理也不会自动发起查询，必须用户点按钮');
-    // 点「刷新同步关系」：三个内容形态一起查，进度靠轮询 GET /api/platform-sync
-    await page.click('#btnSyncRefresh');
-    await page.waitForFunction(() => !document.querySelector('#syncRunState').classList.contains('hidden'), null, { timeout: 10000 });
-    assert.equal(await page.locator('#btnSyncRefresh').isDisabled(), true, '刷新进行中按钮禁用');
-    await page.waitForFunction(() => /上次刷新/.test(document.querySelector('#syncSummary').textContent), null, { timeout: 30000 });
-    assert.deepEqual(refreshAllCalls.at(-1).contentTypes, ['video', 'imageText', 'article'], '账号管理刷新会查平台支持的全部内容形态');
-    assert.equal(refreshCalls.length, 0, '账号管理刷新走 refresh-all，不再用老的按内容形态接口');
-    assert.equal(await page.locator('#btnSyncRefresh').isDisabled(), false, '刷新结束后按钮恢复可点');
-    await page.click('[data-view="distribute"]');
-    await page.waitForFunction(() => !document.querySelector('#view-distribute').classList.contains('hidden'));
-    const beforeType = planCalls.length;
-    await page.check('input[name="distType"][value="article"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 0 个'));
-    assert.equal(refreshCalls.length, 0, '切换内容形态也不查平台，只重新向后端要计划');
-    assert.ok(planCalls.length > beforeType, 'a different content type asks the server for its own plan');
-    assert.equal(await page.locator('#distAccounts [data-acc="' + source + '"]').count(), 0, 'DCD video sync must not be applied to unsupported article publishing');
-    await page.check('input[name="distType"][value="video"]'); await page.check('#distAccounts [data-acc="' + source + '"]');
-    await page.waitForFunction(() => document.querySelector('#distSyncPlan').textContent.includes('预计平台同步 1 个'));
-    assert.equal(refreshCalls.length, 0, '切回视频同样只用缓存，不查平台');
-    assert.equal(await page.locator('#distAccounts [data-acc="' + source + '"]').locator('xpath=ancestor::label[1]').innerText().then(text => text.includes('尚未验证')), false);
-    console.log('PASS: independent popup scope, no query buttons on the distribute page and type-specific plans.');
+    // 进入账号管理：摘要显示「N 条关联 · M 条启用」，列表渲染出「源 → 目标」
+    await page.waitForFunction(() => document.querySelector('#assocSummary')?.textContent.includes('1 条关联 · 1 条启用'));
+    assert.equal(await page.locator('#assocList [data-assoc-row]').count(), 1);
+    const seedRow = page.locator('#assocList [data-assoc-row="rel_seed"]');
+    assert.match(await seedRow.innerText(), /同名测试账号 · 懂车帝\s*→\s*同名测试账号 · 今日头条/s);
+    assert.match(await seedRow.innerText(), /视频/);
+    assert.equal(await seedRow.locator('[data-assoc-toggle]').isChecked(), true);
 
-    await page.evaluate(({ source, target, other }) => {
-      const job = { id: 'sync-job', status: 'finished', mode: 'submit', content: {}, items: [
-        { accountId: source, platform: 'dongchedi', status: 'success', steps: [] },
-        { accountId: target, platform: 'toutiao', status: 'need_confirm', syncFromAccountId: source, steps: [] },
-        { accountId: other, platform: 'toutiao', status: 'failed', steps: [] },
-      ] };
-      S.distJobId = job.id; S.distJob = job; renderDistJob(job, 'history');
-      return retryDistItem(target);
-    }, { source, target, other });
-    const row = page.locator('#historyJobTable tbody tr').filter({ hasText: '等待平台同步核验' });
-    assert.equal(await row.count(), 1); assert.equal(await row.locator('[data-retry], [data-confirm]').count(), 0);
-    assert.equal(await page.locator('#historyJobTable [data-retry="' + other + '"]').count(), 1);
-    assert.equal(retryCalls.length, 0); assert.deepEqual(errors, []);
-    // 旧版本预写进待处理条目的「正在核对已缓存的平台同步关系」必须被归一成真实的排队状态：
-    // 发布链路已经不查询平台，这句文案在任何情况下都不该再出现。
-    await page.evaluate(() => renderDistJob({ id: 'legacy-message-fixture', status: 'running', mode: 'fill', content: {}, items: [
-      { accountId: 'source-dcd', platform: 'dongchedi', status: 'running', message: '开始处理', steps: [] },
-      { accountId: 'target-tt', platform: 'toutiao', status: 'pending', message: '正在核对已缓存的平台同步关系，尚未直接发送', steps: [] }] }, 'history'));
-    const legacyText = await page.locator('#historyJobTable').innerText();
-    assert.equal(legacyText.includes('正在核对已缓存'), false, '旧的预写文案不能再出现在排队条目上');
-    assert.match(legacyText, /排队中，等待前一个账号完成/);
-    // 服务端已经不再写 syncChecking（发布链路不查询平台），这里只验证前端兼容旧数据：
-    // 只有任务确实在跑时才会认这个字段，已结束的任务不会被残留值卡在「正在核对」。
-    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'running', syncChecking: true, mode: 'submit', content: {}, items: [{ accountId: 'source-dcd', platform: 'dongchedi', status: 'pending', message: '正在核对同步关系', steps: [] }] }, 'history'));
-    assert.match(await page.locator('#historyRunState').innerText(), /正在核对同步关系/);
-    assert.match(await page.locator('#historyProgressText').innerText(), /正在核对同步关系.*开始上传/);
-    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'pending', syncChecking: false, mode: 'submit', content: {}, items: [] }, 'history'));
-    assert.equal((await page.locator('#historyRunState').innerText()).includes('正在核对同步关系'), false);
-    await page.evaluate(() => renderDistJob({ id: 'checking-fixture', status: 'finished', syncChecking: true, mode: 'submit', content: {}, items: [] }, 'history'));
-    assert.equal((await page.locator('#historyRunState').innerText()).includes('正在核对同步关系'), false, '残留 syncChecking 不能让已结束的任务显示正在核对');
-    console.log('PASS: covered job rows await sync verification without retry or premature manual-success actions.');
+    // 添加关联：只发一次 POST，body 带账号与三个内容形态
+    await page.selectOption('#assocSource', other);
+    await page.selectOption('#assocTarget', source);
+    await page.click('#btnAssocAdd');
+    await page.waitForFunction(() => document.querySelector('#assocSummary')?.textContent.includes('2 条关联 · 2 条启用'));
+    assert.equal(state.posts.length, 1, '点一次「添加关联」只允许发一次 POST（重复绑定会变成 2 次）');
+    assert.equal(state.posts[0].sourceAccountId, other);
+    assert.equal(state.posts[0].targetAccountId, source);
+    assert.deepEqual(state.posts[0].contentTypes, ['video', 'imageText', 'article']);
+    assert.equal(state.posts[0].enabled, true);
+
+    // 勾掉「启用」：只发一次 POST，body 只有 {id, enabled:false}
+    await seedRow.locator('[data-assoc-toggle]').uncheck();
+    await page.waitForFunction(() => document.querySelector('#assocSummary')?.textContent.includes('2 条关联 · 1 条启用'));
+    assert.equal(state.posts.length, 2, '勾选「启用」只允许发一次 POST');
+    assert.deepEqual(state.posts[1], { id: 'rel_seed', enabled: false });
+    assert.match(await page.locator('#assocSummary').innerText(), /2 条关联 · 1 条启用/);
+
+    // 删除：走 DELETE /api/associations/:id
+    await page.locator('#assocList [data-assoc-row="rel_added_1"] [data-assoc-delete]').click();
+    await page.waitForFunction(() => document.querySelector('#assocSummary')?.textContent.includes('1 条关联 · 0 条启用'));
+    assert.deepEqual(state.deletes, ['rel_added_1'], '删除必须打到 DELETE /api/associations/:id');
+    assert.equal(await page.locator('#assocList [data-assoc-row="rel_added_1"]').count(), 0);
+
+    // 失败态不能被伪装成空表：GET 全挂时摘要要报错，已有行要保留
+    await context.route('**/api/associations', (route) => (route.request().method() === 'GET'
+      ? route.fulfill({ status: 500, json: { ok: false, error: 'fixture down' } })
+      : route.continue()));
+    await page.click('#btnAssocAdd');
+    await page.waitForFunction(() => /读取失败/.test(document.querySelector('#assocSummary')?.textContent || ''), null, { timeout: 10000 });
+    assert.match(await page.locator('#assocSummary').innerText(), /关联关系读取失败/);
+    assert.equal(await page.locator('#assocList [data-assoc-row]').count(), 1, '读失败时必须保留上一次的关联行，不能伪装成空态');
+
+    assert.deepEqual(errors, [], '页面全程不允许出现 pageerror');
+    console.log('PASS: 真浏览器 · 账号管理页手工关联面板（摘要/行渲染/添加/启停/删除各一次请求/失败态保留旧数据，无 pageerror）');
   } finally {
-    if (browser) await browser.close(); await new Promise(resolve => server.close(resolve));
-    const targetPath = path.resolve(isolated), temporaryRoot = path.resolve(os.tmpdir()) + path.sep;
-    assert.ok(targetPath.startsWith(temporaryRoot) && path.basename(targetPath).startsWith('ah-platform-sync-ui-'));
-    fs.rmSync(targetPath, { recursive: true, force: true });
+    if (browser) await browser.close();
+    await new Promise((resolve) => server.close(resolve));
   }
-})().catch(error => { console.error(error); process.exitCode = 1; });
+}
+
+(async () => {
+  await controllerTests();
+  console.log('PASS: 前端只请求 /api/distribute/sync-plan，计划缓存/中止/接管与手工关联文案正确');
+  staticTests();
+  console.log('PASS: 前端/服务端不再保留自动探测接口与硬拦逻辑，账号管理页换成手工关联面板');
+  await browserTests();
+})().catch((error) => { console.error(error); process.exitCode = 1; });

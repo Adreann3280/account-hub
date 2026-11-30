@@ -27,6 +27,7 @@ const dependencies = {
   './sohu': require('../lib/sohu'),
   './yiche': require('../lib/yiche'),
   './collect-policy': require('../lib/collect-policy'),
+  './content-interaction': require('../lib/content-interaction'),
 };
 const sandbox = {
   module: { exports: {} },

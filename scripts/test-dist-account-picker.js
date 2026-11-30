@@ -97,7 +97,7 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.equal(await page.locator('#btnDistAll').isDisabled(), true);
     assert.equal((await selected()).length, 2);
     await page.click('#btnDistResetFilters');
-    await page.selectOption('#distAccountPlatform', 'xiaohongshu');
+    await page.click('#distPlatformChips [data-dist-platform="xiaohongshu"]');
     await page.click('#btnDistAll');
     assert.equal((await selected()).length, 3);
     await page.click('#btnDistNone');
@@ -135,17 +135,39 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     });
     assert.deepEqual(previewTarget, { platform: 'toutiao', id: 'name-toutiao-000002' });
 
-    await page.fill('#distAccountSearch', 'no matching account');
-    await page.selectOption('#distAccountPlatform', 'douyin');
+    // 双维筛选：组别 ∩ 平台，搜索与「仅看已选」继续叠加
+    await page.fill('#distAccountSearch', 'nothing here');
     await page.check('#distAccountsPicked');
-    await page.evaluate(() => fillDistFromBasket({ contentType: 'article', title: '收件箱稿件', desc: '正文', accountIds: ['name-toutiao-000002', 'missing-account'], topics: [], media: {} }));
-    assert.deepEqual(await selected(), ['name-toutiao-000002']);
+    await page.click('#btnDistResetFilters');
     assert.equal(await page.inputValue('#distAccountSearch'), '');
-    assert.equal(await page.inputValue('#distAccountPlatform'), '');
     assert.equal(await page.locator('#distAccountsPicked').isChecked(), false);
-    assert.equal(await page.evaluate(() => JSON.parse(buildDistForm(true).get('accountIds'))[0]), 'name-toutiao-000002');
-    assert.equal(await page.evaluate(() => S.distMode), 'fill');
-    console.log('PASS: refresh regroups renamed accounts, preserves selected IDs, drops removed targets, leaves new accounts unselected; account preview targets the correct ID; inbox prefill resets filters and keeps its own targets.');
+    assert.deepEqual(await selected(), ['name-toutiao-000002'], 'Resetting filters leaves the selection untouched');
+    await page.click('#distGroupChips [data-dist-group="汽车一组"]');
+    assert.equal(await page.locator('#distAccounts input[data-acc]').count(), 2);
+    assert.match(await page.locator('#distGroupChips [data-dist-group="汽车一组"]').innerText(), /汽车一组/);
+    await page.click('#distPlatformChips [data-dist-platform="douyin"]');
+    assert.equal(await page.locator('#distAccounts input[data-acc]').count(), 1, 'Group and platform filters intersect');
+    assert.equal(await page.locator('#distAccounts input[data-acc]').getAttribute('data-acc'), 'name-douyin-000001');
+    assert.match(await page.locator('#distAccountFilterSummary').innerText(), /显示 1 \/ 7 个账号 · 结果内已选 0 个 · 筛选外仍选中 1 个/);
+    await page.click('#distGroupChips [data-dist-group=""]');
+    assert.equal(await page.locator('#distGroupChips [data-dist-group=""]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('#distAccounts input[data-acc]').count(), 5, 'Clearing the group dimension keeps the platform filter');
+    await page.click('#distPlatformChips [data-dist-platform=""]');
+    assert.equal(await page.locator('#distAccounts input[data-acc]').count(), 7);
+    assert.equal(await page.locator('#btnDistResetFilters').isHidden(), true);
+    console.log('PASS: group × platform chips intersect, clear-one-dimension keeps the other, reset restores everything.');
+
+    // 按组别：同组账号归组，组头可整组勾选，行内显示平台
+    await page.click('[data-dist-account-mode="group"]');
+    assert.equal(await page.locator('#distAccounts .dist-acc-group').count(), 4);
+    assert.equal(await group('汽车一组').locator('input[data-acc]').count(), 2);
+    assert.match(await group('汽车一组').innerText(), /抖音/);
+    assert.match(await group('汽车一组').innerText(), /今日头条/);
+    await group('汽车一组').locator('[data-dist-group-select]').check();
+    assert.deepEqual(await selected(), ['name-douyin-000001', 'name-toutiao-000002']);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(buildDistForm(true).get('accountIds')).sort()), ['name-douyin-000001', 'name-toutiao-000002']);
+    await page.click('[data-dist-account-mode="name"]');
+    console.log('PASS: group mode groups by account group, shows platforms in rows, and selects a whole group.');
 
     await page.locator('#distAccounts').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(output, 'dist-accounts-desktop.png') });
@@ -163,7 +185,9 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
     assert.match(await page.locator('#distAccounts').innerText(), /还没有可选账号/);
     assert.equal(await page.locator('#btnDistAll').isDisabled(), true);
     assert.deepEqual(errors, []);
-    assert.equal(mutations.some(p => p !== '/distribute/preview' && p !== '/tencent-sync/close'), false, 'No account or publishing mutations');
+    // /distribute/sync-plan 也是 POST 但只做计算查询，不改账号与发布状态
+    const readOnlyPosts = new Set(['/distribute/preview', '/distribute/sync-plan', '/tencent-sync/close']);
+    assert.equal(mutations.some(p => !readOnlyPosts.has(p)), false, 'No account or publishing mutations: ' + JSON.stringify(mutations));
     console.log('PASS: desktop/narrow layout, empty account state, no JavaScript errors or account/publishing actions. Screenshots: ' + output);
   } finally {
     if (browser) await browser.close();

@@ -1,6 +1,6 @@
 # account-hub MCP server（stdio，零依赖）
 
-把 account-hub 的本地 HTTP API 封装成 MCP server，让 WorkBuddy 以「自定义连接器」的方式直接查账号、查作品、干跑和真发。
+把 account-hub 的本地 HTTP API 封装成 MCP server，让 WorkBuddy 以「自定义连接器」的方式直接查账号、查作品、干跑和真发，以及操作本机 Photoshop 里的图层。
 
 - **零 npm 依赖**：只用 Node 内置能力（`global fetch` / `FormData` / `Blob` / `node:fs` / `node:path`）。
 - **不改现有代码**：本次 MCP 改造未修改 `server.js` 与 `lib/**`（这两个路径里有历史未提交改动，不是本次产生的），MCP 只是本机 HTTP 的一个客户端。
@@ -12,8 +12,9 @@
 | --- | --- |
 | `mcp/account-hub-mcp.js` | 入口：stdio 分帧 + JSON-RPC 分发（initialize / ping / tools/list / tools/call） |
 | `mcp/lib/http-client.js` | HTTP 客户端：超时、错误体解析、"服务没启动"识别、multipart 上传 |
-| `mcp/lib/tools.js` | 13 个工具的定义与实现（含真发闸门） |
-| `scripts/test-mcp-account-hub.js` | 自检：真实 stdio 跑一遍 |
+| `mcp/lib/tools.js` | 18 个工具的定义与实现（12 个账号/分发/星车场 + 6 个 Photoshop 图层，含真发与写操作闸门） |
+| `scripts/test-mcp-account-hub.js` | 自检：真实 stdio 跑一遍（18 个工具） |
+| `scripts/test-mcp-ps-tools.js` | Photoshop 工具自检：本地 stub 假服务 + 直接驱动 handler，不需要 Photoshop |
 
 ## 手工运行
 
@@ -41,30 +42,38 @@ npm run test-mcp
 
 `skip` 不是 PASS：`ah_distribute_preview` 的干跑需要样例素材，找不到 `data/samples/test-vertical.mp4`（或 `data/samples/` 下任意 ≤20MB 的 mp4/jpg/png）时会打印显式 `SKIP:` 行并计入 `skip`/`WARN`，脚本仍 exit 0，但结论不完整 —— 别把 `skip>0` 当成通过。
 
+Photoshop 图层工具单独自检（**不需要 Photoshop，也不启真实服务**：本地起 stub 假服务 + 直接驱动 handler，因此不依赖 account-hub 是否在跑）：
+
+```bat
+node scripts/test-mcp-ps-tools.js
+```
+
+它守 schema 合法性、参数校验、写操作的 `confirm` 闸门（缺确认时 stub 一个请求都收不到）、`imageUrl` 裁剪与错误码映射，同样必须打印 `OK`。
+
 ## 注册到 WorkBuddy
 
-编辑 `C:\Users\79869\.workbuddy\mcp.json`（**整个文件**长这样，已有其它连接器就把 `account-hub` 这一段并进 `mcpServers`）：
+编辑 `%USERPROFILE%\.workbuddy\mcp.json`（**整个文件**长这样，已有其它连接器就把 `account-hub` 这一段并进 `mcpServers`）：
 
 ```json
 {
   "mcpServers": {
     "account-hub": {
       "type": "stdio",
-      "command": "C:\\Users\\79869\\.workbuddy\\binaries\\node\\versions\\22.22.2-6\\node.exe",
-      "args": ["E:\\workbuddy\\2026-10-29-22-15-25\\account-hub\\mcp\\account-hub-mcp.js"],
-      "cwd": "E:\\workbuddy\\2026-10-29-22-15-25\\account-hub",
+      "command": "node",
+      "args": ["C:\\path\\to\\account-hub\\mcp\\account-hub-mcp.js"],
+      "cwd": "C:\\path\\to\\account-hub",
       "env": {
         "AH_BASE_URL": "http://127.0.0.1:5178"
       },
       "timeout": 600000,
       "disabled": false,
-      "description": "account-hub 多平台分发中枢（本地 stdio，13 工具：平台/账号/作品/待发池/任务/巡检/风控/星车场 + 分发干跑与真发，需 account-hub 服务已启动）"
+      "description": "account-hub 多平台分发中枢（本地 stdio，18 工具：平台/账号/作品/待发池/任务/巡检/风控/星车场 + 分发干跑与真发 + Photoshop 图层，需 account-hub 服务已启动）"
     }
   }
 }
 ```
 
-以上 8 个键（`type` / `command` / `args` / `cwd` / `env` / `timeout` / `disabled` / `description`）缺一不可，与 `~/.workbuddy/mcp.json` 里 `account-hub` 那段逐字一致。
+以上 8 个键（`type` / `command` / `args` / `cwd` / `env` / `timeout` / `disabled` / `description`）缺一不可，安装目录请替换为本机实际路径。
 
 要点：
 
@@ -82,7 +91,7 @@ npm run test-mcp
 2. 首次连接会弹「信任并允许此连接器运行」——必须点信任，否则工具不会被调用（WorkBuddy 对本地 stdio server 默认是未信任状态）；
 3. 信任后工具会以 `mcp__account-hub__ah_*` 的形式出现，问一句「用 ah_status 看看账号平台状态」验证。
 
-## 13 个工具
+## 18 个工具
 
 | 工具 | 类型 | 说明 |
 | --- | --- | --- |
@@ -91,7 +100,6 @@ npm run test-mcp
 | `ah_list_accounts` | 只读 | 账号列表，已脱敏（无 cookie/token/指纹），支持平台/登录态/分组/关键词过滤 |
 | `ah_account_detail` | 只读 | 单账号 + 指标 + 最近作品 |
 | `ah_list_contents` | 只读 | 已采集作品查询（服务端最多 500 条，返回里带真实 total） |
-| `ah_list_inbox` | 只读 | 收件箱素材列表（状态/内容形态/是否有视频封面） |
 | `ah_list_jobs` | 只读 | 最近 20 个分发任务 + 汇总计数 |
 | `ah_job_status` | 只读 | 任务进度；`waitSeconds>0` 轮询（5s 间隔，上限 300s） |
 | `ah_account_watch` | 只读 | 登录态巡检状态 + 掉线/不确定账号 |
@@ -99,6 +107,12 @@ npm run test-mcp
 | `ah_distribute_preview` | **干跑，无副作用** | 预演分发：逐账号 isError/mediaErrors/mediaWarnings/同步冲突；素材可用本地文件或 `mediaId`（两者同时传时忽略 `mediaId`；传 `coverPortraitPath`+`coverLandscapePath` 才能用 `coverRoute`） |
 | `ah_distribute_run` | **真发，有副作用** | 建任务并异步执行，会打开浏览器；**素材必须上传本地文件**（`videoPath` 等，没有 `mediaId`） |
 | `ah_xccqc_list` | 只读 | 星车场后台直播/视频/资讯列表 |
+| `ah_ps_status` | 只读 | Photoshop 桥接状态：后端（photoshop/mock）、`available`、是否 attach、版本、已打开文档；`available:false` 时把中文原因与下一步动作放进返回（**不抛错**） |
+| `ah_ps_inspect` | 只读 | 文档尺寸 + 图层树（`id/name/type/bounds/visible/opacity/blendMode/depth/parentId/editable/hasImage`）；**默认裁掉 `imageUrl`**（那是给编辑器 `<img>` 用的） |
+| `ah_ps_replace_layer` | **写，需 `confirm:true`** | 把 `layer` 的图片内容换成 `imagePath`（普通层先转智能对象），按 `fit` 规整回原可视框；`layer` 传 id 或唯一图层名 |
+| `ah_ps_move_layer` | **写，需 `confirm:true`** | 移动图层：`x`+`y`（绝对定位）或 `dx`+`dy`（相对位移），二选一，必须两个轴给齐 |
+| `ah_ps_export` | **写，需 `confirm:true`** | 文档合成导出成 png/jpeg 落盘（默认 `data/ps/exports/`），返回路径；`width` 可选 |
+| `ah_ps_templates` | 只读 | 内置 PSD 模板列表（name/path/宽高/大小/修改时间） |
 
 ## 安全说明（哪些会真的发出去）
 
@@ -121,6 +135,16 @@ npm run test-mcp
 - `ah_distribute_preview` 是无副作用的干跑，**真发前必须先跑它**；`mediaErrors` 非空时真发会被服务端 422 拦下。
 - 只读工具的输出是白名单字段，不含 cookie / token / fingerprint / session / proxy。
 - MCP 本身不做网络暴露：只连 `127.0.0.1`，不监听任何端口，也不改 `~/.workbuddy/mcp.json`。
+
+## Photoshop 图层（`/api/ps/*`）
+
+这 6 个工具只是本机 HTTP 的客户端，契约在 `docs/photoshop-bridge.md`；服务端负责把请求翻译成 ExtendScript 交给 Photoshop。
+
+- **PS 起不来是常态，不是 bug**：本机 Photoshop 若因 Adobe 正版校验失败（COM `CO_E_SERVER_EXEC_FAILURE` / `0x80080005`）拉不起来，`ah_ps_status` 返回 `available:false` + 中文原因 + `nextAction`（先让用户手动打开 PS；或用 `AH_PS=mock` 启动 account-hub 走 mock 后端）。桥接层不绕过正版校验，工具也不会把这种情况当异常。
+- **写操作要确认**：`ah_ps_replace_layer` / `ah_ps_move_layer` / `ah_ps_export` 都要求 `confirm:true`；缺了或为 `false` 时 MCP 层直接拒绝并说明后果，**一个 HTTP 请求都不发**（导出会真的落盘，所以要确认；只读的 status/inspect/templates 不需要）。
+- **图层寻址**：`layer` 优先用 `ah_ps_inspect` 返回的 `layers[].id`（最稳）；传名字必须唯一，重名会以 `PS_LAYER_AMBIGUOUS` 被拒。`group` 不可替换/拖动，`editable:false` 的层要先在 PS 里栅格化。
+- **省 token**：`ah_ps_inspect` 不返回 `imageUrl`（一层几百字符，MCP 里用不上），但保留 `id`/`name`/`bounds`；层太多时用 `layersLimit`（上限 2000）看前 N 层，`truncated:true` 会带 `truncNote`。
+- **错误码**：服务端 `{ok:false,code,error}` 会变成 `[PS_UNAVAILABLE]` / `[PS_NO_DOCUMENT]` / `[PS_LAYER_NOT_FOUND]` / `[PS_LAYER_AMBIGUOUS]` / `[PS_LAYER_READONLY]` / `[PS_IMAGE_MISSING]` / `[PS_IMAGE_UNSUPPORTED]` / `[PS_TIMEOUT]` / `[PS_JSX_ERROR]` 前缀的中文回执，`error` 原文保留。
 
 ## 已知边界
 

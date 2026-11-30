@@ -129,7 +129,7 @@ function recoveryTests() {
   assert.equal(f.store.listAccounts()[0].id, 'saved-account');
   assert.equal(f.store.persistenceStatus().recoveredFrom, 'db.json.bak');
   assert.equal(f.disk().accounts[0].id, 'saved-account');
-  assert.deepEqual(f.disk().inbox, [], 'old schemas receive independently allocated missing fields');
+  assert.deepEqual(f.disk().accountMerges, [], 'old schemas receive independently allocated missing fields');
   const evidence = fs.readdirSync(f.dir).find(name => name.startsWith('db.json.broken-'));
   assert.equal(fs.readFileSync(path.join(f.dir, evidence), 'utf8'), '{truncated');
   assert.equal(fs.readFileSync(f.dbFile + '.bak', 'utf8'), good, 'restoring cannot replace its valid source with corrupt primary');

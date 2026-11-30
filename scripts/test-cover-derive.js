@@ -16,6 +16,8 @@
  *   9) 同名不同源素材的路径必须不同（源内容指纹），且不能用错的图
  *  10) 并发单飞：同一源并发 5 次只产出一份、内容一致、不留 .tmp；同名不同源并发各自正确
  *  11) 文件不存在 / 比例解析不出来 / 派生目录不可用 → 软失败，绝不 throw
+ *  12) 智能取景：竖图裁横图时把主体（肤色块=人像）带进画面；autoFocus:false 退回居中；
+ *      主体完整保留、窗口夹在源图内、sidecar 记住算法版本与取景标签
  *
  * 跑法：node scripts/test-cover-derive.js
  */
@@ -388,6 +390,111 @@ function injectOrientation(file, orient) {
       ok(!threw2, '派生目录不可用时没有抛异常' + (threw2 ? '（' + threw2.message + '）' : ''));
       ok(r && r.derived === false, 'derived=false（' + (r && r.reason) + '）');
       ok(r && /目录无法创建|落地失败/.test(r.reason || ''), '原因说明派生目录不可用：' + (r && r.reason));
+    }
+
+    // ---------------------------------------------------------------- [12]
+    section('[12] 智能取景：竖图裁横图时把主体带进画面，而不是机械居中');
+    {
+      /* 场景就是用户提的那个：平台要横版，手上只有一张 9:16 竖版（手机拍的），主体在画面下方。
+       * 居中裁会把主体裁掉 —— 这里用肤色块当主体（算法里肤色权重最高，等价于"人像"）。
+       * 取景是"只平移不缩放"，所以要验的是**取景位置**，不是尺寸。 */
+      const SKIN = [199, 145, 112];
+      const subject = makeImage(path.join(SRC, 'subject.png'), [
+        '-f', 'lavfi', '-i', 'color=c=gray:s=1080x1920',
+        '-vf', 'drawbox=x=300:y=1300:w=480:h=350:color=0xc79170:t=fill',
+      ]);
+
+      // ---- 12.1 算法层（纯函数，不解码、不起子进程）
+      const CoverFocus = require('../public/cover-focus');
+      const W = 90;
+      const H = 160;
+      const buf = new Uint8ClampedArray(W * H * 4);
+      for (let y = 0; y < H; y += 1) {
+        for (let x = 0; x < W; x += 1) {
+          const i = (y * W + x) * 4;
+          const onSubject = y >= 100 && y < 135 && x >= 20 && x < 70;
+          buf[i] = onSubject ? SKIN[0] : 128;
+          buf[i + 1] = onSubject ? SKIN[1] : 128;
+          buf[i + 2] = onSubject ? SKIN[2] : 128;
+          buf[i + 3] = 255;
+        }
+      }
+      const pure = CoverFocus.pickFrame({ width: W, height: H, data: buf }, { aspect: 16 / 9 });
+      ok(pure.ok === true, '算法返回 ok' + (pure.ok ? '' : '（' + pure.reason + '）'));
+      ok(pure.axis === 'y', '竖图裁横图只在 y 方向滑动（axis=' + pure.axis + '）');
+      ok(pure.improved === true, '判定"挪一下更好"，采用偏移（gain=' + (pure.gain || 0).toFixed(2) + '，' +
+        'moved=' + (pure.movedFromCenter || 0).toFixed(3) + '）');
+      ok(Math.abs(pure.center.y - 0.73) < 0.08, '主体中心落在画面下方（cy=' + pure.center.y.toFixed(3) + '）');
+      ok(pure.candidates > 3, '评估了多个候选窗口（' + pure.candidates + ' 个）');
+
+      const flatBuf = new Uint8ClampedArray(W * H * 4);
+      for (let i = 0; i < flatBuf.length; i += 4) { flatBuf[i] = 128; flatBuf[i + 1] = 128; flatBuf[i + 2] = 128; flatBuf[i + 3] = 255; }
+      const flatFrame = CoverFocus.pickFrame({ width: W, height: H, data: flatBuf }, { aspect: 16 / 9 });
+      ok(flatFrame.improved === false, '纯灰图没有主体 → 不偏移（improved=' + flatFrame.improved + '）');
+      ok(Math.abs(flatFrame.center.y - 0.5) < 0.01, '纯灰图落在正中（cy=' + flatFrame.center.y.toFixed(4) + '）');
+      const noSlack = CoverFocus.pickFrame({ width: W, height: H, data: buf }, { aspect: W / H });
+      ok(noSlack.noCrop === true, '比例本来就一致 → 不裁（slack=' + noSlack.slack + '）');
+      ok(CoverFocus.pickFrame({ width: 2, height: 2, data: new Uint8ClampedArray(16) }, { aspect: 0 }) .ok === false, '目标比例非法 → 软失败不 throw');
+
+      // ---- 12.2 planCrop：取景只平移窗口、夹在源图内、坐标取偶
+      const centered = coverDerive.planCrop(1080, 1920, '16:9', 1080);
+      const focused = coverDerive.planCrop(1080, 1920, '16:9', 1080, { center: { x: 0.5, y: 1475 / 1920 }, improved: true });
+      ok(focused && focused.y > centered.y, '智能取景把窗口往下挪（y ' + centered.y + ' → ' + focused.y + '）');
+      ok(focused.x % 2 === 0 && focused.y % 2 === 0, '窗口坐标取偶（x=' + focused.x + ', y=' + focused.y + '）');
+      ok(focused.y + focused.cropH <= 1920 && focused.x + focused.cropW <= 1080,
+        '窗口不越出源图（' + focused.x + '+' + focused.cropW + ' / ' + focused.y + '+' + focused.cropH + '）');
+      ok(focused.cropW === centered.cropW && focused.cropH === centered.cropH,
+        '只平移不缩放：窗口尺寸不变（' + focused.cropW + '×' + focused.cropH + '）');
+      ok(focused.focusTag === 'x' + focused.x + 'y' + focused.y, '取景标签进 plan（' + focused.focusTag + '）');
+      const clamped = coverDerive.planCrop(1080, 1920, '16:9', 1080, { center: { x: 0.5, y: 1 }, improved: true });
+      ok(clamped.y + clamped.cropH <= 1920, '主体贴底时窗口被夹在源图内（' + clamped.y + '+' + clamped.cropH + '）');
+      ok(coverDerive.planCrop(1080, 1920, '16:9', 1080, { center: { x: 0.5, y: 0.2 }, improved: false }).focusTag === 'center',
+        '未改善时退回居中（focusTag=center）');
+      ok(coverDerive.planCrop(1080, 1920, '16:9', 1080, { center: { x: NaN, y: 0.5 }, improved: true }).focusTag === 'center',
+        '取景数据坏了也退回居中，不会算出 NaN 坐标');
+
+      // ---- 12.3 端到端：真的裁一张，主体要在成品里
+      const isSkin = (c) => near(c, SKIN, 26);
+      const smart = await coverDerive.deriveCover(subject, '16:9');
+      ok(smart.derived === true, '竖图自动裁出横版：' + smart.reason);
+      ok(smart.width === 1080 && smart.height === 608, '输出 1080×608（' + smart.width + '×' + smart.height + '）');
+      ok(/智能取景/.test(smart.reason), 'reason 里说明了智能取景');
+      ok(smart.focus && smart.focus !== 'center', '结果带取景标签（' + smart.focus + '）');
+
+      const px = pixels(smart.path);
+      let top = -1;
+      let bottom = -1;
+      for (let y = 0; y < px.height; y += 1) {
+        if (isSkin(px.at(540, y))) { if (top < 0) top = y; bottom = y; }
+      }
+      ok(top >= 0, '成品里能找到主体（' + top + '..' + bottom + '）');
+      ok(bottom - top >= 340, '主体带完整保留（高 ' + (bottom - top + 1) + 'px，源里是 350px）');
+      ok(top >= 8 && bottom <= px.height - 8, '主体四周留了余量（上 ' + top + '，下 ' + (px.height - 1 - bottom) + '）');
+      ok(!isSkin(px.at(540, 4)) && !isSkin(px.at(540, px.height - 5)), '成品两端是背景，没有裁到半个主体');
+
+      const { ALGO } = require('../lib/cover-focus');
+      const stamp = JSON.parse(fs.readFileSync(smart.path + '.src', 'utf8'));
+      ok(stamp.algo === ALGO, 'sidecar 记了算法版本（' + stamp.algo + '）');
+      ok(stamp.focus === smart.focus, 'sidecar 记了取景标签（' + stamp.focus + '）');
+
+      const again = await coverDerive.deriveCover(subject, '16:9');
+      ok(again.reused === true && again.path === smart.path, '同一取景再次调用命中复用（reused=' + again.reused + '）');
+
+      // ---- 12.4 强制居中（autoFocus:false）：既是排障开关，也是"改动前行为"的对照组
+      const forced = await coverDerive.deriveCover(subject, '16:9', { autoFocus: false });
+      ok(forced.derived === true && forced.height === 608, '强制居中也能裁出 1080×608');
+      ok(/-center\.jpg$/.test(forced.path), '强制居中用独立文件名（' + path.basename(forced.path) + '）');
+      ok(forced.path !== smart.path, '两种取景不会互相覆盖成品');
+      ok(fs.existsSync(smart.path), '生成居中版后智能取景版仍在（没有被覆盖）');
+      const pxForced = pixels(forced.path);
+      const forcedSkin = pxForced.ratio((r, g, b) => near([r, g, b], SKIN, 26));
+      ok(forcedSkin < 0.02, '居中版把主体裁掉了（肤色占比 ' + (forcedSkin * 100).toFixed(1) + '%）—— 这就是改动前的行为');
+
+      // ---- 12.5 没有主体：退回居中，日志要说明白
+      const flatSrc = makeImage(path.join(SRC, 'flat.png'), ['-f', 'lavfi', '-i', 'color=c=gray:s=1080x1920']);
+      const plain = await coverDerive.deriveCover(flatSrc, '16:9');
+      ok(plain.derived === true && /居中裁到/.test(plain.reason), '没有主体时退回居中裁：' + plain.reason);
+      ok(plain.focus === 'center', 'focus 标签是 center（' + plain.focus + '）');
     }
   } finally {
     fs.rmSync(TMP, { recursive: true, force: true });

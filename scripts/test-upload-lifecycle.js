@@ -95,6 +95,40 @@ try {
   lifecycle.complete(req); res.emit('finish');
   for (const filename of [retained, outside, nested]) assert.equal(fs.existsSync(filename), true);
 
+  // Format normalization renames a tracked upload; ownership follows the new path
+  // so preview dispose still deletes it (and the old path is not left behind).
+  ({ req, res } = makeRequest(true));
+  const wrongName = upload(req, 'format-wrong.png', 'images');
+  assert.equal(lifecycle.adoptRename(req, wrongName, path.join(temp, 'outside.jpg')), false,
+    'rename target outside the uploads root must not be adopted');
+  const realName = path.join(uploadDir, path.basename(wrongName, '.png') + '.jpg');
+  fs.renameSync(wrongName, realName);
+  assert.equal(lifecycle.adoptRename(req, wrongName, realName), true);
+  assert.equal(lifecycle.activePaths().has(realName), true);
+  assert.equal(lifecycle.activePaths().has(wrongName), false);
+  req.files.images = [{ path: realName }];
+  lifecycle.capture(req); lifecycle.complete(req);
+  assert.equal(fs.existsSync(realName), true);
+  res.emit('finish');
+  assert.equal(fs.existsSync(realName), false, 'renamed upload must be deleted on preview cleanup');
+  assert.equal(fs.existsSync(wrongName), false, 'old path must not be resurrected');
+  assert.equal(lifecycle.adoptRename(req, realName, realName), false, 'released requests cannot adopt renames');
+  assert.equal(lifecycle.isBusy(), false);
+
+  // 正文图统一化不是改名而是重编码：新文件 inode/大小都不同，所有权移交给它以后
+  // 预览清理必须还能认出并删除它（曾经因为沿用旧快照而被当成"已变化"跳过，泄漏文件）。
+  ({ req, res } = makeRequest(true));
+  const reencodedFrom = upload(req, 'reencode-source.png', 'images');
+  lifecycle.capture(req);
+  const reencodedTo = path.join(uploadDir, 'article-33333333-3333-4333-8333-333333333333.jpg');
+  fs.writeFileSync(reencodedTo, 'normalized body image with different bytes');
+  fs.unlinkSync(reencodedFrom);
+  assert.equal(lifecycle.adoptRename(req, reencodedFrom, reencodedTo), true);
+  req.files.images = [{ path: reencodedTo }];
+  lifecycle.complete(req);
+  res.emit('finish');
+  assert.equal(fs.existsSync(reencodedTo), false, 're-encoded body image must be cleaned on preview');
+
   // A file which became referenced after upload survives explicit preview cleanup.
   ({ req, res } = makeRequest(true));
   const protectedFile = upload(req, 'now-referenced.mp4');
@@ -115,7 +149,7 @@ try {
   assert.equal(fs.existsSync(outside), true); assert.equal(fs.existsSync(linked), true);
   assert.equal(lifecycle.isBusy(), false);
   assert.equal(lifecycle.activePaths().size, 0);
-  console.log('PASS upload lifecycle: in-flight GC protection, response/normalization ordering, preview cleanup, resized originals, aborted/partial uploads, retained requests, reference recheck, path boundaries, modified files and hardlink refusal. No live data accessed.');
+  console.log('PASS upload lifecycle: in-flight GC protection, response/normalization ordering, preview cleanup, resized originals, aborted/partial uploads, retained requests, reference recheck, path boundaries, modified files, hardlink refusal and format-rename adoption. No live data accessed.');
 } finally {
   // Only this mkdtemp-created tree is removed; never the live project data.
   const resolved = path.resolve(temp), parent = path.resolve(os.tmpdir());
